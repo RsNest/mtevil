@@ -578,33 +578,91 @@ pub(crate) async fn monitor_dc_reachability(
 pub(crate) async fn connect_dc_candidates(
     candidates: &[SocketAddr],
     handshake: Duration,
+    counters: &telemetry::Counters,
 ) -> Result<TcpStream> {
+    dial_dc(candidates, handshake, counters, |addr| async move {
+        let stream = TcpStream::connect(addr).await?;
+        configure_tcp_socket(&stream)?;
+        Ok(stream)
+    })
+    .await
+}
+
+// Race only TCP setup. The caller sends the DC header once, after all
+// losing futures (and their sockets) have been dropped.
+pub(crate) async fn dial_dc<T, F: std::future::Future<Output = Result<T>>>(
+    candidates: &[SocketAddr],
+    handshake: Duration,
+    counters: &telemetry::Counters,
+    connect: impl Fn(SocketAddr) -> F,
+) -> Result<T> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     ensure!(!candidates.is_empty(), "DC not configured");
     if candidates.len() == 1 {
-        let stream = timeout(handshake, TcpStream::connect(candidates[0]))
+        return timeout(handshake, connect(candidates[0]))
             .await
             .context("dc_connect_timeout")?
-            .context("dc_connect_failed")?;
-        configure_tcp_socket(&stream)?;
-        return Ok(stream);
+            .context("dc_connect_failed");
     }
-    let per_try = (handshake / (candidates.len() as u32))
-        .max(Duration::from_millis(200))
-        .min(Duration::from_millis(1500));
-    timeout(handshake, async {
+    let per_try = (handshake / candidates.len() as u32)
+        .clamp(Duration::from_millis(200), Duration::from_millis(1500));
+    let delay = Duration::from_millis(150).min(handshake / 4);
+    let next = AtomicUsize::new(0);
+    // Two futures share the ordered list. A refusal frees a slot immediately.
+    let lane = || async {
         let mut last_err = None;
-        for &addr in candidates {
-            match timeout(per_try, TcpStream::connect(addr)).await {
+        loop {
+            let index = next.fetch_add(1, Relaxed);
+            let Some(&addr) = candidates.get(index) else {
+                break;
+            };
+            if index == 1 {
+                counters.dc_backup_started.fetch_add(1, Relaxed);
+            }
+            match timeout(per_try, connect(addr)).await {
                 Ok(Ok(stream)) => {
-                    configure_tcp_socket(&stream)?;
+                    if index > 0 {
+                        counters.dc_backup_won.fetch_add(1, Relaxed);
+                    }
                     return Ok(stream);
                 }
-                Ok(Err(err)) => last_err = Some(anyhow::Error::from(err)),
+                Ok(Err(err)) => last_err = Some(err),
                 Err(_) => last_err = Some(anyhow::anyhow!("dc_connect_timeout")),
             }
         }
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("dc_connect_failed")))
             .context("dc_connect_failed")
+    };
+    timeout(handshake, async {
+        let primary = lane();
+        tokio::pin!(primary);
+        tokio::select! {
+            biased;
+            result = &mut primary => return result,
+            () = tokio::time::sleep(delay) => {}
+        }
+        if next.load(Relaxed) >= candidates.len() {
+            return primary.await;
+        }
+        // The normal FD budget assumes two sockets per session. Bound extra
+        // sockets to a fraction of the 128-FD reserve during a DC outage.
+        static EXTRA_DIALS: Semaphore = Semaphore::const_new(32);
+        let Ok(_permit) = EXTRA_DIALS.try_acquire() else {
+            return primary.await;
+        };
+        let backup = lane();
+        tokio::pin!(backup);
+        tokio::select! {
+            biased;
+            result = &mut primary => match result {
+                Ok(stream) => Ok(stream),
+                Err(_) => backup.await,
+            },
+            result = &mut backup => match result {
+                Ok(stream) => Ok(stream),
+                Err(_) => primary.await,
+            }
+        }
     })
     .await
     .context("dc_connect_timeout")?
@@ -984,10 +1042,11 @@ pub(crate) async fn connect_upstream(
 ) -> Result<(UpstreamStream, &'static str)> {
     use std::sync::atomic::Ordering::Relaxed;
     if state.egress_upstreams.is_empty() {
-        let seq = state.egress_rr.fetch_add(1, Relaxed);
+        let seq = state.counters.next_media_seq(dc_id);
         let candidates =
             lookup_dc_candidates_with_overrides(&state.dcs, &state.dc_media_overrides, dc_id, seq);
-        let mut upstream = connect_dc_candidates(&candidates, state.handshake).await?;
+        let mut upstream =
+            connect_dc_candidates(&candidates, state.handshake, &state.counters).await?;
         timeout(state.handshake, upstream.write_all(dc_header)).await??;
         state
             .counters

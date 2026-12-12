@@ -369,7 +369,7 @@ impl MePool {
         proto: MeClientProto,
         ad_tag: Option<[u8; 16]>,
     ) -> Result<MeSession> {
-        let candidates: Vec<MeConnection> = {
+        let mut candidates: Vec<MeConnection> = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let key = if guard.slots.contains_key(&dc_id) {
                 Some(dc_id)
@@ -401,7 +401,23 @@ impl MePool {
             "no healthy ME connections available for DC {dc_id}"
         );
         let idx = self.rr.fetch_add(1, Ordering::Relaxed) % candidates.len();
-        candidates[idx].open_session(remote_addr, proto, ad_tag)
+        // Preserve round-robin for equal loads. Take one snapshot per socket,
+        // outside the pool lock. Only retry registration, never a sent frame.
+        candidates.rotate_left(idx);
+        if candidates.len() > 1 {
+            let best = (0..candidates.len())
+                .min_by_key(|&i| candidates[i].active_sessions())
+                .unwrap_or(0);
+            candidates.swap(0, best);
+        }
+        let mut result = candidates[0].open_session(remote_addr, proto, ad_tag);
+        for conn in &candidates[1..] {
+            if result.is_ok() {
+                break;
+            }
+            result = conn.open_session(remote_addr, proto, ad_tag);
+        }
+        result
     }
 
     pub fn health(&self) -> MePoolHealth {

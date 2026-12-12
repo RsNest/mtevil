@@ -510,23 +510,32 @@ impl<S> WsStream<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
     fn poll_drain_tx(&mut self, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        while self.tx_pos < self.tx_buf.len() {
-            let n = match Pin::new(&mut self.inner).poll_write(cx, &self.tx_buf[self.tx_pos..]) {
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(std::io::Error::new(
-                        ErrorKind::WriteZero,
-                        "WebSocket underlying stream write zero",
-                    )));
-                }
-                Poll::Ready(Ok(n)) => n,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
+        loop {
+            while self.tx_pos < self.tx_buf.len() {
+                let n = match Pin::new(&mut self.inner).poll_write(cx, &self.tx_buf[self.tx_pos..])
+                {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            ErrorKind::WriteZero,
+                            "WebSocket underlying stream write zero",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => n,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                };
+                self.tx_pos += n;
+            }
+            // Keep the frame marked as pending across a blocked TLS flush.
+            std::task::ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+            self.tx_buf.clear();
+            self.tx_pos = 0;
+            // A Ping can arrive while a data frame is partially written.
+            let Some(pong) = self.pending_pong.take() else {
+                return Poll::Ready(Ok(()));
             };
-            self.tx_pos += n;
+            self.tx_buf.extend_from_slice(&pong);
         }
-        self.tx_buf.clear();
-        self.tx_pos = 0;
-        Pin::new(&mut self.inner).poll_flush(cx)
     }
 }
 
@@ -538,6 +547,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
         loop {
+            // During a one-way download there may be no application writes.
+            // Drive the Pong here, but keep reading if the peer is slow to read.
+            // An in-flight application write owns its own waker and drains any
+            // queued Pong after completing the frame.
+            if !this.close_encoded
+                && this.staged_input_len == 0
+                && (this.pending_pong.is_some() || !this.tx_buf.is_empty())
+            {
+                if let Poll::Ready(Err(err)) = this.poll_drain_tx(cx) {
+                    return Poll::Ready(Err(err));
+                }
+            }
             if this.rx_app_pos < this.rx_app.len() {
                 let avail = &this.rx_app[this.rx_app_pos..];
                 let n = avail.len().min(buf.remaining());
@@ -591,9 +612,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         let this = self.get_mut();
         if this.staged_input_len == 0 && !this.tx_buf.is_empty() {
             // Drain a previously queued Pong before staging user payload.
-            if this.poll_drain_tx(cx).is_pending() {
-                return Poll::Pending;
-            }
+            std::task::ready!(this.poll_drain_tx(cx))?;
         }
         if this.staged_input_len == 0 {
             if src.is_empty() {
@@ -624,11 +643,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        if this.tx_buf.is_empty() {
-            if let Some(pong) = this.pending_pong.take() {
-                this.tx_buf.extend_from_slice(&pong);
-            }
-        }
         this.poll_drain_tx(cx)
     }
 
@@ -1097,6 +1111,31 @@ mod ws_tests {
                 "expected error for {bad}"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ws_read_only_download_answers_ping_with_partial_writes() -> Result<()> {
+        // Only two bytes fit at once. The server withholds data until Pong.
+        let (raw, mut peer) = tokio::io::duplex(2);
+        let mut client = WsStream::new(raw, true, Vec::new());
+        let server = async {
+            peer.write_all(&[0x89, 2, b'h', b'i']).await?;
+            let mut pong = [0; 8];
+            peer.read_exact(&mut pong).await?;
+            assert_eq!(pong[..2], [0x8a, 0x82]);
+            assert_eq!([pong[6] ^ pong[2], pong[7] ^ pong[3]], *b"hi");
+            peer.write_all(&[0x82, 1, 42]).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let reader = async {
+            assert_eq!(client.read_u8().await?, 42);
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(2), async {
+            tokio::try_join!(server, reader)
+        })
+        .await??;
         Ok(())
     }
 

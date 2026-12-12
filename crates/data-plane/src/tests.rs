@@ -2286,7 +2286,15 @@ async fn dc_candidates_fail_over_when_first_candidate_unreachable() -> Result<()
         Ok::<_, anyhow::Error>(())
     });
 
-    let stream = connect_dc_candidates(&[dead_addr, live_addr], Duration::from_secs(2)).await?;
+    let counters = telemetry::Counters::default();
+    let stream =
+        connect_dc_candidates(&[dead_addr, live_addr], Duration::from_secs(2), &counters).await?;
+    assert_eq!(
+        counters
+            .dc_backup_won
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
     assert_eq!(stream.peer_addr()?, live_addr);
     timeout(Duration::from_secs(1), dc_task).await???;
 
@@ -5225,4 +5233,148 @@ async fn graceful_drain_closes_active_relay_session_with_fin_and_zero_forced_clo
     );
     let _ = dc_srv.await;
     Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn media_dc_stall_starts_backup_and_cancels_loser() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let counters = telemetry::Counters::default();
+    let addrs = [1, 2, 3].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+    let start = Instant::now();
+    let marker = Arc::new(());
+    let winner = dial_dc(&addrs, Duration::from_secs(10), &counters, |addr| {
+        let marker = marker.clone();
+        async move {
+            if addr == addrs[0] {
+                std::future::pending::<()>().await;
+            }
+            drop(marker);
+            Ok(addr)
+        }
+    })
+    .await?;
+    assert_eq!(winner, addrs[1]);
+    assert_eq!(start.elapsed(), Duration::from_millis(150));
+    assert_eq!(Arc::strong_count(&marker), 1);
+    assert_eq!(counters.dc_backup_started.load(Relaxed), 1);
+    assert_eq!(counters.dc_backup_won.load(Relaxed), 1);
+    let prom = counters.render_prometheus_with_me(&[], None, None, None);
+    assert!(prom.contains("mtevil_dc_backup_started_total 1"));
+    assert!(prom.contains("mtevil_dc_backup_won_total 1"));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn media_dc_primary_survives_failed_backups_and_fast_path_is_single() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let addrs = [1, 2, 3].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+    for delay in [20, 300] {
+        let counters = telemetry::Counters::default();
+        let winner = dial_dc(
+            &addrs,
+            Duration::from_secs(2),
+            &counters,
+            |addr| async move {
+                ensure!(addr == addrs[0], "backup unavailable");
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                Ok(addr)
+            },
+        )
+        .await?;
+        assert_eq!(winner, addrs[0]);
+        assert_eq!(
+            counters.dc_backup_started.load(Relaxed),
+            u64::from(delay > 150)
+        );
+        assert_eq!(counters.dc_backup_won.load(Relaxed), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn media_dc_all_stalled_respect_global_deadline() {
+    let counters = telemetry::Counters::default();
+    let addrs = [1, 2, 3].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+    let start = Instant::now();
+    let result = dial_dc(&addrs, Duration::from_millis(100), &counters, |_| {
+        std::future::pending::<Result<()>>()
+    })
+    .await;
+    assert!(result.is_err());
+    assert_eq!(start.elapsed(), Duration::from_millis(100));
+}
+
+#[tokio::test(start_paused = true)]
+async fn media_download_after_client_fin_preserves_two_mib_across_windows() -> Result<()> {
+    let stats = RelayStats::default();
+    let (mut dc, input) = tokio::io::duplex(32768);
+    let (output, mut client) = tokio::io::duplex(4096);
+    let cipher = || AesCtr::new_from_slices(&[0; 32], &[0; 16]);
+    let relay = relay_until_end(
+        &stats,
+        Duration::from_secs(60),
+        async { Ok(()) },
+        download(
+            input,
+            output,
+            cipher()?,
+            cipher()?,
+            true,
+            RELAY_WRITE_TIMEOUT,
+            &stats,
+        ),
+    );
+    let send = async {
+        for i in 0..8u8 {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            dc.write_all(&vec![i; 256 * 1024]).await?;
+        }
+        dc.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let receive = async {
+        let mut received = 0;
+        while received < 2 * 1024 * 1024 {
+            let mut hdr = [0; 5];
+            client.read_exact(&mut hdr).await?;
+            assert_eq!(hdr[..3], [0x17, 3, 3]);
+            let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+            assert!((1..=wire::MAX_RECORD).contains(&len));
+            let mut data = vec![0; len];
+            client.read_exact(&mut data).await?;
+            for byte in data {
+                assert_eq!(byte, (received / (256 * 1024)) as u8);
+                received += 1;
+            }
+        }
+        assert_eq!(client.read(&mut [0]).await?, 0);
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(relay, send, receive)?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn media_silent_dc_after_client_fin_still_times_out() {
+    let stats = RelayStats::default();
+    let start = Instant::now();
+    let result = relay_until_end(
+        &stats,
+        Duration::from_secs(60),
+        async { Ok(()) },
+        std::future::pending(),
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(start.elapsed(), CLIENT_EOF_REPLY_TIMEOUT);
+}
+
+#[test]
+fn media_rotation_is_independent_per_dc() {
+    let counters = telemetry::Counters::default();
+    for seq in 0..8 {
+        assert_eq!(counters.next_media_seq(-2), seq);
+        assert_eq!(counters.next_media_seq(2), 0);
+        assert_eq!(counters.next_media_seq(-4), seq);
+    }
 }

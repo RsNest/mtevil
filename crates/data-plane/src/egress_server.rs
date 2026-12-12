@@ -602,7 +602,7 @@ async fn egress_connection_after_magic<E: AsyncRead + AsyncWrite + Unpin>(
         let _ = edge.shutdown().await;
         return Ok(());
     }
-    let seq = counters.active.load(Relaxed) as usize;
+    let seq = counters.next_media_seq(raw_dc_id);
     let candidates =
         lookup_dc_candidates_with_overrides(dcs, &security.cfg.dc_media_overrides, raw_dc_id, seq);
     if candidates.is_empty() {
@@ -612,7 +612,7 @@ async fn egress_connection_after_magic<E: AsyncRead + AsyncWrite + Unpin>(
         let _ = edge.shutdown().await;
         bail!("DC not configured on egress");
     }
-    let mut dc = match connect_dc_candidates(&candidates, handshake).await {
+    let mut dc = match connect_dc_candidates(&candidates, handshake, &counters).await {
         Ok(stream) => stream,
         Err(_) => {
             if edge.write_all(&[EGRESS_ACK_ERR]).await.is_ok() {

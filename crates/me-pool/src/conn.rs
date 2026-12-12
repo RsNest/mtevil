@@ -641,7 +641,6 @@ impl MeConnection {
         proto: MeClientProto,
         ad_tag: Option<[u8; 16]>,
     ) -> Result<MeSession> {
-        ensure!(self.is_alive(), "ME connection is closed");
         let conn_id = self.shared.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(SESSION_INBOUND_QUEUE_CAP);
         {
@@ -650,6 +649,9 @@ impl MeConnection {
                 .sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            // shutdown_shared clears this same map. Never register a session
+            // after shutdown has already removed all receivers.
+            ensure!(self.is_alive(), "ME connection is closed");
             map.insert(conn_id, SessionEntry { tx });
         }
         Ok(MeSession {
