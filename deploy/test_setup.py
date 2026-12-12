@@ -4546,6 +4546,13 @@ class SetupValidationTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux Docker host")
     def test_linux_real_v040_to_head_update_matrix_and_rollback(self):
+        self._run_update_matrix("v0.4.0")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux Docker host")
+    def test_linux_real_v041_to_head_direct_split_and_rollback(self):
+        self._run_update_matrix("v0.4.1")
+
+    def _run_update_matrix(self, base_tag: str):
         import hashlib
         import http.server
         import ipaddress
@@ -4557,16 +4564,22 @@ class SetupValidationTests(unittest.TestCase):
             self.skipTest("no local mtevil image available")
 
         v040_img = "ghcr.io/rsnest/mtevil:v0.4.0"
-        setup.run(["docker", "pull", v040_img])
-        v040_id, _, _ = setup.inspect_image_metadata(v040_img)
+        base_img = f"{v040_img.rsplit(':', 1)[0]}:{base_tag}"
+        setup.run(["docker", "pull", base_img])
+        base_id, _, _ = setup.inspect_image_metadata(base_img)
         head_id, _, _ = setup.inspect_image_metadata(head_img)
-        self.assertIsNotNone(v040_id)
+        self.assertIsNotNone(base_id)
         self.assertIsNotNone(head_id)
-        self.assertNotEqual(v040_id, head_id)
+        self.assertNotEqual(base_id, head_id)
 
         repo_root = Path(__file__).resolve().parent.parent
-        v040_setup_bytes = subprocess.check_output(["git", "show", "v0.4.0:deploy/setup.py"], cwd=str(repo_root))
-        v040_ctl_bytes = subprocess.check_output(["git", "show", "v0.4.0:deploy/mtevilctl"], cwd=str(repo_root))
+        base_setup_bytes = subprocess.check_output(["git", "show", f"{base_tag}:deploy/setup.py"], cwd=str(repo_root))
+        base_ctl_bytes = subprocess.check_output(["git", "show", f"{base_tag}:deploy/mtevilctl"], cwd=str(repo_root))
+
+        if base_tag == "v0.4.1":
+            expected = subprocess.check_output(["git", "rev-parse", base_tag + "^{commit}"], cwd=repo_root, text=True).strip()
+            revision = setup.run(["docker", "image", "inspect", "--format", '{{index .Config.Labels "org.opencontainers.image.revision"}}', base_img]).stdout.strip()
+            self.assertEqual(revision, expected, "base image revision differs from release tag")
 
         head_setup_bytes = (repo_root / "deploy" / "setup.py").read_bytes()
         head_ctl_bytes = (repo_root / "deploy" / "mtevilctl").read_bytes()
@@ -4577,10 +4590,10 @@ class SetupValidationTests(unittest.TestCase):
             f"{hashlib.sha256(head_ctl_bytes).hexdigest()}  mtevilctl\n"
         ).encode("utf-8")
         assets_map = {
-            "/download/v0.4.1/install.sh": head_inst_bytes,
-            "/download/v0.4.1/setup.py": head_setup_bytes,
-            "/download/v0.4.1/mtevilctl": head_ctl_bytes,
-            "/download/v0.4.1/SHA256SUMS": sha_lines,
+            "/download/v0.4.2/install.sh": head_inst_bytes,
+            "/download/v0.4.2/setup.py": head_setup_bytes,
+            "/download/v0.4.2/mtevilctl": head_ctl_bytes,
+            "/download/v0.4.2/SHA256SUMS": sha_lines,
         }
         class _RelHandler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
@@ -4606,10 +4619,10 @@ class SetupValidationTests(unittest.TestCase):
 
         rel_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RelHandler)
         rel_port = rel_srv.server_address[1]
-        dl_base = f"http://127.0.0.1:{rel_port}/download/v0.4.1"
+        dl_base = f"http://{rel_srv.server_address[0]}:{rel_port}/download/v0.4.2"
         releases_payload = setup.json.dumps([
             {
-                "tag_name": "v0.4.1",
+                "tag_name": "v0.4.2",
                 "draft": False,
                 "prerelease": False,
                 "assets": [
@@ -4643,7 +4656,12 @@ class SetupValidationTests(unittest.TestCase):
                 check=False,
             )
 
-        def boot_v040_node(
+        def probe(base: list[str], role: str, phase: str) -> None:
+            ok, _ = setup.verify_telegram_e2e(base, attempts=2, delay_s=0.5)
+            self.assertTrue(ok, f"{role} {phase} probe-telegram failed")
+            print(f"UPDATE_PROBE | {base_tag} | {role} | {phase} | probe-telegram=PASS", flush=True)
+
+        def boot_base_node(
             d: Path,
             proj: str,
             role: str,
@@ -4655,9 +4673,9 @@ class SetupValidationTests(unittest.TestCase):
             extra_env: str = "",
         ) -> list[str]:
             d.mkdir(parents=True, exist_ok=True)
-            (d / "setup.py").write_bytes(v040_setup_bytes)
+            (d / "setup.py").write_bytes(base_setup_bytes)
             (d / "setup.py").chmod(0o755)
-            (d / "mtevilctl").write_bytes(v040_ctl_bytes)
+            (d / "mtevilctl").write_bytes(base_ctl_bytes)
             (d / "mtevilctl").chmod(0o755)
             hc_host = bind_ip if (network_host and bind_ip not in ("0.0.0.0", "::", "")) else "127.0.0.1"
             comp = setup.render_compose(
@@ -4674,7 +4692,7 @@ class SetupValidationTests(unittest.TestCase):
             (d / "compose.yaml").write_text(comp, encoding="utf-8")
             env_body = (
                 f"MTEVIL_PROJECT={proj}\n"
-                f"MTEVIL_IMAGE={v040_img}\n"
+                f"MTEVIL_IMAGE={base_img}\n"
                 f"MTEVIL_BIND={bind_ip}\n"
                 f"MTEVIL_PORT={host_port}\n"
                 + extra_env
@@ -4749,11 +4767,11 @@ class SetupValidationTests(unittest.TestCase):
                 root = Path(td)
                 dc_loop = [f"{i}=127.0.0.1:{dc_host.port}" for i in range(1, 6)]
 
-                # --- 1. DIRECT (v0.4.0 -> HEAD -> rollback) ---
+                # --- 1. DIRECT (base -> HEAD -> rollback) ---
                 p_dir = self._free_port()
                 d_dir = root / "direct"
                 proj_dir = f"mtevil-u-dir-{p_dir}"
-                base_dir = boot_v040_node(
+                base_dir = boot_base_node(
                     d_dir,
                     proj_dir,
                     "direct",
@@ -4770,24 +4788,26 @@ class SetupValidationTests(unittest.TestCase):
                     bind_ip="127.0.0.1",
                     host_port=p_dir,
                 )
-                self.assertEqual(setup.inspect_current_deployment(d_dir, proj_dir, v040_img)[0], v040_id)
-                self.assertTrue(setup.verify_telegram_e2e(base_dir, attempts=2, delay_s=0.5)[0])
+                self.assertEqual(setup.inspect_current_deployment(d_dir, proj_dir, base_img)[0], base_id)
+                probe(base_dir, "direct", "before")
                 r_up = run_ctl(d_dir, "update")
-                self.assertEqual(r_up.returncode, 0, msg=r_up.stdout + r_up.stderr)
+                self.assertEqual(r_up.returncode, 0, msg="controller step failed: r_up")
                 self.assertEqual(setup.inspect_current_deployment(d_dir, proj_dir, head_img)[0], head_id)
+                probe(base_dir, "direct", "HEAD")
                 r_rb = run_ctl(d_dir, "rollback")
-                self.assertEqual(r_rb.returncode, 0, msg=r_rb.stdout + r_rb.stderr)
-                self.assertEqual(setup.inspect_current_deployment(d_dir, proj_dir, v040_img)[0], v040_id)
-                print("UPDATE_MATRIX_RESULT | direct | v0.4.0=PASS | update=PASS | rollback=PASS", flush=True)
+                self.assertEqual(r_rb.returncode, 0, msg="controller step failed: r_rb")
+                self.assertEqual(setup.inspect_current_deployment(d_dir, proj_dir, base_img)[0], base_id)
+                probe(base_dir, "direct", "rollback")
+                print(f"UPDATE_MATRIX_RESULT | direct | {base_tag}=PASS | update=PASS | rollback=PASS", flush=True)
 
-                # --- 2. SPLIT edge -> egress (v0.4.0 -> HEAD -> rollback) ---
+                # --- 2. SPLIT edge -> egress (base -> HEAD -> rollback) ---
                 p_eg = self._free_port()
                 p_ed = self._free_port()
                 d_eg = root / "split_egress"
                 d_ed = root / "split_edge"
                 proj_eg = f"mtevil-u-eg-{p_eg}"
                 proj_ed = f"mtevil-u-ed-{p_ed}"
-                base_eg = boot_v040_node(
+                base_eg = boot_base_node(
                     d_eg,
                     proj_eg,
                     "egress",
@@ -4801,7 +4821,7 @@ class SetupValidationTests(unittest.TestCase):
                     bind_ip="127.0.0.1",
                     host_port=p_eg,
                 )
-                base_ed = boot_v040_node(
+                base_ed = boot_base_node(
                     d_ed,
                     proj_ed,
                     "edge",
@@ -4819,28 +4839,36 @@ class SetupValidationTests(unittest.TestCase):
                     bind_ip="127.0.0.1",
                     host_port=p_ed,
                 )
-                self.assertTrue(setup.verify_telegram_e2e(base_ed, attempts=2, delay_s=0.5)[0])
+                self.assertEqual(setup.inspect_current_deployment(d_eg, proj_eg, base_img)[0], base_id)
+                self.assertEqual(setup.inspect_current_deployment(d_ed, proj_ed, base_img)[0], base_id)
+                probe(base_ed, "split", "before")
                 r_eg_up = run_ctl(d_eg, "update")
-                self.assertEqual(r_eg_up.returncode, 0, msg=r_eg_up.stdout + r_eg_up.stderr)
+                self.assertEqual(r_eg_up.returncode, 0, msg="controller step failed: r_eg_up")
                 self.assertEqual(setup.inspect_current_deployment(d_eg, proj_eg, head_img)[0], head_id)
-                self.assertTrue(setup.verify_telegram_e2e(base_ed, attempts=2, delay_s=0.5)[0])
+                probe(base_ed, "split", "egress-updated")
                 r_ed_up = run_ctl(d_ed, "update")
-                self.assertEqual(r_ed_up.returncode, 0, msg=r_ed_up.stdout + r_ed_up.stderr)
+                self.assertEqual(r_ed_up.returncode, 0, msg="controller step failed: r_ed_up")
                 self.assertEqual(setup.inspect_current_deployment(d_ed, proj_ed, head_img)[0], head_id)
+                probe(base_ed, "split", "HEAD")
                 r_ed_rb = run_ctl(d_ed, "rollback")
-                self.assertEqual(r_ed_rb.returncode, 0, msg=r_ed_rb.stdout + r_ed_rb.stderr)
+                self.assertEqual(r_ed_rb.returncode, 0, msg="controller step failed: r_ed_rb")
+                self.assertEqual(setup.inspect_current_deployment(d_ed, proj_ed, base_img)[0], base_id)
+                probe(base_ed, "split", "edge-rolled-back")
                 r_eg_rb = run_ctl(d_eg, "rollback")
-                self.assertEqual(r_eg_rb.returncode, 0, msg=r_eg_rb.stdout + r_eg_rb.stderr)
-                self.assertEqual(setup.inspect_current_deployment(d_ed, proj_ed, v040_img)[0], v040_id)
-                self.assertEqual(setup.inspect_current_deployment(d_eg, proj_eg, v040_img)[0], v040_id)
-                self.assertTrue(setup.verify_telegram_e2e(base_ed, attempts=2, delay_s=0.5)[0])
-                print("UPDATE_MATRIX_RESULT | split (edge->egress) | v0.4.0=PASS | update=PASS | rollback=PASS", flush=True)
+                self.assertEqual(r_eg_rb.returncode, 0, msg="controller step failed: r_eg_rb")
+                self.assertEqual(setup.inspect_current_deployment(d_ed, proj_ed, base_img)[0], base_id)
+                self.assertEqual(setup.inspect_current_deployment(d_eg, proj_eg, base_img)[0], base_id)
+                probe(base_ed, "split", "rollback")
+                print(f"UPDATE_MATRIX_RESULT | split (edge->egress) | {base_tag}=PASS | update=PASS | rollback=PASS", flush=True)
 
-                # --- 3. SHARED-443 LOOPBACK (v0.4.0 -> HEAD -> rollback) ---
+                if base_tag == "v0.4.1":
+                    return  # Remaining cases exercise the v0.4.0 proxy protocol migration.
+
+                # --- 3. SHARED-443 LOOPBACK (base -> HEAD -> rollback) ---
                 p_sh = self._free_port()
                 d_sh = root / "shared443"
                 proj_sh = f"mtevil-u-sh-{p_sh}"
-                base_sh = boot_v040_node(
+                base_sh = boot_base_node(
                     d_sh,
                     proj_sh,
                     "direct",
@@ -4861,18 +4889,18 @@ class SetupValidationTests(unittest.TestCase):
                 )
                 self.assertTrue(setup.verify_telegram_e2e(base_sh, attempts=2, delay_s=0.5)[0])
                 r_sh_up = run_ctl(d_sh, "update")
-                self.assertEqual(r_sh_up.returncode, 0, msg=r_sh_up.stdout + r_sh_up.stderr)
+                self.assertEqual(r_sh_up.returncode, 0, msg="controller step failed: r_sh_up")
                 self.assertEqual(setup.inspect_current_deployment(d_sh, proj_sh, head_img)[0], head_id)
                 r_sh_rb = run_ctl(d_sh, "rollback")
-                self.assertEqual(r_sh_rb.returncode, 0, msg=r_sh_rb.stdout + r_sh_rb.stderr)
-                self.assertEqual(setup.inspect_current_deployment(d_sh, proj_sh, v040_img)[0], v040_id)
+                self.assertEqual(r_sh_rb.returncode, 0, msg="controller step failed: r_sh_rb")
+                self.assertEqual(setup.inspect_current_deployment(d_sh, proj_sh, base_img)[0], base_id)
                 print("UPDATE_MATRIX_RESULT | shared-443 loopback | v0.4.0=PASS | update=PASS | rollback=PASS", flush=True)
 
                 # --- 4. BRIDGE + REVERSE PROXY WITH proxy_protocol ---
                 p_br = self._free_port()
                 d_br = root / "bridge_pp"
                 proj_br = f"mtevil-u-br-{p_br}"
-                base_br = boot_v040_node(
+                base_br = boot_base_node(
                     d_br,
                     proj_br,
                     "direct",
@@ -4955,20 +4983,20 @@ class SetupValidationTests(unittest.TestCase):
                 self.assertIn("--proxy-protocol-allow-from", r_br_fail.stderr)
                 self.assertIn(br_gw_cidr, r_br_fail.stderr)
                 self.assertEqual(setup.run(base_br + ["ps", "-q", "mtevil"]).stdout.strip(), cid_before_br)
-                self.assertEqual(setup.inspect_current_deployment(d_br, proj_br, v040_img)[0], v040_id)
+                self.assertEqual(setup.inspect_current_deployment(d_br, proj_br, base_img)[0], base_id)
                 check_via_reverse_proxy()
 
                 # 4b. Update with --proxy-protocol-allow-from succeeds and external reverse proxy works!
                 r_br_ok = run_ctl(d_br, "update", "--proxy-protocol-allow-from", br_gw_cidr)
-                self.assertEqual(r_br_ok.returncode, 0, msg=r_br_ok.stdout + r_br_ok.stderr)
+                self.assertEqual(r_br_ok.returncode, 0, msg="controller step failed: r_br_ok")
                 self.assertTrue((d_br / "config.json.pre-v041-pp.bak").is_file())
                 self.assertEqual(setup.inspect_current_deployment(d_br, proj_br, head_img)[0], head_id)
                 check_via_reverse_proxy()
 
                 # 4c. Rollback restores v0.4.0 cleanly (strips proxy_protocol_allow_from) and reverse proxy works!
                 r_br_rb = run_ctl(d_br, "rollback")
-                self.assertEqual(r_br_rb.returncode, 0, msg=r_br_rb.stdout + r_br_rb.stderr)
-                self.assertEqual(setup.inspect_current_deployment(d_br, proj_br, v040_img)[0], v040_id)
+                self.assertEqual(r_br_rb.returncode, 0, msg="controller step failed: r_br_rb")
+                self.assertEqual(setup.inspect_current_deployment(d_br, proj_br, base_img)[0], base_id)
                 self.assertNotIn(
                     "proxy_protocol_allow_from",
                     setup.json.loads((d_br / "config.json").read_text(encoding="utf-8")),
@@ -4995,7 +5023,7 @@ class SetupValidationTests(unittest.TestCase):
 
                 d_tun = root / "host_tunnel"
                 proj_tun = f"mtevil-u-tun-{p_tun}"
-                base_tun = boot_v040_node(
+                base_tun = boot_base_node(
                     d_tun,
                     proj_tun,
                     "direct",
@@ -5021,12 +5049,12 @@ class SetupValidationTests(unittest.TestCase):
                 self.assertEqual(setup.run(base_tun + ["ps", "-q", "mtevil"]).stdout.strip(), cid_before_tun)
 
                 r_tun_ok = run_ctl(d_tun, "update", "--proxy-protocol-allow-from", priv_subnet)
-                self.assertEqual(r_tun_ok.returncode, 0, msg=r_tun_ok.stdout + r_tun_ok.stderr)
+                self.assertEqual(r_tun_ok.returncode, 0, msg="controller step failed: r_tun_ok")
                 self.assertEqual(setup.inspect_current_deployment(d_tun, proj_tun, head_img)[0], head_id)
 
                 r_tun_rb = run_ctl(d_tun, "rollback")
-                self.assertEqual(r_tun_rb.returncode, 0, msg=r_tun_rb.stdout + r_tun_rb.stderr)
-                self.assertEqual(setup.inspect_current_deployment(d_tun, proj_tun, v040_img)[0], v040_id)
+                self.assertEqual(r_tun_rb.returncode, 0, msg="controller step failed: r_tun_rb")
+                self.assertEqual(setup.inspect_current_deployment(d_tun, proj_tun, base_img)[0], base_id)
                 self.assertTrue(setup.verify_telegram_e2e(base_tun, attempts=2, delay_s=0.5)[0])
                 print("UPDATE_MATRIX_RESULT | host-network tunnel subnet | v0.4.0=PASS | pre_stop_explain=PASS | update_with_flag=PASS | rollback=PASS", flush=True)
         finally:

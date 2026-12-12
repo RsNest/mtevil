@@ -85,6 +85,8 @@ jobs:
           cargo +nightly fuzz build --target x86_64-unknown-linux-gnu
           targets=$(cargo +nightly fuzz list)
           test -n "$targets"
+          echo "cargo fuzz list:"
+          echo "$targets"
           # Each target owns its corpus. Propagate any failed worker via xargs.
           printf '%s\n' "$targets" | xargs -P 3 -n 1 bash -c '
             echo "=== Fuzzing $1 (60s) ==="
