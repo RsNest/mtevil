@@ -3263,6 +3263,39 @@ class SetupValidationTests(unittest.TestCase):
         for invalid in ("0.3.3", "v01.2.3", "v1.2", "main", "v1.0.0-"):
             self.assertIsNone(mod.RELEASE_TAG.fullmatch(invalid), invalid)
 
+    def test_announce_release_short_summary_and_prose(self):
+        spec = importlib.util.spec_from_file_location(
+            "announce_release",
+            Path(__file__).resolve().parent.parent / ".github" / "announce_release.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        message = mod.build_message("v0.4.2", {})
+        self.assertIn("150 мс", message)
+        self.assertIn("WS/WSS", message)
+        self.assertEqual(message.count("• "), 5)
+        self.assertNotIn("Как проверить", message)
+        self.assertNotIn("Обновление опубликовано", message)
+        self.assertIn("<code>mtevilctl update</code>", message)
+
+        notes = """# Заголовок
+## Передача
+Исправили загрузку. Технические подробности.
+## Метрики
+Добавили `a & b`.
+## Как проверить
+- Инструкция
+<!-- internal -->
+"""
+        prose = mod.build_message("v9.9.9-rc.1", {"body": notes})
+        self.assertIn("• Исправили загрузку.", prose)
+        self.assertIn("• Добавили <code>a &amp; b</code>.", prose)
+        self.assertNotIn("подробности", prose)
+        self.assertNotIn("Инструкция", prose)
+        self.assertIn("update --prerelease", prose)
+        with self.assertRaises(ValueError):
+            mod.build_message("v9.9.9", {"body": "# Пустой релиз"})
+
     def test_announce_release_pins_only_stable_releases(self):
         import importlib.util
         import os
@@ -3289,7 +3322,7 @@ class SetupValidationTests(unittest.TestCase):
                 mod,
                 "github_api",
                 side_effect=[
-                    {"id": 99, "draft": False, "body": "", "html_url": f"https://github.com/RsNest/mtevil/releases/tag/{tag}"},
+                    {"id": 99, "draft": False, "body": "- Исправили подключение", "html_url": "mock-release"},
                     {},
                 ],
             ), mock.patch.object(
@@ -3320,7 +3353,7 @@ class SetupValidationTests(unittest.TestCase):
             mod,
             "github_api",
             side_effect=[
-                {"id": 99, "draft": False, "body": "", "html_url": "https://github.com/RsNest/mtevil/releases/tag/v0.3.4"},
+                {"id": 99, "draft": False, "body": "- Исправили подключение", "html_url": "mock-release"},
                 {},
             ],
         ), mock.patch.object(
