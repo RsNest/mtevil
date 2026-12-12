@@ -49,6 +49,47 @@ def md_inline_to_html(text):
     return escaped
 
 
+def release_highlights(notes):
+    """Prefer a curated summary, otherwise use one sentence per change."""
+    curated, changes = [], []
+    section = ""
+    fence = None
+    first_paragraph = True
+    for raw in re.sub(r"<!--.*?-->", "", notes, flags=re.S).splitlines():
+        line = raw.strip()
+        if line.startswith(("```", "~~~")):
+            if fence is None:
+                fence = line[:3]
+            elif line.startswith(fence):
+                fence = None
+            continue
+        if fence or not line:
+            continue
+        heading = re.match(r"^#{1,6}\s+(.+)$", line)
+        if heading:
+            section = heading[1].strip().casefold().rstrip(":")
+            first_paragraph = True
+            continue
+        if section.startswith(("как проверить", "как обновить", "порядок обновления",
+                               "откат", "известные ограничения", "проверка", "new contributors")):
+            continue
+        if line.startswith(("|", ">", "#")) or raw.startswith("    "):
+            continue
+        bullet = re.match(r"^[-*•]\s+(.+)$", line)
+        if not bullet and not first_paragraph:
+            continue
+        first_paragraph = False
+        item = bullet[1] if bullet else line
+        item = re.split(r"\s+by @\S+\s+in https?://", item, maxsplit=1)[0].strip()
+        if not item or item.lstrip("*").lower().startswith(("full changelog", "@", "http")):
+            continue
+        if section == "коротко":
+            curated.append(item)
+        else:
+            changes.append(re.split(r"(?<=[.!?])\s+", item, maxsplit=1)[0])
+    return list(dict.fromkeys(curated or changes))[:5]
+
+
 def build_message(tag, release):
     notes_file = NOTES_DIR / f"{tag}.md"
     notes = notes_file.read_text(encoding="utf-8") if notes_file.is_file() else (release.get("body") or "")
@@ -57,77 +98,22 @@ def build_message(tag, release):
     rc_label = " <i>(предварительный релиз)</i>" if is_rc else ""
     header = f"{badge} <b>mtevil {html.escape(tag)}</b>{rc_label}"
 
-    blocks = []
-    intro_lines = []
-    current_bullets = []
-    current_section = None
-    seen_section = False
-
-    def flush_section():
-        if not current_bullets:
-            return
-        if current_section:
-            blocks.append(f"<b>{html.escape(current_section)}</b>\n" + "\n".join(current_bullets))
-        else:
-            blocks.append("\n".join(current_bullets))
-        current_bullets.clear()
-
-    for raw_line in notes.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        if line.startswith("# ") and not seen_section and not current_bullets:
-            continue
-        sec_match = re.match(r"^#{2,3}\s+(.+)$", line)
-        if sec_match:
-            flush_section()
-            seen_section = True
-            current_section = sec_match.group(1).strip()
-            continue
-        bullet = re.match(r"^[-*]\s+(.+)$", line)
-        if bullet:
-            seen_section = True
-            summary = re.split(r"\s+by @\S+\s+in https?://", bullet[1], maxsplit=1)[0].strip()
-            if not summary or summary.lower().startswith("full changelog") or summary.startswith(("@", "http")):
-                continue
-            current_bullets.append("• " + md_inline_to_html(summary))
-            continue
-        if not seen_section:
-            quote = re.sub(r"^>\s*", "", line)
-            intro_lines.append(md_inline_to_html(quote))
-
-    flush_section()
-
-    if not blocks:
-        blocks.append("• Обновление опубликовано. Подробный список изменений доступен на GitHub.")
-
     update_cmd = "mtevilctl update --prerelease" if is_rc else "mtevilctl update"
     footer = (
         "<b>Как обновиться:</b>\n"
         f"<code>{update_cmd}</code>"
     )
 
-    parts = [header]
-    if intro_lines:
-        parts.append("<i>" + " ".join(intro_lines) + "</i>")
-    parts.extend(blocks)
-    parts.append(footer)
-
-    message = "\n\n".join(parts)
-    if len(message) > TELEGRAM_MAX_LEN:
-        # Trim middle blocks cleanly if a future changelog is unusually long.
-        trimmed_parts = [header]
-        if intro_lines:
-            trimmed_parts.append("<i>" + " ".join(intro_lines) + "</i>")
-        budget = TELEGRAM_MAX_LEN - len(header) - len(footer) - 64
-        for blk in blocks:
-            if len("\n\n".join(trimmed_parts)) + len(blk) <= budget:
-                trimmed_parts.append(blk)
-            else:
-                break
-        trimmed_parts.append(footer)
-        message = "\n\n".join(trimmed_parts)
-    return message
+    bullets = []
+    for item in release_highlights(notes):
+        if len(item) > 200:
+            item = item[:199].rsplit(" ", 1)[0] + "…"
+        line = "• " + md_inline_to_html(item)
+        if len(header) + len(footer) + len("\n".join(bullets + [line])) + 4 <= TELEGRAM_MAX_LEN:
+            bullets.append(line)
+    if not bullets:
+        raise ValueError("Нет описания изменений. Добавьте список под заголовком «## Коротко».")
+    return "\n\n".join([header, "\n".join(bullets), footer])
 
 
 def send_telegram(token, chat, thread_id, text, release_url):
@@ -219,7 +205,11 @@ def main(tag):
         print(f"Skipping {tag}: announcement already attempted in this Telegram topic.")
         return 0
 
-    text = build_message(tag, release)
+    try:
+        text = build_message(tag, release)
+    except ValueError as error:
+        print(f"::error::{error}")
+        return 1
     release_endpoint = f"{releases}/{release['id']}"
     github_api(release_endpoint, {"body": body + "\n\n" + marker + "\n"})
     delivery, detail = send_telegram(token, chat, thread_id, text, release["html_url"])
