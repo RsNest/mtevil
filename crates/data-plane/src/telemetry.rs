@@ -98,6 +98,9 @@ pub struct Counters {
     pub replay_full: AtomicU64,
     pub replay_flush_failed: AtomicU64,
     pub forced_close: AtomicU64,
+    dc_rotation: [std::sync::atomic::AtomicUsize; 5],
+    pub dc_backup_started: AtomicU64,
+    pub dc_backup_won: AtomicU64,
     pub dc_self_check_ok: AtomicU64,
     pub dc_self_check_failed: AtomicU64,
     pub cover_dns_fail: AtomicU64,
@@ -117,6 +120,15 @@ pub struct Counters {
 }
 
 impl Counters {
+    // Only negative DC IDs use rotation. Unrelated traffic must not advance
+    // the cursor or pin repeated media requests to the same endpoint.
+    pub fn next_media_seq(&self, dc: i16) -> usize {
+        match dc {
+            -5..=-1 => self.dc_rotation[(-dc - 1) as usize].fetch_add(1, Ordering::Relaxed),
+            _ => 0,
+        }
+    }
+
     pub fn record_client_hello_incomplete(
         &self,
         received_bytes: usize,
@@ -234,6 +246,8 @@ impl Counters {
             "replay_full": self.replay_full.load(Ordering::Relaxed),
             "replay_flush_failed": self.replay_flush_failed.load(Ordering::Relaxed),
             "forced_close": self.forced_close.load(Ordering::Relaxed),
+            "dc_backup_started": self.dc_backup_started.load(Ordering::Relaxed),
+            "dc_backup_won": self.dc_backup_won.load(Ordering::Relaxed),
             "dc_self_check_ok": self.dc_self_check_ok.load(Ordering::Relaxed),
             "dc_self_check_failed": self.dc_self_check_failed.load(Ordering::Relaxed),
             "cover_dns_fail": self.cover_dns_fail.load(Ordering::Relaxed),
@@ -332,6 +346,13 @@ impl Counters {
             "# HELP mtevil_breaker_state Egress circuit breaker state (0=healthy, 1=open, 2=probing)"
         );
         let _ = writeln!(out, "# TYPE mtevil_breaker_state gauge");
+        for (name, value) in [
+            ("dc_backup_started", &self.dc_backup_started),
+            ("dc_backup_won", &self.dc_backup_won),
+        ] {
+            let _ = writeln!(out, "# TYPE mtevil_{name}_total counter");
+            let _ = writeln!(out, "mtevil_{name}_total {}", value.load(Ordering::Relaxed));
+        }
         for (node, state) in breaker_states {
             let escaped = node.replace('\\', "\\\\").replace('"', "\\\"");
             let _ = writeln!(out, "mtevil_breaker_state{{node=\"{escaped}\"}} {state}");

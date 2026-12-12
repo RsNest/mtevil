@@ -383,9 +383,21 @@ pub(crate) async fn relay_until_end_with_drain(
             result = &mut upload => {
                 result?;
                 // A client FIN still allows the DC to finish its reply.
-                match timeout(CLIENT_EOF_REPLY_TIMEOUT, download).await {
-                    Ok(result) => result,
-                    Err(error) => stats.failed("dc_reply_drain_timeout", error.into()),
+                // Keep the same download future across windows. Recreating it
+                // would lose partially written records and cipher state.
+                use std::sync::atomic::Ordering::Relaxed;
+                let mut bytes = stats.downloaded.load(Relaxed);
+                loop {
+                    match timeout(CLIENT_EOF_REPLY_TIMEOUT, &mut download).await {
+                        Ok(result) => break result,
+                        Err(error) => {
+                            let current = stats.downloaded.load(Relaxed);
+                            if current == bytes {
+                                break stats.failed("dc_reply_drain_timeout", error.into());
+                            }
+                            bytes = current;
+                        }
+                    }
                 }
             }
         }
