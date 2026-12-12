@@ -3183,8 +3183,15 @@ class SetupValidationTests(unittest.TestCase):
                 self.assertTrue(ok_before, msg=detail_before)
 
                 # 2. Build a distinct failing candidate image under the exact same shared_tag.
+                # Compose run passes --check-config explicitly. Run that check
+                # normally and simulate a hung service only on compose up.
+                entrypoint = [
+                    "/bin/sh", "-c",
+                    'if [ "$#" -gt 0 ]; then exec /usr/local/bin/mtevil "$@"; fi; exec sleep 300',
+                    "rollback-fixture",
+                ]
                 (Path(bad_ctx) / "Dockerfile").write_text(
-                    f'FROM {shared_tag}\nENTRYPOINT ["/bin/sh", "-c", "sleep 300"]\n',
+                    f"FROM {shared_tag}\nENTRYPOINT {setup.json.dumps(entrypoint)}\nCMD []\n",
                     encoding="utf-8",
                 )
                 setup.run(["docker", "build", "-t", shared_tag, bad_ctx])
@@ -3194,8 +3201,11 @@ class SetupValidationTests(unittest.TestCase):
 
                 # 3. Reconfigure with --self-steal using shared_tag: pins orig_img_id, fails healthcheck/HTTPS, rolls back.
                 orig_wait = setup.wait_healthy
+                started_images = []
 
                 def fast_wait(b, timeout_s=45):
+                    cid = setup.run(b + ["ps", "-q", setup.compose_service(b)]).stdout.strip()
+                    started_images.append(setup.run(["docker", "inspect", "-f", "{{.Image}}", cid]).stdout.strip())
                     return orig_wait(b, timeout_s=6)
 
                 with (
@@ -3210,6 +3220,7 @@ class SetupValidationTests(unittest.TestCase):
                     rc = setup.main()
                 self.assertEqual(rc, 1)
 
+                self.assertIn(bad_img_id, started_images, "candidate did not reach the health check")
                 restored_id, _, _ = setup.inspect_current_deployment(d, proj, f"mtevil:rollback-{proj}")
                 self.assertEqual(restored_id, orig_img_id)
                 ok_after, detail_after = setup.verify_telegram_e2e(base, attempts=2, delay_s=0.5, dc=2)
