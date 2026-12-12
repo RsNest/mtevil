@@ -816,6 +816,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn media_pool_reuses_idle_connection_before_busy_one() -> Result<()> {
+        let secret = vec![0x66; 128];
+        let first = spawn_mock_me_server(secret.clone()).await?;
+        let second = spawn_mock_me_server(secret.clone()).await?;
+        let conf = format!(
+            "default 2;\nproxy_for 2 {};\nproxy_for 2 {};\n",
+            first.addr, second.addr
+        );
+        let pool = MePool::start(
+            MeConfigBundle::from_raw(secret, &conf)?,
+            MePoolConfig::default(),
+        );
+        timeout(Duration::from_secs(3), async {
+            while pool.health().alive_connections < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let open = || pool.open_session(-2, None, MeClientProto::PaddedIntermediate, None);
+        let mut busy = open()?;
+        let other = open()?;
+        drop(other);
+        // A pure round robin would assign the third session to the busy socket.
+        let mut media = open()?;
+        for session in [&mut busy, &mut media] {
+            session.send_frame(&[0x11; 16]).await?;
+            let reply = timeout(Duration::from_secs(2), session.recv_frame()).await?;
+            assert_eq!(reply, Some(vec![0x11; 16]));
+        }
+        for server in [&first, &second] {
+            assert_eq!(
+                server
+                    .observed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len(),
+                1
+            );
+        }
+        pool.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn hot_swap_config_without_breaking_existing_sessions() -> Result<()> {
         let secret = vec![0x66; 128];
         let srv1 = spawn_mock_me_server(secret.clone()).await?;
