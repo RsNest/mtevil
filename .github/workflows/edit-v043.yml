@@ -1,0 +1,48 @@
+name: Correct v0.4.3 Telegram post
+on:
+  push:
+    branches: [maintenance/telegram-v043-message44]
+permissions:
+  contents: read
+jobs:
+  edit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: "cf7da37f5db9699f6ce872822daf6ec9febe4318"
+      - name: Edit the existing v0.4.3 announcement only
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          from urllib.request import urlopen, Request
+          from urllib.error import HTTPError, URLError
+          sys.path.insert(0, ".github")
+          import announce_release as bot
+          url = "https://github.com/RsNest/mtevil/releases/tag/v0.4.3"
+          with urlopen("https://api.github.com/repos/RsNest/mtevil/releases/489234112", timeout=15) as response:
+              release = json.load(response)
+          if release["html_url"] != url or "<!-- mtevil-telegram-announced @mtevil_chat/22 -->" not in release["body"]:
+              sys.exit("Unexpected release or topic")
+          text = bot.build_message("v0.4.3", release)
+          if "mtevilctl doctor" not in text or text.count("•") != 4:
+              sys.exit("Invalid summary")
+          payload = bot.telegram_payload("@mtevil_chat", 22, text, url)
+          del payload["message_thread_id"]
+          payload["message_id"] = 44
+          request = Request("https://api.telegram.org/bot" + os.environ["TELEGRAM_BOT_TOKEN"] + "/editMessageText",
+                            data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+          try:
+              with urlopen(request, timeout=20) as response:
+                  result = json.load(response)["result"]
+          except HTTPError as exc:
+              sys.exit("Telegram rejected the edit: HTTP " + str(exc.code))
+          except (URLError, OSError, ValueError):
+              sys.exit("Telegram edit status unknown")
+          if result.get("message_id") != 44 or result.get("message_thread_id") != 22 or "mtevilctl doctor" not in result.get("text", ""):
+              sys.exit("Could not verify the returned message")
+          print("Verified message 44 in topic 22, buttons:", len(result["reply_markup"]["inline_keyboard"][0]))
+          PY
