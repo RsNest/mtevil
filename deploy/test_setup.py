@@ -3,6 +3,7 @@
 import contextlib
 import importlib.util
 import io
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -335,11 +336,53 @@ class SetupValidationTests(unittest.TestCase):
         env_img = setup.os.environ.get("MTEVIL_TEST_IMAGE")
         candidates = ([env_img] if env_img else []) + ["mtevil:wizard-test", "ghcr.io/rsnest/mtevil:v0.1.0-alpha.5"]
         for candidate in candidates:
-            if subprocess.run(["docker", "image", "inspect", candidate], capture_output=True).returncode == 0:
+            try:
+                rc = subprocess.run(["docker", "image", "inspect", candidate], capture_output=True).returncode
+            except FileNotFoundError:
+                return None
+            if rc == 0:
                 return candidate
         return None
 
+    def _namespace(self) -> str:
+        raw = os.environ.get("MTEVIL_TEST_NAMESPACE") or f"p{os.getpid()}"
+        ns = "".join(ch for ch in raw.lower() if ch.isalnum())[-12:]
+        return ns or "p"
+
+    def _assert_clean_down(self, base: list[str]) -> None:
+        stopped = subprocess.run(
+            base + ["down", "-v", "--remove-orphans"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        ps = subprocess.run(
+            base + ["ps", "-q", setup.compose_service(base)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(ps.returncode, 0, ps.stderr)
+        self.assertEqual(ps.stdout.strip(), "", "container still running after down")
+
     def _free_port(self) -> int:
+        # Parallel workers get disjoint non-ephemeral port ranges; the cursor
+        # keeps repeated calls inside one test distinct.
+        worker = int(os.environ.get("MTEVIL_TEST_WORKER_INDEX") or 0)
+        base = 18000 + (worker % 20) * 500
+        cursor = getattr(self, "_port_cursor", base)
+        for offset in range(500):
+            port = base + ((cursor - base + offset) % 500)
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            finally:
+                s.close()
+            self._port_cursor = base + ((port - base + 1) % 500)
+            return port
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -353,7 +396,7 @@ class SetupValidationTests(unittest.TestCase):
         free_port = self._free_port()
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
-            project = f"mtevil-short-test-{free_port}"
+            project = f"mtevil-short-{self._namespace()}-{free_port}"
             # Fresh Simple mode when public IPv4 is detected and default port (443) is free:
             # ONLY 2 prompts (mode selection + final confirmation)!
             # Here we test free port via is_port_available mock for 443 OR fallback to free_port.
@@ -383,6 +426,16 @@ class SetupValidationTests(unittest.TestCase):
                 # Telegram link must appear on its own line.
                 link_lines = [ln for ln in out.splitlines() if ln.startswith(f"https://t.me/proxy?server=127.0.0.1&port={free_port}&secret=")]
                 self.assertEqual(len(link_lines), 1, out)
+                base = setup.compose_cmd(d, project)
+                ps = subprocess.run(
+                    base + ["ps", "-q", setup.compose_service(base)],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(ps.returncode, 0, ps.stderr)
+                self.assertTrue(ps.stdout.strip(), "container is not running after start")
+                self._assert_clean_down(base)
             finally:
                 base = setup.compose_cmd(d, project)
                 if (d / "compose.yaml").exists():
@@ -395,7 +448,7 @@ class SetupValidationTests(unittest.TestCase):
         free_port = self._free_port()
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
-            project = f"mtevil-port-test-{free_port}"
+            project = f"mtevil-port-{self._namespace()}-{free_port}"
             # Simple mode: 1 -> IP detected -> 443 busy -> enter free_port -> confirm y
             stdin_data = f"1\n{free_port}\ny\n"
             out_buf = io.StringIO()
@@ -415,6 +468,7 @@ class SetupValidationTests(unittest.TestCase):
                 self.assertNotIn("\x1b[", out)
                 self.assertIn("Порт 443 уже занят на этом сервере.", out)
                 self.assertIn(f"https://t.me/proxy?server=127.0.0.1&port={free_port}&secret=", out)
+                self._assert_clean_down(setup.compose_cmd(d, project))
             finally:
                 base = setup.compose_cmd(d, project)
                 if (d / "compose.yaml").exists():
@@ -634,9 +688,10 @@ class SetupValidationTests(unittest.TestCase):
             d_eg1 = Path(td_eg1)
             d_eg2 = Path(td_eg2)
             d_edge = Path(td_edge)
-            p_eg1 = f"mtevil-eg1-{eg1_port}"
-            p_eg2 = f"mtevil-eg2-{eg2_port}"
-            p_edge = f"mtevil-edge-{edge_port}"
+            ns = self._namespace()
+            p_eg1 = f"mtevil-eg1-{ns}-{eg1_port}"
+            p_eg2 = f"mtevil-eg2-{ns}-{eg2_port}"
+            p_edge = f"mtevil-edge-{ns}-{edge_port}"
             try:
                 # 1. Start real Egress 1 with old_tok and point its DCs to distinguishable mock DC 1.
                 stdin_eg1 = f"3\n127.0.0.1\n{eg1_port}\ny\nn\n{old_tok}\n"
@@ -3148,8 +3203,9 @@ class SetupValidationTests(unittest.TestCase):
             self.skipTest("no local mtevil image available")
 
         port = self._free_port()
-        proj = f"mtevil-twoimg-{port}"
-        shared_tag = f"mtevil:test-two-img-{port}"
+        ns = self._namespace()
+        proj = f"mtevil-twoimg-{ns}-{port}"
+        shared_tag = f"mtevil:test-two-img-{ns}-{port}"
         dc = _MockTelegramDcServer()
         setup.run(["docker", "image", "tag", image, shared_tag])
 
@@ -3575,8 +3631,9 @@ class SetupValidationTests(unittest.TestCase):
         mtevil_port = next_distinct_port()
         tp_listen_port = next_distinct_port()
         tp_admin_port = next_distinct_port()
-        proj = f"mtevil-wp-{mtevil_port}"
-        tp_tag = f"mtevil-tproxy:test-{mtevil_port}"
+        ns = self._namespace()
+        proj = f"mtevil-wp-{ns}-{mtevil_port}"
+        tp_tag = f"mtevil-tproxy:test-{ns}-{mtevil_port}"
         dc = _MockTelegramDcServer()
 
         with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as tp_ctx:
@@ -4050,8 +4107,11 @@ class SetupValidationTests(unittest.TestCase):
 
             eg_dir = root / "egress"
             edge_dir = root / "edge"
-            eg_base = setup.compose_cmd(eg_dir, f"mtevil-eg-wss-{os.getpid()}")
-            edge_base = setup.compose_cmd(edge_dir, f"mtevil-ed-wss-{os.getpid()}")
+            ns = self._namespace()
+            eg_project = f"mtevil-eg-wss-{ns}"
+            edge_project = f"mtevil-ed-wss-{ns}"
+            eg_base = setup.compose_cmd(eg_dir, eg_project)
+            edge_base = setup.compose_cmd(edge_dir, edge_project)
             try:
                 # 3. Deploy egress container with --egress-ws
                 stdin_eg = "\n".join(
@@ -4073,7 +4133,7 @@ class SetupValidationTests(unittest.TestCase):
                             "--dir",
                             str(eg_dir),
                             "--project",
-                            f"mtevil-eg-wss-{os.getpid()}",
+                            eg_project,
                             "--image",
                             img,
                             "--no-build",
@@ -4124,7 +4184,7 @@ class SetupValidationTests(unittest.TestCase):
                             "--dir",
                             str(edge_dir),
                             "--project",
-                            f"mtevil-ed-wss-{os.getpid()}",
+                            edge_project,
                             "--image",
                             img,
                             "--no-build",
@@ -4766,11 +4826,12 @@ class SetupValidationTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
                 dc_loop = [f"{i}=127.0.0.1:{dc_host.port}" for i in range(1, 6)]
+                ns = self._namespace()
 
                 # --- 1. DIRECT (base -> HEAD -> rollback) ---
                 p_dir = self._free_port()
                 d_dir = root / "direct"
-                proj_dir = f"mtevil-u-dir-{p_dir}"
+                proj_dir = f"mtevil-u-dir-{ns}-{p_dir}"
                 base_dir = boot_base_node(
                     d_dir,
                     proj_dir,
@@ -4805,8 +4866,8 @@ class SetupValidationTests(unittest.TestCase):
                 p_ed = self._free_port()
                 d_eg = root / "split_egress"
                 d_ed = root / "split_edge"
-                proj_eg = f"mtevil-u-eg-{p_eg}"
-                proj_ed = f"mtevil-u-ed-{p_ed}"
+                proj_eg = f"mtevil-u-eg-{ns}-{p_eg}"
+                proj_ed = f"mtevil-u-ed-{ns}-{p_ed}"
                 base_eg = boot_base_node(
                     d_eg,
                     proj_eg,
@@ -4867,7 +4928,7 @@ class SetupValidationTests(unittest.TestCase):
                 # --- 3. SHARED-443 LOOPBACK (base -> HEAD -> rollback) ---
                 p_sh = self._free_port()
                 d_sh = root / "shared443"
-                proj_sh = f"mtevil-u-sh-{p_sh}"
+                proj_sh = f"mtevil-u-sh-{ns}-{p_sh}"
                 base_sh = boot_base_node(
                     d_sh,
                     proj_sh,
@@ -4899,7 +4960,7 @@ class SetupValidationTests(unittest.TestCase):
                 # --- 4. BRIDGE + REVERSE PROXY WITH proxy_protocol ---
                 p_br = self._free_port()
                 d_br = root / "bridge_pp"
-                proj_br = f"mtevil-u-br-{p_br}"
+                proj_br = f"mtevil-u-br-{ns}-{p_br}"
                 base_br = boot_base_node(
                     d_br,
                     proj_br,
@@ -5022,7 +5083,7 @@ class SetupValidationTests(unittest.TestCase):
                 s_priv.close()
 
                 d_tun = root / "host_tunnel"
-                proj_tun = f"mtevil-u-tun-{p_tun}"
+                proj_tun = f"mtevil-u-tun-{ns}-{p_tun}"
                 base_tun = boot_base_node(
                     d_tun,
                     proj_tun,
