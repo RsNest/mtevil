@@ -786,6 +786,14 @@ pub(crate) async fn dial_egress_candidate(
             if let Some(mut warm_ws) = state.ws_pool.as_ref().and_then(|p| p.pop_warm(idx)) {
                 let warm_res: std::io::Result<u8> = async {
                     warm_ws.write_all(&preface).await?;
+                    // F-09/F-23, INV-03/05. The warm path marks a completed
+                    // preface write exactly like the fresh-dial path; an ACK
+                    // timeout after this point is a DC-level ACK timeout.
+                    preface_written.store(true, Relaxed);
+                    state
+                        .counters
+                        .upstream_tx_bytes
+                        .fetch_add(preface.len() as u64, Relaxed);
                     let mut ack = [0u8; 1];
                     warm_ws.read_exact(&mut ack).await?;
                     Ok(ack[0])
@@ -793,11 +801,6 @@ pub(crate) async fn dial_egress_candidate(
                 .await;
                 match warm_res {
                     Ok(ack_byte) => {
-                        preface_written.store(true, Relaxed);
-                        state
-                            .counters
-                            .upstream_tx_bytes
-                            .fetch_add(preface.len() as u64, Relaxed);
                         state.counters.upstream_rx_bytes.fetch_add(1, Relaxed);
                         if ack_byte == EGRESS_ACK_OK {
                             EgressHealth::record_ack_latency(
@@ -826,7 +829,10 @@ pub(crate) async fn dial_egress_candidate(
                         }
                     }
                     Err(_) => {
-                        // Stale idle socket closed by remote proxy; purge pool and dial fresh inline.
+                        // Stale idle socket closed by remote proxy; reset the
+                        // per-attempt stage before dialing fresh within the same
+                        // per_try budget.
+                        preface_written.store(false, Relaxed);
                         if let Some(pool) = &state.ws_pool {
                             pool.clear_node(idx);
                         }
