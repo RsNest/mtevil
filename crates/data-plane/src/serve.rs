@@ -715,29 +715,16 @@ pub(crate) async fn connection_inner(
     let secrets = state.current_secrets();
     let allowed_snis = state.current_allowed_snis();
     let (auth, failure) = match received {
-        Ok(Ok(Some(bytes))) => {
-            let mut matched = None;
-            let mut last_err = String::new();
-            for s in secrets.iter() {
-                match wire::authenticate_with_record_version(
-                    &bytes,
-                    record_minor,
-                    &s.key,
-                    &allowed_snis,
-                    now,
-                ) {
-                    Ok(hello) => {
-                        matched = Some((s, hello));
-                        break;
-                    }
-                    Err(error) => last_err = error.to_string(),
-                }
-            }
-            match matched {
-                Some((s, hello)) => (Some((s, hello)), String::new()),
-                None => (None, last_err),
-            }
-        }
+        Ok(Ok(Some(bytes))) => match wire::authenticate_candidates(
+            &bytes,
+            record_minor,
+            secrets.iter().map(|s| (s, &*s.key)),
+            &allowed_snis,
+            now,
+        ) {
+            Ok(matched) => (Some(matched), String::new()),
+            Err(error) => (None, error.to_string()),
+        },
         Ok(Ok(None)) => (None, "dd_authentication_failed".to_string()),
         Ok(Err(error)) => (None, error.to_string()),
         Err(_) => (None, "client_hello_timeout".to_string()),

@@ -224,20 +224,35 @@ pub(crate) async fn connect_cover_stream(
     resolver: &CoverResolver,
     budget: Duration,
 ) -> Result<TcpStream> {
+    connect_candidates(resolver, budget, TcpStream::connect).await
+}
+
+async fn connect_candidates<T, F: std::future::Future<Output = std::io::Result<T>>>(
+    resolver: &CoverResolver,
+    budget: Duration,
+    connect: impl Fn(SocketAddr) -> F,
+) -> Result<T> {
     let candidates = resolver.candidate_addrs();
     anyhow::ensure!(!candidates.is_empty(), "cover_dns_unavailable");
 
     let deadline = Instant::now() + budget;
     let mut last_err: Option<anyhow::Error> = None;
 
-    for addr in candidates {
+    let mut candidates = candidates.into_iter();
+    while let Some(addr) = candidates.next() {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             break;
         };
         if remaining.is_zero() {
             break;
         }
-        match timeout(remaining, TcpStream::connect(addr)).await {
+        // Reserve time for a fallback without increasing the socket limit.
+        let attempt = if candidates.len() == 0 {
+            remaining
+        } else {
+            remaining / 2
+        };
+        match timeout(attempt, connect(addr)).await {
             Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(err)) => {
                 if addr.is_ipv6() && !addr.ip().is_loopback() && is_ipv6_route_error(&err) {
@@ -247,7 +262,6 @@ pub(crate) async fn connect_cover_stream(
             }
             Err(elapsed) => {
                 last_err = Some(elapsed.into());
-                break;
             }
         }
     }
@@ -278,6 +292,17 @@ pub(crate) async fn plain_copy_first_then_idle<R: AsyncRead + Unpin, W: AsyncWri
     plain_copy(r, w, idle).await
 }
 
+async fn write_cover_prefix(
+    upstream: &mut (impl AsyncWrite + Unpin),
+    raw: &[u8],
+    budget: Duration,
+) -> Result<()> {
+    timeout(budget, upstream.write_all(raw))
+        .await
+        .context("cover_write_timeout")?
+        .context("cover_write_error")
+}
+
 pub(crate) async fn cover_with_drain(
     client: &mut TcpStream,
     raw: Vec<u8>,
@@ -305,9 +330,9 @@ pub(crate) async fn cover_with_drain(
     };
 
     // INV-01: first backend write commits cover; never reconsider the protocol.
-    if let Err(err) = timeout(state.handshake, upstream.write_all(&raw)).await {
+    if let Err(err) = write_cover_prefix(&mut upstream, &raw, state.handshake).await {
         graceful_fin_close(client, Duration::from_millis(150)).await;
-        return Err(err.into());
+        return Err(err);
     }
     let first_reply_budget = state.handshake.saturating_mul(2);
     // Once the upstream cover responds, allow normal browser HTTP keep-alive
@@ -590,6 +615,54 @@ mod tests {
                 "unexpected IPv6 pick when route is unavailable: {picked:?}"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_first_address_leaves_time_for_backup() -> Result<()> {
+        let resolver = CoverResolver::with_ipv6_support(
+            "example.org:443".into(),
+            Duration::from_secs(60),
+            false,
+        );
+        let first = "127.0.0.1:1".parse()?;
+        let second = "127.0.0.1:2".parse()?;
+        resolver.update_addrs(vec![first, second]);
+        let started = Instant::now();
+        let budget = Duration::from_secs(4);
+        let addr = connect_candidates(&resolver, budget, |addr| async move {
+            if addr == first {
+                std::future::pending::<()>().await;
+            }
+            Ok(addr)
+        })
+        .await?;
+        assert_eq!(addr, second);
+        assert_eq!(started.elapsed(), budget / 2);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prefix_write_distinguishes_io_and_timeout() -> Result<()> {
+        let (mut writer, reader) = tokio::io::duplex(1);
+        let budget = Duration::from_secs(1);
+        let timed = write_cover_prefix(&mut writer, b"ab", budget)
+            .await
+            .err()
+            .context("unexpected write success")?;
+        assert_eq!(timed.to_string(), "cover_write_timeout");
+        drop(reader);
+        let broken = write_cover_prefix(&mut writer, b"c", budget)
+            .await
+            .err()
+            .context("unexpected write success")?;
+        assert_eq!(broken.to_string(), "cover_write_error");
+        assert_eq!(
+            broken
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::BrokenPipe)
+        );
+        Ok(())
     }
 
     #[tokio::test]
