@@ -127,7 +127,8 @@ jobs:
           echo "cargo fuzz list:"
           echo "$targets"
           # Each target owns its corpus. Propagate any failed worker via xargs.
-          printf '%s\n' "$targets" | xargs -P 3 -n 1 bash -c '
+          # 6 parallel workers keep 11 targets within two 60s waves on a 4-vCPU runner.
+          printf '%s\n' "$targets" | xargs -P 6 -n 1 bash -c '
             echo "=== Fuzzing $1 (60s) ==="
             exec cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$1" -- -max_total_time=60
           ' fuzz
