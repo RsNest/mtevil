@@ -44,10 +44,12 @@ class DoctorTests(unittest.TestCase):
 
 class MediaDoctorTests(unittest.TestCase):
     def setUp(self):
-        self.first = dict(started_unix_ms=1000, ts_unix_ms=2000, downstream_tx_bytes=300,
-                          upstream_rx_bytes=600, downstream_retrans_segs=1, dc_backup_started=2,
+        now_ms = int(setup.time.time() * 1000)
+        self.first = dict(started_unix_ms=now_ms - 5000, ts_unix_ms=now_ms,
+                          downstream_tx_bytes=300, upstream_rx_bytes=600,
+                          downstream_retrans_segs=1, dc_backup_started=2,
                           dc_backup_won=1, upstream_retrans_segs=None, secret="private")
-        self.last = dict(self.first, ts_unix_ms=5500, downstream_tx_bytes=3800,
+        self.last = dict(self.first, ts_unix_ms=now_ms + 3500, downstream_tx_bytes=3800,
                          upstream_rx_bytes=7600, downstream_retrans_segs=3, dc_backup_won=2)
 
     def test_interval(self):
@@ -396,12 +398,13 @@ class ProgressDiagnosticsTests(unittest.TestCase):
         saved = {"config": {"role": "edge", "sni": "private.example.org",
                             "me": {"enabled": True}},
                  "MTEVIL_PORT": "443"}
-        stats = {"started_unix_ms": 1000, "ts_unix_ms": 2000,
+        now_ms = int(setup.time.time() * 1000)
+        stats = {"started_unix_ms": now_ms - 1000, "ts_unix_ms": now_ms,
                  "downstream_tx_bytes": 10, "upstream_rx_bytes": 20,
                  "me": {"enabled": False, "mode": "disabled"}}
         for key in setup.MEDIA_FIELDS:
             stats[key] = 0
-        after = dict(stats, ts_unix_ms=5000, downstream_tx_bytes=110,
+        after = dict(stats, ts_unix_ms=now_ms + 3000, downstream_tx_bytes=110,
                      upstream_rx_bytes=220)
         with tempfile.TemporaryDirectory() as d, patch.multiple(
             setup, load_existing_defaults=Mock(return_value=saved),
@@ -437,3 +440,48 @@ class ProgressDiagnosticsTests(unittest.TestCase):
         self.assertIn("Завершено кадров получателю", lines)
         self.assertIn("Передано в завершённых кадрах", lines)
         self.assertIn("Частично принято в незавершённом кадре", lines)
+
+
+class RuntimeStatsFreshnessTests(unittest.TestCase):
+    def test_doctor_recognizes_stale_runtime_stats_file(self):
+        now_ms = int(setup.time.time() * 1000)
+        stale = {"role": "direct", "started_unix_ms": now_ms - 120000,
+                 "ts_unix_ms": now_ms - 60000, "downstream_tx_bytes": 10,
+                 "upstream_rx_bytes": 20, "failed_sessions": 4}
+        saved = {"config": {"role": "direct", "sni": "private.example.org"}, "MTEVIL_PORT": "443"}
+        with tempfile.TemporaryDirectory() as d, patch.multiple(
+            setup, load_existing_defaults=Mock(return_value=saved),
+            compose_service=Mock(return_value="proxy"),
+            run=Mock(return_value=Mock(returncode=0, stdout="cid")),
+            read_container_runtime_stats=Mock(return_value=stale),
+            run_telegram_probe=Mock(return_value=Mock(returncode=0, stdout='{"status":"ok","dc":2,"rtt_ms":25}')),
+            probe_cover_status=Mock(return_value=(True, "", 30)),
+        ):
+            (Path(d) / "compose.yaml").touch()
+            report = setup.doctor_report(Path(d))
+            self.assertEqual(report["counters"], {})
+            self.assertGreaterEqual(report["stats_stale_ms"], 60000)
+            self.assertNotIn("media", report)
+            joined = " ".join(report["recommendations"])
+            self.assertIn("устарел", joined)
+            self.assertIn("Основание:", joined)
+            self.assertIn("Следующий замер:", joined)
+            with patch.object(setup.time, "sleep") as sleep:
+                media_report = setup.doctor_report(Path(d), media=3)
+                sleep.assert_not_called()
+            self.assertEqual(media_report["media"], {"error": "stale_stats"})
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+                rc = setup.main(["doctor", "--dir", d, "--json"])
+            self.assertEqual(rc, 1)
+            data = json.loads(out.getvalue())
+            self.assertGreaterEqual(data["stats_stale_ms"], 60000)
+            self.assertNotIn("private", out.getvalue())
+
+    def test_fresh_runtime_stats_is_not_marked_stale(self):
+        now_ms = int(setup.time.time() * 1000)
+        fresh = {"role": "direct", "started_unix_ms": now_ms - 1000,
+                 "ts_unix_ms": now_ms, "downstream_tx_bytes": 10,
+                 "upstream_rx_bytes": 20}
+        self.assertLessEqual(setup.runtime_stats_age_ms(fresh), setup.RUNTIME_STATS_STALE_AFTER_MS)
+        self.assertIsNone(setup.runtime_stats_age_ms({"role": "direct"}))
+        self.assertEqual(setup.runtime_stats_age_ms(fresh, now_ms + 60000), 60000)

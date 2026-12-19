@@ -107,6 +107,10 @@ pub struct Counters {
     pub media_slow_writes: AtomicU64,
     pub media_slow_write_ms: AtomicU64,
     pub media_write_failures: AtomicU64,
+    pub runtime_stats_published: AtomicU64,
+    pub runtime_stats_missing_dir: AtomicU64,
+    pub runtime_stats_write_failed: AtomicU64,
+    pub runtime_stats_last_success_unix_ms: AtomicU64,
     pub dc_backup_started: AtomicU64,
     pub dc_backup_won: AtomicU64,
     pub dc_self_check_ok: AtomicU64,
@@ -530,6 +534,64 @@ impl Counters {
             out,
             "mtevil_forced_close_total {}",
             self.forced_close.load(Ordering::Relaxed)
+        );
+
+        let stats_published = self.runtime_stats_published.load(Ordering::Relaxed);
+        let stats_missing_dir = self.runtime_stats_missing_dir.load(Ordering::Relaxed);
+        let stats_write_failed = self.runtime_stats_write_failed.load(Ordering::Relaxed);
+        let stats_last_success_ms = self
+            .runtime_stats_last_success_unix_ms
+            .load(Ordering::Relaxed);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let stats_age_seconds = if stats_last_success_ms == 0 {
+            -1.0
+        } else {
+            now_ms.saturating_sub(stats_last_success_ms) as f64 / 1000.0
+        };
+        let _ = writeln!(
+            out,
+            "# HELP mtevil_runtime_stats_writes_total Runtime stats publish outcomes by kind"
+        );
+        let _ = writeln!(out, "# TYPE mtevil_runtime_stats_writes_total counter");
+        let _ = writeln!(
+            out,
+            "mtevil_runtime_stats_writes_total{{kind=\"published\"}} {stats_published}"
+        );
+        let _ = writeln!(
+            out,
+            "mtevil_runtime_stats_writes_total{{kind=\"missing_dir\"}} {stats_missing_dir}"
+        );
+        let _ = writeln!(
+            out,
+            "mtevil_runtime_stats_writes_total{{kind=\"write_failed\"}} {stats_write_failed}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mtevil_runtime_stats_last_success_timestamp_seconds Unix timestamp of last successful runtime stats publish (0 if none)"
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mtevil_runtime_stats_last_success_timestamp_seconds gauge"
+        );
+        let _ = writeln!(
+            out,
+            "mtevil_runtime_stats_last_success_timestamp_seconds {:.3}",
+            stats_last_success_ms as f64 / 1000.0
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mtevil_runtime_stats_last_success_age_seconds Seconds since last successful runtime stats publish (-1 if none)"
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mtevil_runtime_stats_last_success_age_seconds gauge"
+        );
+        let _ = writeln!(
+            out,
+            "mtevil_runtime_stats_last_success_age_seconds {stats_age_seconds:.3}"
         );
 
         let _ = writeln!(
