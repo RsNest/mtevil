@@ -1327,12 +1327,14 @@ mod ws_tests {
             Duration::from_secs(60),
         ));
         let edge_state = Arc::new(State {
-            secrets: std::sync::RwLock::new(Arc::new(vec![NamedSecret {
-                name: "default".to_string(),
-                key: Zeroizing::new(secret_key),
-            }])),
+            access: access_lock(
+                vec![NamedSecret {
+                    name: "default".to_string(),
+                    key: Zeroizing::new(secret_key),
+                }],
+                "example.com",
+            ),
             sni: "example.com".to_string(),
-            allowed_snis: std::sync::RwLock::new(Arc::new("example.com".to_string())),
             cover_resolver,
             enable_dd: true,
             proxy_protocol: false,
@@ -1637,9 +1639,8 @@ mod ws_tests {
         let before_fds = detect_fd_used();
         let (pool_stop_tx, pool_stop_rx) = tokio::sync::watch::channel(false);
         let state = Arc::new(State {
-            secrets: std::sync::RwLock::new(Arc::new(Vec::new())),
+            access: access_lock(Vec::new(), "example.com"),
             sni: "example.com".to_string(),
-            allowed_snis: std::sync::RwLock::new(Arc::new("example.com".to_string())),
             cover_resolver: Arc::new(CoverResolver::new(
                 "127.0.0.1:9".to_string(),
                 Duration::from_secs(60),

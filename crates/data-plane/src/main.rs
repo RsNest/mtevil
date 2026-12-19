@@ -327,10 +327,40 @@ impl Args {
     }
 }
 
+#[derive(Clone)]
+struct AccessSnapshot {
+    generation: u64,
+    secrets: Arc<Vec<NamedSecret>>,
+    allowed_snis: Arc<String>,
+}
+
+struct AccessCandidate {
+    secrets: Arc<Vec<NamedSecret>>,
+    allowed_snis: String,
+}
+
+fn access_lock(
+    secrets: Vec<NamedSecret>,
+    allowed_snis: impl Into<String>,
+) -> std::sync::RwLock<Arc<AccessSnapshot>> {
+    std::sync::RwLock::new(Arc::new(AccessSnapshot {
+        generation: 1,
+        secrets: Arc::new(secrets),
+        allowed_snis: Arc::new(allowed_snis.into()),
+    }))
+}
+
+fn secrets_equal(left: &[NamedSecret], right: &[NamedSecret]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right.iter())
+            .all(|(a, b)| a.name == b.name && a.key == b.key)
+}
+
 struct State {
-    secrets: std::sync::RwLock<Arc<Vec<NamedSecret>>>,
+    access: std::sync::RwLock<Arc<AccessSnapshot>>,
     sni: String,
-    allowed_snis: std::sync::RwLock<Arc<String>>,
     cover_resolver: Arc<CoverResolver>,
     enable_dd: bool,
     proxy_protocol: bool,
@@ -389,58 +419,121 @@ impl State {
         }
     }
 
-    fn current_secrets(&self) -> Arc<Vec<NamedSecret>> {
-        self.secrets
+    fn current_access(&self) -> Arc<AccessSnapshot> {
+        self.access
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
+    #[allow(dead_code)]
+    fn current_secrets(&self) -> Arc<Vec<NamedSecret>> {
+        self.current_access().secrets.clone()
+    }
+
+    #[allow(dead_code)]
     fn current_allowed_snis(&self) -> Arc<String> {
-        let cur = self
-            .allowed_snis
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if cur.is_empty() {
-            Arc::new(self.sni.clone())
+        self.current_access().allowed_snis.clone()
+    }
+
+    fn load_access_candidate(
+        config: &Config,
+        current_secrets: Arc<Vec<NamedSecret>>,
+    ) -> Result<AccessCandidate> {
+        let secrets = if config.users_file.is_some() {
+            Arc::new(config.load_secrets_allow_empty()?)
         } else {
-            cur
+            current_secrets
+        };
+        let allowed_snis = config.allowed_snis()?;
+        Ok(AccessCandidate {
+            secrets,
+            allowed_snis,
+        })
+    }
+
+    fn access_error_code(err: &anyhow::Error) -> &'static str {
+        let msg = format!("{err:#}");
+        if msg.contains("users file exceeds") {
+            "users_file_too_large"
+        } else if msg.contains("invalid users file JSON") {
+            "users_file_invalid_json"
+        } else if msg.contains("invalid user name") {
+            "users_file_invalid_name"
+        } else if msg.contains("invalid 32-hex secret") {
+            "users_file_invalid_secret"
+        } else if msg.contains("duplicate secret") {
+            "users_file_duplicate_secret"
+        } else if msg.contains("users file") {
+            "users_file_unreadable"
+        } else if msg.contains("allowed-SNI file exceeds") {
+            "allowed_sni_too_large"
+        } else if msg.contains("invalid SNI hostname in allowed-SNI file") {
+            "allowed_sni_invalid"
+        } else if msg.contains("allowed-SNI file") {
+            "allowed_sni_unreadable"
+        } else {
+            "reload_failed"
         }
     }
 
-    fn reload_secrets(&self, config: &Config) {
-        if config.users_file.is_some() {
-            match config.load_secrets_allow_empty() {
-                Ok(new_secrets) => {
-                    let cur = self.current_secrets();
-                    let same = cur.len() == new_secrets.len()
-                        && cur
-                            .iter()
-                            .zip(new_secrets.iter())
-                            .all(|(a, b)| a.name == b.name && a.key == b.key);
-                    if !same {
-                        let count = new_secrets.len();
-                        *self.secrets.write().unwrap_or_else(|e| e.into_inner()) =
-                            Arc::new(new_secrets);
-                        telemetry::event("users_reloaded", 0, json!({"users": count}));
-                    }
-                }
-                Err(err) => {
-                    telemetry::event(
-                        "users_reload_failed",
-                        0,
-                        json!({"error": format!("{err:#}")}),
-                    );
-                }
-            }
+    fn record_reload_failure(&self, code: &'static str) {
+        let generation = self.current_access().generation;
+        telemetry::event(
+            "users_reload_failed",
+            0,
+            json!({"error": code, "generation": generation}),
+        );
+    }
+
+    fn publish_access_candidate(
+        &self,
+        candidate: AccessCandidate,
+        current: &AccessSnapshot,
+    ) -> bool {
+        let users_changed = !secrets_equal(&current.secrets, &candidate.secrets);
+        let snis_changed = *current.allowed_snis != candidate.allowed_snis;
+        if !users_changed && !snis_changed {
+            return false;
         }
-        let next_snis = config.allowed_snis();
-        let cur_snis = self.current_allowed_snis();
-        if *cur_snis != next_snis {
-            let count = next_snis.split(',').filter(|s| !s.is_empty()).count();
-            *self.allowed_snis.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next_snis);
-            telemetry::event("allowed_sni_reloaded", 0, json!({"sni_count": count}));
+        let generation = current.generation.wrapping_add(1);
+        let next = Arc::new(AccessSnapshot {
+            generation,
+            secrets: candidate.secrets,
+            allowed_snis: Arc::new(candidate.allowed_snis),
+        });
+        let user_count = next.secrets.len();
+        let sni_count = next
+            .allowed_snis
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .count();
+        *self.access.write().unwrap_or_else(|e| e.into_inner()) = next;
+        if users_changed {
+            telemetry::event(
+                "users_reloaded",
+                0,
+                json!({"users": user_count, "generation": generation}),
+            );
+        }
+        if snis_changed {
+            telemetry::event(
+                "allowed_sni_reloaded",
+                0,
+                json!({"sni_count": sni_count, "generation": generation}),
+            );
+        }
+        true
+    }
+
+    #[allow(dead_code)]
+    fn reload_secrets(&self, config: &Config) {
+        let current = self.current_access();
+        match Self::load_access_candidate(config, current.secrets.clone()) {
+            Ok(candidate) => {
+                self.publish_access_candidate(candidate, &current);
+            }
+            Err(err) => self.record_reload_failure(Self::access_error_code(&err)),
         }
     }
 }
@@ -453,13 +546,27 @@ fn spawn_users_reloader(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         loop {
             tokio::select! {
                 _ = interval.tick() => {}
                 _ = &mut stop_rx => break,
             }
-            state.reload_secrets(&cfg);
+            let current_secrets = state.current_access().secrets.clone();
+            let load_cfg = cfg.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                State::load_access_candidate(&load_cfg, current_secrets)
+            })
+            .await;
+            match loaded {
+                Ok(Ok(candidate)) => {
+                    let current = state.current_access();
+                    state.publish_access_candidate(candidate, &current);
+                }
+                Ok(Err(err)) => state.record_reload_failure(State::access_error_code(&err)),
+                Err(_) => state.record_reload_failure("reload_task_failed"),
+            }
         }
     })
 }
@@ -1384,7 +1491,7 @@ async fn async_main() -> Result<()> {
     let persistent_replay = config.replay_file.is_some();
     let reload_config = (config.users_file.is_some() || config.allowed_sni_file().is_some())
         .then(|| config.clone());
-    let allowed_snis = config.allowed_snis();
+    let allowed_snis = config.allowed_snis()?;
     let proxy_protocol_allow_from = config.parsed_proxy_protocol_allow_from()?;
     let egress_count = config.egress_upstreams.len();
     let counters = Arc::new(telemetry::Counters::default());
@@ -1428,9 +1535,8 @@ async fn async_main() -> Result<()> {
         None
     };
     let state = Arc::new(State {
-        secrets: std::sync::RwLock::new(Arc::new(secrets)),
+        access: access_lock(secrets, allowed_snis),
         sni: config.sni,
-        allowed_snis: std::sync::RwLock::new(Arc::new(allowed_snis)),
         cover_resolver: cover_resolver.clone(),
         enable_dd: config.enable_dd,
         proxy_protocol: config.proxy_protocol,

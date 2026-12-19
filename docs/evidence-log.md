@@ -1419,3 +1419,31 @@ wire-точность. Перебор высоких портов сгорает
 - Локальные замеры на `current_thread` и temp/FIFO; влияние на реальном медленном диске/VPS требует отдельного стенда. Порог устаревания 5 с выбран с запасом к периоду 500 мс и задержке 2 с; при другом периоде/диске его стоит пересмотреть по журналу/метрикам.
 - Изменения затрагивают `main.rs`, `telemetry.rs`, `serve` не менялся (метрики рендерятся в существующем `/metrics`), `deploy/setup.py` и тесты; протокол и таймауты relay/egress не менялись.
 - Откат: отдельный revert PR 4а. Новые поля/метрики необязательны; старый `runtime-stats.json` без `ts_unix_ms` читается doctor как раньше, новые Prometheus-метрики additive.
+
+
+## 2026-12-19 · PR 4б: согласованная перезагрузка пользователей и SNI
+
+Метод: локальный Rust workspace (`rustc`/`cargo` 1.100.0), временные каталоги, `spawn_blocking` для загрузки кандидата, конкурентные читатели; сеть и Docker не использовались. Решение и порядок публикации описаны в `docs/adr/006-runtime-config-snapshot.md`.
+
+### Изменения
+- `State` хранит один `RwLock<Arc<AccessSnapshot>>` c `generation`, `secrets` и `allowed_snis`. `serve.rs` в handshake один раз вызывает `current_access()` и использует секреты и SNI одного поколения (включая DD-ветку).
+- Hot-reload собирает кандидата целиком вне обработчика соединений через `spawn_blocking`: `users_file` (если настроен) и `allowed-sni.txt` проверяются до публикации; при любой ошибке не публикуется ничего, сохраняется прежний снимок.
+- `users.json`: отсутствующий необязательный файл при наличии `secret_file` даёт только default-секрет; явно пустой валидный `{}` публикует пустой список (отзыв всех, без возврата старых значений); исчезнувший единственный users-файл даёт ошибку загрузки и не воскрешает удалённых пользователей.
+- `allowed-sni.txt`: отсутствие файла — основной SNI; явно пустой файл — основной SNI; ошибка чтения (включая каталог/запрет чтения) и ошибка разбора не сокращают список до основного SNI, а отклоняют весь кандидат. Дубликаты/регистр нормализуются.
+- Публикация одной записью увеличивает `generation`; события `users_reloaded`/`allowed_sni_reloaded` содержат поколение. Ошибки пишутся событием `users_reload_failed` с безопасным кодом (`users_file_invalid_json`, `users_file_invalid_secret`, `allowed_sni_invalid`, `allowed_sni_unreadable`, и т. п.) и текущим `generation` без ключей, имён пользователей и содержимого файлов.
+- Уже аутентифицированные сессии продолжают работать; новые handshake после публикации используют новое поколение. Файлы пользователей/SNI при откате программы не переписываются.
+
+### Тесты
+- `allowed_snis_missing_read_error_parse_error_and_empty_are_distinct` (`config.rs`): missing/empty/valid/parse-error/read-error/permission.
+- `optional_missing_users_file_does_not_resurrect_deleted_users`: missing optional users file, `{}` revocation, удаление единственного файла как ошибка без fallback.
+- `reload_publishes_atomic_generation_and_rejects_bad_allowed_sni`: смена пользователей + битый/нечитаемый allowed-sni не публикует половину; исправление публикует оба изменения под одним `generation`; старый Arc-снимок сохраняет старую пару; `{}` отзывает всех; отсутствие allowed-sni даёт основной SNI.
+- `access_snapshot_readers_never_see_mixed_generation`: 4 конкурентных читателя и 200 переключений кандидатов не видят смеси «пользователи одного поколения + SNI другого».
+- `users_hot_reload_add_and_delete_during_active_download` — без изменений проходит (активная загрузка переживает удаление последнего пользователя, новый handshake уходит в cover).
+
+### Проверки
+- `cargo fmt --all -- --check`: ok; `cargo clippy --workspace --all-targets --locked -- -D warnings`: 0 предупреждений; `git diff --check`: ok.
+- `cargo test --workspace --locked`: 222 passed, 0 failed, 4 ignored (main 170/172 + chaos 5 + egress 1 + guard 4 + harness 11 + me-pool 12/13 + proto 19/20).
+
+### Ограничения и откат
+- Проверки локальные; реальный Docker/init-сервис и VPS не запускались.
+- Откат: отдельный revert PR 4б; формат файлов и CLI не меняются, ADR-006 фиксирует поведение; откат не восстанавливает отозванных пользователей (живые файлы остаются актуальными).
