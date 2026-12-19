@@ -100,6 +100,8 @@ pub struct Counters {
     pub forced_close: AtomicU64,
     dc_rotation: [std::sync::atomic::AtomicUsize; 5],
     pub media_delivered_bytes: AtomicU64,
+    pub media_completed_frames: AtomicU64,
+    pub media_completed_bytes: AtomicU64,
     pub media_read_gaps: AtomicU64,
     pub media_read_gap_ms: AtomicU64,
     pub media_slow_writes: AtomicU64,
@@ -293,9 +295,11 @@ impl Counters {
         snapshot
     }
 
-    fn media_metrics(&self) -> [(&'static str, &AtomicU64); 6] {
+    fn media_metrics(&self) -> [(&'static str, &AtomicU64); 8] {
         [
             ("media_delivered_bytes", &self.media_delivered_bytes),
+            ("media_completed_frames", &self.media_completed_frames),
+            ("media_completed_bytes", &self.media_completed_bytes),
             ("media_read_gaps", &self.media_read_gaps),
             ("media_read_gap_ms", &self.media_read_gap_ms),
             ("media_slow_writes", &self.media_slow_writes),

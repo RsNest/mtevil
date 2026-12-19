@@ -215,3 +215,225 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(list(result["dcs"]), ["2"])
         self.assertEqual(result["dcs"]["2"]["change_ms"], 60)
         self.assertIn("Списки DC различаются", " ".join(result["recommendations"]))
+
+
+class ProgressDiagnosticsTests(unittest.TestCase):
+    @staticmethod
+    def report(seconds=30, **fields):
+        delta = dict.fromkeys(setup.MEDIA_FIELDS, 0)
+        delta.update(downstream_tx_bytes=10 * 1024**2, upstream_rx_bytes=10 * 1024**2,
+                     media_delivered_bytes=9 * 1024**2,
+                     media_completed_bytes=9 * 1024**2, media_completed_frames=20,
+                     downstream_retrans_segs=15, failed_sessions=0, completed_sessions=1)
+        delta.update(fields)
+        return {"role": "direct", "me": {"enabled": False, "mode": "disabled"},
+                "media": {"elapsed_ms": seconds * 1000, "delta": delta},
+                "dcs": {"2": {"ok": True, "rtt_ms": 120}}}
+
+    def test_recommendations_include_basis_and_next_for_each_scenario(self):
+        rich = self.report(
+            media_delivered_bytes=1000, media_completed_bytes=500,
+            media_completed_frames=1, media_read_gaps=2, media_read_gap_ms=5000,
+            media_slow_writes=1, media_slow_write_ms=2500, media_write_failures=1,
+            downstream_retrans_segs=3, upstream_retrans_segs=4, dc_backup_won=1,
+            dc_backup_started=2, egress_failover_total=1, failed_sessions=1,
+        )
+        rich["counters"] = {"active_sessions": 2, "client_hello_incomplete_timeout": 1}
+        rich["media"]["quiet_tail_ms"] = 3000
+        rich["https"] = False
+        rich["certificate_days"] = 5
+        rich["dcs"] = {"2": {"ok": False, "rtt_ms": None}}
+        advice = setup.recommendations(rich)
+        joined = " ".join(advice)
+        for tip in advice:
+            self.assertIn("Основание:", tip)
+            self.assertIn("Следующий замер:", tip)
+        self.assertIn("DC и маршрут", joined)
+        self.assertIn("другой клиентской сети", joined)
+        self.assertIn("агрегат", joined)
+        self.assertIn("частично принято байт=500", joined)
+        self.assertIn("media_completed_frames=1", joined)
+        self.assertIn("не устанавливают причину предыдущей паузы", joined)
+
+        partial = self.report(media_delivered_bytes=12, media_completed_bytes=0,
+                              media_completed_frames=0)
+        partial_advice = " ".join(setup.recommendations(partial))
+        self.assertIn("частично принято байт=12", partial_advice)
+        self.assertIn("ни один кадр не завершён", partial_advice)
+
+        zero = self.report(media_delivered_bytes=0, media_completed_bytes=0,
+                           media_completed_frames=0, downstream_tx_bytes=0,
+                           upstream_rx_bytes=0, completed_sessions=0)
+        zero_advice = " ".join(setup.recommendations(zero))
+        self.assertIn("нельзя отличить отсутствие загрузки, молчание источника или обрыв", zero_advice)
+        for tip in setup.recommendations(zero):
+            self.assertIn("Основание:", tip)
+            self.assertIn("Следующий замер:", tip)
+
+    def test_me_mode_explicitly_reports_absent_media_data(self):
+        report = self.report(media_delivered_bytes=0, media_completed_bytes=0,
+                             media_completed_frames=0, downstream_tx_bytes=1024,
+                             upstream_rx_bytes=2048)
+        report["me"] = {"enabled": True, "mode": "me"}
+        advice = setup.recommendations(report)
+        joined = " ".join(advice)
+        self.assertIn("детальные счётчики медиа отсутствуют — данных нет", joined)
+        self.assertNotIn("Передачи по медиа-DC не видно", joined)
+        for tip in advice:
+            self.assertIn("Основание:", tip)
+            self.assertIn("Следующий замер:", tip)
+        self.assertTrue(any("me.enabled=true, mode=me" in tip for tip in advice))
+
+    def test_compare_zero_traffic_and_quiet_tail_have_no_winner(self):
+        active = self.report()
+        idle = self.report(media_delivered_bytes=0, media_completed_bytes=0,
+                           media_completed_frames=0, downstream_tx_bytes=0,
+                           upstream_rx_bytes=0, completed_sessions=0)
+        idle["dcs"] = {"2": {"ok": True, "rtt_ms": 90}}
+        result = setup.compare_measurements(idle, active)
+        self.assertFalse(result["comparable"])
+        self.assertIn("zero_media_traffic", result["limitations"])
+        joined = " ".join(result["recommendations"])
+        self.assertIn("победитель не определяется", joined)
+        self.assertNotIn("Скорость медиа снизилась", joined)
+        self.assertNotIn("Скорость медиа выросла", joined)
+        for tip in result["recommendations"]:
+            self.assertIn("Основание:", tip)
+            self.assertIn("Следующий замер:", tip)
+
+        tail = self.report(seconds=45)
+        tail["media"]["quiet_tail_ms"] = 4000
+        result = setup.compare_measurements(active, tail)
+        self.assertFalse(result["comparable"])
+        self.assertIn("quiet_tail", result["limitations"])
+        joined = " ".join(result["recommendations"])
+        self.assertIn("не определяется", joined)
+        self.assertNotIn("Скорость медиа снизилась", joined)
+        self.assertNotIn("Скорость медиа выросла", joined)
+
+    def test_compare_me_mode_and_old_json_limitations(self):
+        me_a = self.report(media_delivered_bytes=0, media_completed_bytes=0,
+                           media_completed_frames=0)
+        me_b = self.report(media_delivered_bytes=0, media_completed_bytes=0,
+                           media_completed_frames=0, seconds=45)
+        me_a["me"] = {"enabled": True, "mode": "me"}
+        me_b["me"] = {"enabled": True, "mode": "me_degraded_fallback_direct"}
+        result = setup.compare_measurements(me_a, me_b)
+        self.assertFalse(result["comparable"])
+        self.assertIn("me_media_unavailable", result["limitations"])
+        joined = " ".join(result["recommendations"])
+        self.assertIn("Middle Proxy", joined)
+        self.assertIn("данных нет", joined)
+
+        old = self.report()
+        for key in setup.COMPLETED_MEDIA_FIELDS:
+            del old["media"]["delta"][key]
+        old.pop("me", None)
+        new = self.report(seconds=60)
+        result = setup.compare_measurements(old, new)
+        self.assertTrue(result["comparable"])
+        self.assertIn("completed_fields_missing", result["limitations"])
+        self.assertNotIn("media_completed_bytes_per_sec", result["metrics"])
+        self.assertNotIn("media_completed_frames_per_min", result["metrics"])
+        self.assertIn("media_bytes_per_sec", result["metrics"])
+        joined = " ".join(result["recommendations"])
+        self.assertIn("старый JSON", joined)
+        self.assertIn("Основание:", joined)
+        self.assertIn("Следующий замер:", joined)
+
+    def test_compare_different_durations_use_actual_elapsed_and_basis(self):
+        first = self.report(seconds=20, media_delivered_bytes=2 * 1024**2,
+                            media_completed_bytes=2 * 1024**2,
+                            downstream_tx_bytes=2 * 1024**2,
+                            upstream_rx_bytes=2 * 1024**2, media_read_gaps=1)
+        second = self.report(seconds=40, media_delivered_bytes=2 * 1024**2,
+                             media_completed_bytes=2 * 1024**2,
+                             downstream_tx_bytes=2 * 1024**2,
+                             upstream_rx_bytes=2 * 1024**2, media_read_gaps=1)
+        result = setup.compare_measurements(first, second)
+        self.assertEqual(result["elapsed_ms"], [20000, 40000])
+        self.assertTrue(result["comparable"])
+        self.assertEqual(result["metrics"]["media_bytes_per_sec"]["before"], 104857.6)
+        self.assertEqual(result["metrics"]["media_bytes_per_sec"]["after"], 52428.8)
+        self.assertEqual(result["metrics"]["read_gaps_per_min"]["counts"], [1, 1])
+        self.assertEqual(result["metrics"]["read_gaps_per_min"]["before"], 3.0)
+        self.assertEqual(result["metrics"]["read_gaps_per_min"]["after"], 1.5)
+        speed = next(t for t in result["recommendations"] if "Скорость медиа снизилась" in t)
+        self.assertIn("фактическое время", speed)
+        self.assertIn("20000 мс", speed)
+        self.assertIn("40000 мс", speed)
+        self.assertIn("Следующий замер:", speed)
+
+    def test_compare_rejects_counter_reset_stale_snapshot_and_bad_old_json(self):
+        with tempfile.TemporaryDirectory() as d:
+            first, second = Path(d) / "a.json", Path(d) / "b.json"
+            first.write_text(json.dumps(self.report()))
+            for reason in ("counter_reset", "stale_stats", "process_restarted", "missing_stats"):
+                second.write_text(json.dumps({"role": "direct", "media": {"error": reason}}))
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(setup.main(["doctor", "--compare", str(first), str(second), "--json"]), 1)
+                    self.assertEqual(json.loads(out.getvalue()), {"error": "invalid_measurement"})
+            second.write_text(json.dumps({"role": "direct", "media": {"elapsed_ms": 0, "delta": {}}}))
+            with self.assertRaises(ValueError):
+                setup.load_measurement(second)
+
+    def test_load_measurement_sanitizes_me_aggregate_and_old_json(self):
+        report = self.report(seconds=15)
+        report["media"]["aggregate"] = True
+        report["me"] = {"enabled": True, "mode": "private-mode", "secret": "private"}
+        report["counters"] = {"active_sessions": 3, "secret": "private"}
+        report["media"]["delta"]["private"] = 42
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "a.json"
+            path.write_text(json.dumps(report))
+            loaded = setup.load_measurement(path)
+        self.assertTrue(loaded["media"]["aggregate"])
+        self.assertEqual(loaded["me"], {"enabled": True, "mode": "unknown"})
+        self.assertEqual(loaded["counters"], {"active_sessions": 3})
+        self.assertNotIn("private", json.dumps(loaded))
+
+    def test_doctor_report_marks_edge_me_mode_and_absence(self):
+        saved = {"config": {"role": "edge", "sni": "private.example.org",
+                            "me": {"enabled": True}},
+                 "MTEVIL_PORT": "443"}
+        stats = {"started_unix_ms": 1000, "ts_unix_ms": 2000,
+                 "downstream_tx_bytes": 10, "upstream_rx_bytes": 20,
+                 "me": {"enabled": False, "mode": "disabled"}}
+        for key in setup.MEDIA_FIELDS:
+            stats[key] = 0
+        after = dict(stats, ts_unix_ms=5000, downstream_tx_bytes=110,
+                     upstream_rx_bytes=220)
+        with tempfile.TemporaryDirectory() as d, patch.multiple(
+            setup, load_existing_defaults=Mock(return_value=saved),
+            compose_service=Mock(return_value="proxy"),
+            run=Mock(return_value=Mock(returncode=0, stdout="cid")),
+            read_container_runtime_stats=Mock(side_effect=[stats, after]),
+            run_telegram_probe=Mock(return_value=Mock(returncode=0, stdout='{"status":"ok","dc":2,"rtt_ms":25}')),
+            probe_cover_status=Mock(return_value=(True, "", 30)),
+        ), patch.object(setup.time, "sleep") as sleep, contextlib.redirect_stderr(io.StringIO()):
+            (Path(d) / "compose.yaml").touch()
+            report = setup.doctor_report(Path(d), media=3)
+            sleep.assert_called_once_with(3)
+        self.assertEqual(report["me"], {"enabled": True, "mode": "mtv4"})
+        joined = " ".join(report["recommendations"])
+        self.assertIn("детальные счётчики медиа отсутствуют — данных нет", joined)
+        for tip in report["recommendations"]:
+            self.assertIn("Основание:", tip)
+            self.assertIn("Следующий замер:", tip)
+
+    def test_observed_window_aggregate_and_partial_media_lines(self):
+        sample = dict(started_unix_ms=1000, ts_unix_ms=2000, downstream_tx_bytes=10,
+                      upstream_rx_bytes=20, media_delivered_bytes=100,
+                      media_completed_bytes=80, media_completed_frames=1,
+                      media_read_gaps=0, media_read_gap_ms=0,
+                      media_slow_writes=0, media_slow_write_ms=0,
+                      media_write_failures=0, completed_sessions=0,
+                      failed_sessions=0, active_sessions=2)
+        window = setup.observed_window(sample, None, dict(sample, ts_unix_ms=5000))
+        self.assertTrue(window["aggregate"])
+        single = dict(sample, active_sessions=1)
+        self.assertNotIn("aggregate", setup.observed_window(single, None, dict(single, ts_unix_ms=5000)))
+        lines = " ".join(setup.media_lines("direct", window))
+        self.assertIn("Завершено кадров получателю", lines)
+        self.assertIn("Передано в завершённых кадрах", lines)
+        self.assertIn("Частично принято в незавершённом кадре", lines)

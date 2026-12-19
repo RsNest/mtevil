@@ -3791,7 +3791,7 @@ DOCTOR_COUNTERS = {
 }
 
 
-MEDIA_FIELDS = {
+LEGACY_MEDIA_FIELDS = {
     "media_delivered_bytes": "Передано через медиа-DC, байт",
     "media_read_gaps": "Паузы перед получением данных",
     "media_read_gap_ms": "Суммарное ожидание данных, мс",
@@ -3799,55 +3799,228 @@ MEDIA_FIELDS = {
     "media_slow_write_ms": "Суммарное время долгих записей, мс",
     "media_write_failures": "Ошибки записи получателю",
 }
+COMPLETED_MEDIA_FIELDS = {
+    "media_completed_frames": "Завершено кадров получателю",
+    "media_completed_bytes": "Передано в завершённых кадрах, байт",
+}
+MEDIA_FIELDS = {
+    "media_delivered_bytes": "Передано через медиа-DC, байт (включая часть кадра)",
+    **COMPLETED_MEDIA_FIELDS,
+    "media_read_gaps": "Паузы перед получением данных",
+    "media_read_gap_ms": "Суммарное ожидание данных, мс",
+    "media_slow_writes": "Долгие записи получателю",
+    "media_slow_write_ms": "Суммарное время долгих записей, мс",
+    "media_write_failures": "Ошибки записи получателю",
+}
+ME_MODES = {
+    "disabled",
+    "enabled",
+    "me",
+    "me_degraded_fallback_direct",
+    "me_degraded_strict",
+    "mtv4",
+    "unknown",
+}
+COMPARE_LIMITATIONS = {
+    "missing_media_fields": "в одном из отчётов нет детальных счётчиков медиа (старый JSON или неподходящий режим)",
+    "zero_media_traffic": "в одном из замеров нет передачи медиа",
+    "zero_traffic": "в одном из замеров нет трафика",
+    "quiet_tail": "один из замеров закончился без передачи медиа",
+    "me_media_unavailable": "включён Middle Proxy без детальных счётчиков медиа",
+    "completed_fields_missing": "в одном из отчётов нет полей завершённых кадров (старый JSON)",
+}
+
+
+def valid_count(value):
+    return type(value) is int and 0 <= value < 2**64
+
+
+def _advice(text: str, basis: str, next_measurement: str) -> str:
+    return f"{text} Основание: {basis}. Следующий замер: {next_measurement}."
+
+
+def _partial_media_bytes(delta: dict) -> int | None:
+    if "media_delivered_bytes" in delta and "media_completed_bytes" in delta:
+        return max(0, delta["media_delivered_bytes"] - delta["media_completed_bytes"])
+    return None
+
+
+def _me_summary(role: str, cfg: dict, stats: dict) -> dict:
+    cfg_me = cfg.get("me") if isinstance(cfg.get("me"), dict) else {}
+    runtime_me = stats.get("me") if isinstance(stats.get("me"), dict) else {}
+    enabled = bool(cfg_me.get("enabled", False)) or bool(runtime_me.get("enabled", False))
+    mode = runtime_me.get("mode")
+    if not enabled:
+        mode = "disabled"
+    elif not isinstance(mode, str) or mode not in ME_MODES or mode == "disabled":
+        mode = "mtv4" if role == "edge" else "enabled"
+    return {"enabled": enabled, "mode": mode}
 
 
 def recommendations(report: dict) -> list[str]:
     advice = []
     failed = [dc for dc, result in report.get("dcs", {}).items() if not result["ok"]]
     if failed:
-        advice.append(f"Нет ответа от DC {', '.join(failed)}. Проверьте их адреса и повторите mtevilctl doctor --all-dcs с выходного узла.")
+        advice.append(_advice(
+            f"Нет ответа от DC {', '.join(failed)}. Проверьте их адреса и повторите mtevilctl doctor --all-dcs с выходного узла.",
+            f"синтетическая проверка DC выполнена после замера и не устанавливает причину паузы во время замера; не ответили DC {', '.join(failed)}",
+            "повторите mtevilctl doctor --all-dcs с выходного узла и сопоставьте время проверки с журналом",
+        ))
     if report.get("https") is False:
-        advice.append("Не прошла проверка HTTPS. Сверьте домен, сертификат и доступность сайта с сервера.")
+        advice.append(_advice(
+            "Не прошла проверка HTTPS. Сверьте домен, сертификат и доступность сайта с сервера.",
+            "синтетическая проверка HTTPS выполнена после замера и не объясняет паузу в медиапередаче",
+            "повторите проверку HTTPS и отдельный замер media с новым файлом",
+        ))
     elif report.get("certificate_days") is not None and report["certificate_days"] < 14:
-        advice.append("Сертификат действует меньше 14 дней. Проверьте автоматическое продление.")
-    counters = report.get("counters", {})
+        advice.append(_advice(
+            "Сертификат действует меньше 14 дней. Проверьте автоматическое продление.",
+            f"certificate_days={report['certificate_days']}",
+            "повторите doctor после продления сертификата",
+        ))
+    counters = report.get("counters") if isinstance(report.get("counters"), dict) else {}
     if counters.get("client_hello_incomplete_timeout") or counters.get("client_hello_incomplete_close"):
-        advice.append("С запуска были неполные ClientHello. Повторите подключение с Wi-Fi и мобильной сети.")
+        advice.append(_advice(
+            "С запуска были неполные ClientHello. Повторите подключение с Wi-Fi и мобильной сети.",
+            f"client_hello_incomplete_timeout={counters.get('client_hello_incomplete_timeout', 0)}, client_hello_incomplete_close={counters.get('client_hello_incomplete_close', 0)}",
+            "повторите подключение с Wi-Fi и мобильной сети и сравните счётчики",
+        ))
     media = report.get("media")
     if not media:
         return advice
     if "error" in media:
-        return advice + ["Замер прерван. Проверьте состояние процесса и повторите замер."]
+        return advice + [_advice(
+            "Замер прерван. Проверьте состояние процесса и повторите замер.",
+            f"media.error={media['error']}",
+            "повторите mtevilctl doctor --media после проверки процесса",
+        )]
     d = media["delta"]
-    upstream = "Edge → Egress" if report["role"] == "edge" else "прокси → Telegram"
-    downstream = "Egress → Edge" if report["role"] == "egress" else "прокси → клиент"
-    if d.get("media_read_gaps"):
-        advice.append(f"Пауз перед поступлением данных — {d['media_read_gaps']}. Проверьте участок {upstream} и повторите загрузку без перемотки.")
-    if d.get("media_slow_writes") or d.get("media_write_failures"):
-        advice.append(f"Долгих записей — {d.get('media_slow_writes', 0)}, ошибок — {d.get('media_write_failures', 0)}. Проверьте пропускную способность участка {downstream}.")
+    role = report.get("role", "direct")
+    upstream = "Edge → Egress" if role == "edge" else "прокси → Telegram"
+    downstream = "Egress → Edge" if role == "egress" else "прокси → клиент"
+    me_info = report.get("me") if isinstance(report.get("me"), dict) else {}
+    me_enabled = bool(me_info.get("enabled"))
+    if me_enabled:
+        advice.append(_advice(
+            "Для режима Middle Proxy детальные счётчики медиа отсутствуют — данных нет; доступны общие показатели. Поэтому пауза чтения, блокировка записи и отсутствие загрузки по одному такому замеру не различаются.",
+            f"me.enabled=true, mode={me_info.get('mode', 'unknown')}; media_* собираются только для прямых медиа-DC",
+            "сравните общие downstream_tx_bytes/upstream_rx_bytes и повторите замер на прямом маршруте или другом узле",
+        ))
+    active = counters.get("active_sessions")
+    completed = d.get("completed_sessions", 0) if type(d.get("completed_sessions", 0)) is int else 0
+    failed_sessions = d.get("failed_sessions", 0) if type(d.get("failed_sessions", 0)) is int else 0
+    aggregate = bool(media.get("aggregate")) or (type(active) is int and active > 1) or (completed + failed_sessions > 1)
+    if aggregate:
+        advice.append(_advice(
+            "Показатели медиа — агрегат по нескольким клиентам; одну паузу нельзя приписать конкретному устройству.",
+            f"media.aggregate={bool(media.get('aggregate'))}, active_sessions={active if type(active) is int else 'нет данных'}, завершено/ошибок за интервал={completed}/{failed_sessions}",
+            "повторите замер без других активных клиентов или сопоставьте время с журналом сессий",
+        ))
+    read_gaps = d.get("media_read_gaps", 0)
+    read_gap_ms = d.get("media_read_gap_ms", 0)
+    if read_gaps:
+        advice.append(_advice(
+            f"Пауз перед поступлением данных — {read_gaps}. Проверьте участок {upstream} и повторите загрузку без перемотки.",
+            f"media_read_gaps={read_gaps}, media_read_gap_ms={read_gap_ms}; это время ожидания данных источником, а не блокировки записи получателю",
+            f"сопоставьте DC и маршрут: повторите doctor --all-dcs и сравните DC 1–5 и участок {upstream}",
+        ))
+    slow_writes = d.get("media_slow_writes", 0)
+    write_failures = d.get("media_write_failures", 0)
+    completed_frames = d.get("media_completed_frames")
+    partial_bytes = _partial_media_bytes(d)
+    write_basis = [f"media_slow_writes={slow_writes}", f"media_slow_write_ms={d.get('media_slow_write_ms', 0)}",
+                   f"media_write_failures={write_failures}"]
+    if completed_frames is not None:
+        write_basis.append(f"media_completed_frames={completed_frames}")
+    if partial_bytes is not None:
+        write_basis.append(f"частично принято байт={partial_bytes}")
+    write_next = (
+        f"повторите замер с другой клиентской сети (Wi-Fi или мобильная) и дополнительно на другом канале {downstream}"
+        if role == "egress"
+        else f"повторите замер с другой клиентской сети (Wi-Fi или мобильная) и сравните участок {downstream}"
+    )
+    if slow_writes or write_failures:
+        prefix = "Блокировка или остановка записи получателю." if write_failures else "Медленная запись получателю."
+        advice.append(_advice(
+            f"{prefix} Долгих записей — {slow_writes}, ошибок — {write_failures}. Проверьте пропускную способность участка {downstream}.",
+            ", ".join(write_basis),
+            write_next,
+        ))
+    elif partial_bytes is not None and partial_bytes > 0 and completed_frames == 0:
+        advice.append(_advice(
+            "Незавершённая запись получателю: приняты байты части кадра, но ни один кадр не завершён; причина по одному замеру не определена.",
+            ", ".join(write_basis),
+            write_next,
+        ))
     if d.get("downstream_retrans_segs"):
-        advice.append(f"Повторно отправлено TCP-сегментов на участке {downstream} — {d['downstream_retrans_segs']}. Сравните прирост при том же объёме данных на другой сети.")
+        advice.append(_advice(
+            f"Повторно отправлено TCP-сегментов на участке {downstream} — {d['downstream_retrans_segs']}. Сравните прирост при том же объёме данных на другой сети.",
+            f"downstream_retrans_segs={d['downstream_retrans_segs']}, downstream_tx_bytes={d.get('downstream_tx_bytes', 'нет данных')}",
+            "повторите замер с тем же объёмом данных на другой клиентской сети",
+        ))
     if d.get("upstream_retrans_segs"):
-        advice.append(f"Повторно отправлено TCP-сегментов на участке {upstream} — {d['upstream_retrans_segs']}. Сравните другой маршрут с сервера.")
+        advice.append(_advice(
+            f"Повторно отправлено TCP-сегментов на участке {upstream} — {d['upstream_retrans_segs']}. Сравните другой маршрут с сервера.",
+            f"upstream_retrans_segs={d['upstream_retrans_segs']}, upstream_rx_bytes={d.get('upstream_rx_bytes', 'нет данных')}",
+            "повторите замер на другом маршруте или DC и сравните счётчик",
+        ))
     if d.get("dc_backup_won"):
-        advice.append(f"Подключений через резервный адрес DC — {d['dc_backup_won']}. Сравните время подключения к основному адресу при повторных замерах.")
+        advice.append(_advice(
+            f"Подключений через резервный адрес DC — {d['dc_backup_won']}. Сравните время подключения к основному адресу при повторных замерах.",
+            f"dc_backup_started={d.get('dc_backup_started', 'нет данных')}, dc_backup_won={d['dc_backup_won']}",
+            "повторите несколько замеров и сравните время ответа основного DC",
+        ))
     if d.get("egress_failover_total"):
-        advice.append(f"Переключений выхода — {d['egress_failover_total']}. Проверьте доступность основного Egress.")
+        advice.append(_advice(
+            f"Переключений выхода — {d['egress_failover_total']}. Проверьте доступность основного Egress.",
+            f"egress_failover_total={d['egress_failover_total']}",
+            "повторите замер и проверьте журнал основного Egress",
+        ))
     if d.get("failed_sessions"):
-        advice.append(f"Сессий с ошибками за замер — {d['failed_sessions']}. Сопоставьте время обрыва с журналом прокси.")
+        advice.append(_advice(
+            f"Сессий с ошибками за замер — {d['failed_sessions']}. Сопоставьте время обрыва с журналом прокси.",
+            f"failed_sessions={d['failed_sessions']}, completed_sessions={d.get('completed_sessions', 'нет данных')}",
+            "повторите замер и сопоставьте время с журналом; синтетические проверки после замера не устанавливают причину обрыва",
+        ))
     if media.get("quiet_tail_ms"):
-        advice.append(f"Последние {media['quiet_tail_ms'] / 1000:g} с данные по медиа-DC не передавались. Если загрузка ещё шла, повторите замер с большим файлом и проверьте, возобновляется ли передача.")
-    if not all(key in d for key in MEDIA_FIELDS):
-        advice.append("Нет детальных счётчиков медиа. Проверьте версию образа на сервере.")
-    elif not d["media_delivered_bytes"] and not d["media_write_failures"]:
-        advice.append("Передачи по медиа-DC не видно. Скачайте новый файл и проверьте, что клиент использует этот прокси. Для Middle Proxy доступны общие показатели.")
-    elif not (media.get("quiet_tail_ms") or d["media_read_gaps"] or d["media_slow_writes"] or d["media_write_failures"]):
-        advice.append("Завершённых пауз от 2 с в наблюдаемых медиапотоках не было. Если видео останавливается, повторите замер на другом устройстве и отметьте время остановки.")
+        advice.append(_advice(
+            f"Последние {media['quiet_tail_ms'] / 1000:g} с данные по медиа-DC не передавались. Если загрузка ещё шла, повторите замер с большим файлом и проверьте, возобновляется ли передача.",
+            f"quiet_tail_ms={media['quiet_tail_ms']}; по одному замеру нельзя отличить завершение файла от молчания источника или остановки",
+            "повторите с более длинным файлом и сопоставьте DC и маршрут",
+        ))
+    if not all(key in d for key in LEGACY_MEDIA_FIELDS):
+        advice.append(_advice(
+            "Нет детальных счётчиков медиа. Проверьте версию образа на сервере.",
+            f"в media.delta отсутствуют поля: {', '.join(k for k in LEGACY_MEDIA_FIELDS if k not in d)}",
+            "обновите образ или повторите замер после обновления",
+        ))
+    else:
+        if not all(key in d for key in COMPLETED_MEDIA_FIELDS):
+            advice.append(_advice(
+                "В отчёте нет полей завершённых кадров: частично принятые байты отдельно не выделены.",
+                f"в media.delta отсутствуют поля: {', '.join(k for k in COMPLETED_MEDIA_FIELDS if k not in d)}; media_delivered_bytes={d['media_delivered_bytes']}",
+                "обновите образ и повторите замер, чтобы отделить часть кадра от завершённых кадров",
+            ))
+        if not d["media_delivered_bytes"] and not d.get("media_write_failures", 0) and not slow_writes:
+            if not me_enabled:
+                advice.append(_advice(
+                    "Передачи по медиа-DC не видно. Скачайте новый файл и проверьте, что клиент использует этот прокси. Для Middle Proxy доступны общие показатели.",
+                    f"media_delivered_bytes=0, media_write_failures=0, media_read_gaps={read_gaps}, media_slow_writes={slow_writes}; по одному замеру нельзя отличить отсутствие загрузки, молчание источника или обрыв",
+                    "повторите с новым файлом и проверьте, что клиент использует этот прокси; сравните общие downstream_tx_bytes/upstream_rx_bytes",
+                ))
+        elif not (media.get("quiet_tail_ms") or read_gaps or slow_writes or write_failures) and not me_enabled:
+            advice.append(_advice(
+                "Завершённых пауз от 2 с в наблюдаемых медиапотоках не было. Если видео останавливается, повторите замер на другом устройстве и отметьте время остановки.",
+                f"media_delivered_bytes={d['media_delivered_bytes']}, media_completed_frames={d.get('media_completed_frames', 'нет данных')}, media_read_gaps=0, media_slow_writes=0, media_write_failures=0",
+                "повторите замер на другом устройстве или сети с новым файлом и отметьте время остановки",
+            ))
+    if report.get("dcs"):
+        advice.append(_advice(
+            "Синтетические проверки HTTPS и Telegram DC после замера не устанавливают причину предыдущей паузы.",
+            f"проверки DC {', '.join(sorted(report['dcs']))} и HTTPS запущены после окончания интервала media",
+            "сопоставьте media.delta с журналом сессий и повторите загрузку; для причины паузы используйте отдельный замер",
+        ))
     return advice
-
-
-def valid_count(value):
-    return type(value) is int and 0 <= value < 2**64
 
 
 def load_measurement(path: Path) -> dict:
@@ -3892,16 +4065,30 @@ def load_measurement(path: Path) -> dict:
         if not valid_count(tail) or not 2000 <= tail <= elapsed:
             raise ValueError
         window["quiet_tail_ms"] = tail
-    return {"role": data["role"], "media": window, "dcs": dcs}
+    if type(media.get("aggregate")) is bool:
+        window["aggregate"] = media["aggregate"]
+    report = {"role": data["role"], "media": window, "dcs": dcs}
+    me = data.get("me")
+    if isinstance(me, dict) and type(me.get("enabled")) is bool:
+        mode = me.get("mode")
+        if not isinstance(mode, str) or mode not in ME_MODES or (me["enabled"] and mode == "disabled"):
+            mode = "unknown"
+        report["me"] = {"enabled": me["enabled"], "mode": mode}
+    counters = data.get("counters")
+    if isinstance(counters, dict) and valid_count(counters.get("active_sessions")):
+        report["counters"] = {"active_sessions": counters["active_sessions"]}
+    return report
 
 
 QUALITY_LABELS = {
     "media_bytes_per_sec": "Скорость медиа-DC",
+    "media_completed_bytes_per_sec": "Скорость в завершённых кадрах медиа-DC",
     "downstream_bytes_per_sec": "Общая отдача",
     "upstream_bytes_per_sec": "Общий приём",
     "read_gaps_per_min": "Паузы чтения за минуту",
     "slow_writes_per_min": "Долгие записи за минуту",
     "write_failures_per_min": "Ошибки записи за минуту",
+    "media_completed_frames_per_min": "Завершённые кадры медиа за минуту",
     "downstream_retrans_per_mib": "Повторные сегменты на МиБ отдачи",
     "failed_percent": "Доля ошибок среди завершённых сессий, %",
 }
@@ -3910,13 +4097,17 @@ QUALITY_LABELS = {
 def quality_values(media: dict) -> dict:
     delta, ms = media["delta"], media["elapsed_ms"]
     values = {}
-    for key, field in (("downstream_bytes_per_sec", "downstream_tx_bytes"), ("upstream_bytes_per_sec", "upstream_rx_bytes"),
-                       ("media_bytes_per_sec", "media_delivered_bytes")):
+    for key, field in (("downstream_bytes_per_sec", "downstream_tx_bytes"),
+                       ("upstream_bytes_per_sec", "upstream_rx_bytes"),
+                       ("media_bytes_per_sec", "media_delivered_bytes"),
+                       ("media_completed_bytes_per_sec", "media_completed_bytes")):
         if field in delta:
             values[key] = round(delta[field] * 1000 / ms, 2)
     if delta.get("media_delivered_bytes"):
-        for key, field in (("read_gaps_per_min", "media_read_gaps"), ("slow_writes_per_min", "media_slow_writes"),
-                           ("write_failures_per_min", "media_write_failures")):
+        for key, field in (("read_gaps_per_min", "media_read_gaps"),
+                           ("slow_writes_per_min", "media_slow_writes"),
+                           ("write_failures_per_min", "media_write_failures"),
+                           ("media_completed_frames_per_min", "media_completed_frames")):
             if field in delta:
                 values[key] = round(delta[field] * 60000 / ms, 2)
     if "downstream_retrans_segs" in delta and delta["downstream_tx_bytes"] >= 1024**2:
@@ -3926,6 +4117,35 @@ def quality_values(media: dict) -> dict:
         if total:
             values["failed_percent"] = round(100 * delta["failed_sessions"] / total, 2)
     return values
+
+
+def _comparison_limitations(first: dict, second: dict) -> tuple[list[str], list[str]]:
+    blocking = []
+    info = []
+    for item in (first, second):
+        delta = item["media"]["delta"]
+        if not all(key in delta for key in LEGACY_MEDIA_FIELDS):
+            blocking.append("missing_media_fields")
+        if "media_delivered_bytes" in delta and delta["media_delivered_bytes"] == 0:
+            blocking.append("zero_media_traffic")
+        if delta.get("downstream_tx_bytes", 0) == 0 and delta.get("upstream_rx_bytes", 0) == 0:
+            blocking.append("zero_traffic")
+        if item["media"].get("quiet_tail_ms"):
+            blocking.append("quiet_tail")
+        me = item.get("me") if isinstance(item.get("me"), dict) else {}
+        if me.get("enabled"):
+            blocking.append("me_media_unavailable")
+        if not all(key in delta for key in COMPLETED_MEDIA_FIELDS):
+            info.append("completed_fields_missing")
+
+    def dedupe(items: list[str]) -> list[str]:
+        out = []
+        for item in items:
+            if item not in out:
+                out.append(item)
+        return out
+
+    return dedupe(blocking), dedupe(info)
 
 
 def compare_measurements(first: dict, second: dict) -> dict:
@@ -3940,26 +4160,84 @@ def compare_measurements(first: dict, second: dict) -> dict:
               for dc, result in first["dcs"].items() if dc in second["dcs"]}
     for key, field in (("read_gaps_per_min", "media_read_gaps"),
                        ("slow_writes_per_min", "media_slow_writes"),
-                       ("write_failures_per_min", "media_write_failures")):
+                       ("write_failures_per_min", "media_write_failures"),
+                       ("media_completed_frames_per_min", "media_completed_frames")):
         if key in pairs:
             pairs[key]["counts"] = [item["media"]["delta"][field] for item in (first, second)]
     for pair in common.values():
         old, new = pair["before"]["rtt_ms"], pair["after"]["rtt_ms"]
         if old is not None and new is not None:
             pair["change_ms"] = new - old
+    blocking, info = _comparison_limitations(first, second)
+    comparable = not blocking
+    limitations = blocking + info
+    elapsed = [first["media"]["elapsed_ms"], second["media"]["elapsed_ms"]]
     advice = []
-    if not first["media"].get("quiet_tail_ms") and not second["media"].get("quiet_tail_ms"):
-        if not a.get("media_bytes_per_sec") and b.get("media_bytes_per_sec"):
-            advice.append("В первом замере нет данных о передаче медиа. Повторите его с новым файлом.")
-        elif b.get("media_bytes_per_sec") and b["media_bytes_per_sec"] < a.get("media_bytes_per_sec", 0):
-            advice.append("Скорость медиа снизилась. Повторите серию с файлами близкого размера при одинаковой нагрузке.")
-    elif not second["media"].get("quiet_tail_ms"):
-        advice.append("Первый замер закончился без передачи медиа. Выберите файл, который будет скачиваться весь интервал.")
+    if not comparable:
+        reasons = "; ".join(COMPARE_LIMITATIONS.get(code, code) for code in blocking)
+        advice.append(_advice(
+            "Недостаточно сопоставимых данных: победитель не определяется.",
+            f"{reasons}; фактические интервалы {elapsed[0]} мс → {elapsed[1]} мс; проверки DC и HTTPS синтетические и выполнены после замера — они не устанавливают причину предыдущей паузы",
+            "повторите оба замера с новым файлом и сопоставимым объёмом данных; не используйте разницу как вывод о причине паузы",
+        ))
+    else:
+        first_speed = a.get("media_bytes_per_sec")
+        second_speed = b.get("media_bytes_per_sec")
+        if first_speed is None and second_speed is not None:
+            advice.append(_advice(
+                "В первом замере нет данных о передаче медиа. Повторите его с новым файлом.",
+                f"media_bytes_per_sec отсутствует в первом отчёте; во втором {second_speed} Б/с за {elapsed[1]} мс",
+                "повторите первый замер с новым файлом и тем же объёмом данных",
+            ))
+        elif first_speed is not None and second_speed is not None and second_speed < first_speed:
+            advice.append(_advice(
+                "Скорость медиа снизилась. Повторите серию с файлами близкого размера при одинаковой нагрузке.",
+                f"скорости рассчитаны за фактическое время: {first_speed} Б/с за {elapsed[0]} мс → {second_speed} Б/с за {elapsed[1]} мс",
+                "повторите серию с файлами близкого размера при одинаковой нагрузке и той же сети",
+            ))
+        elif first_speed is not None and second_speed is not None and second_speed > first_speed:
+            advice.append(_advice(
+                "Скорость медиа выросла. Повторите серию с файлами близкого размера при одинаковой нагрузке.",
+                f"скорости рассчитаны за фактическое время: {first_speed} Б/с за {elapsed[0]} мс → {second_speed} Б/с за {elapsed[1]} мс",
+                "повторите серию с файлами близкого размера при одинаковой нагрузке и той же сети",
+            ))
+    first_tail, second_tail = first["media"].get("quiet_tail_ms"), second["media"].get("quiet_tail_ms")
+    if first_tail and not second_tail:
+        advice.append(_advice(
+            "Первый замер закончился без передачи медиа. Выберите файл, который будет скачиваться весь интервал.",
+            f"quiet_tail_ms первого замера={first_tail}, второго=0; длительности {elapsed[0]} → {elapsed[1]} мс",
+            "повторите оба замера с файлом, который скачивается весь интервал",
+        ))
+    elif second_tail and not first_tail:
+        advice.append(_advice(
+            "Второй замер закончился без передачи медиа. Выберите файл, который будет скачиваться весь интервал.",
+            f"quiet_tail_ms второго замера={second_tail}, первого=0; длительности {elapsed[0]} → {elapsed[1]} мс",
+            "повторите оба замера с файлом, который скачивается весь интервал",
+        ))
+    if "completed_fields_missing" in info:
+        advice.append(_advice(
+            "В одном из отчётов нет полей завершённых кадров (старый JSON): частично принятые байты не сравниваются.",
+            f"отсутствуют media_completed_frames/media_completed_bytes хотя бы в одном отчёте; фактические интервалы {elapsed[0]} → {elapsed[1]} мс",
+            "сохраните новые отчёты doctor --media --json для сравнения завершённых кадров и частично принятых байтов",
+        ))
     if first["dcs"].keys() != second["dcs"].keys():
-        advice.append("Списки DC различаются. Для полного сравнения повторите оба замера с --all-dcs.")
+        advice.append(_advice(
+            "Списки DC различаются. Для полного сравнения повторите оба замера с --all-dcs.",
+            f"DC первого: {', '.join(sorted(first['dcs'])) or 'нет'}; DC второго: {', '.join(sorted(second['dcs'])) or 'нет'}; синтетические проверки DC после замера не устанавливают причину предыдущей паузы",
+            "повторите оба замера с --all-dcs и сопоставьте одинаковые DC",
+        ))
+    first_me = first.get("me") if isinstance(first.get("me"), dict) else {}
+    second_me = second.get("me") if isinstance(second.get("me"), dict) else {}
+    if first_me.get("enabled") and not second_me.get("enabled"):
+        advice.append(_advice(
+            "В первом замере включён Middle Proxy: детальных счётчиков медиа для этого режима нет — данных нет.",
+            f"me первого замера: mode={first_me.get('mode', 'unknown')}; доступны только общие показатели",
+            "сравните общие downstream_tx_bytes/upstream_rx_bytes и повторите замер на прямом маршруте или другом узле",
+        ))
     advice.extend(recommendations(second))
-    return {"role": first["role"], "elapsed_ms": [first["media"]["elapsed_ms"], second["media"]["elapsed_ms"]],
-            "metrics": pairs, "dcs": common, "recommendations": advice}
+    return {"role": first["role"], "elapsed_ms": elapsed, "comparable": comparable,
+            "limitations": limitations, "metrics": pairs, "dcs": common,
+            "recommendations": advice}
 
 
 def run_comparison(paths: list[Path], as_json: bool) -> int:
@@ -3975,6 +4253,8 @@ def run_comparison(paths: list[Path], as_json: bool) -> int:
     else:
         first, second = result["elapsed_ms"]
         print(heading(f"Первый → второй замер ({result['role']}, {first/1000:g} → {second/1000:g} с)"))
+        if not result.get("comparable", True):
+            print("  Сравнение неполное: победитель не определяется.")
         for key, pair in result["metrics"].items():
             fmt = format_rate_ru if key.endswith("_per_sec") else str
             note = ""
@@ -3997,7 +4277,6 @@ def run_comparison(paths: list[Path], as_json: bool) -> int:
         for advice in result["recommendations"]:
             print(f"  • {advice}")
     return int("error" in result)
-
 
 
 def media_interval(before: dict | None, after: dict | None) -> dict:
@@ -4030,7 +4309,15 @@ def media_interval(before: dict | None, after: dict | None) -> dict:
 
 def observed_window(before: dict, checkpoint: dict | None, after: dict | None) -> dict:
     window = media_interval(before, after)
-    if not checkpoint or "error" in window:
+    if "error" in window:
+        return window
+    samples = [sample for sample in (before, checkpoint, after) if isinstance(sample, dict)]
+    active_multi = any(valid_count(sample.get("active_sessions")) and sample["active_sessions"] > 1
+                       for sample in samples)
+    finished = window["delta"].get("completed_sessions", 0) + window["delta"].get("failed_sessions", 0)
+    if active_multi or finished > 1:
+        window["aggregate"] = True
+    if not checkpoint:
         return window
     # A resumed gap is only counted on the next read. Also flag silence at the
     # end of an active sample, without treating a completed transfer as a stall.
@@ -4068,6 +4355,9 @@ def media_lines(role: str, interval: dict) -> list[str]:
         for key, label in MEDIA_FIELDS.items():
             if key != "media_delivered_bytes" and key in delta:
                 lines.append(f"    {label} — {delta[key]}")
+        if "media_completed_bytes" in delta:
+            partial = max(0, delta["media_delivered_bytes"] - delta["media_completed_bytes"])
+            lines.append(f"    Частично принято в незавершённом кадре — {partial} байт")
     if not delta["downstream_tx_bytes"]:
         lines.append("  Передачи к получателю не было. Повторите замер с файлом, который ещё не скачивали.")
     return lines
@@ -4109,7 +4399,8 @@ def doctor_report(deploy_dir: Path, *, all_dcs: bool = False, media: int | None 
 
     # Allowlist numbers only. Probe errors and raw container output can contain private details.
     stats = read_container_runtime_stats(base, svc) or {}
-    report = {"role": role, "https": None, "certificate_days": None}
+    report = {"role": role, "https": None, "certificate_days": None,
+              "me": _me_summary(role, cfg, stats)}
     if media is not None:
         # Keep synthetic probes outside the measurement window.
         if stats:
@@ -4160,6 +4451,8 @@ def run_doctor_command(deploy_dir: Path, as_json: bool, *, all_dcs: bool = False
         print(heading(f"Диагностика mtevil ({report['role']})"))
         if "media" in report:
             print("\n".join(media_lines(report["role"], report["media"])))
+            if report.get("me", {}).get("enabled"):
+                print("  Детальные счётчики медиа для Middle Proxy отсутствуют — данных нет.")
         print("  Локальный HTTPS — " + {True: "OK", False: "ошибка", None: "не проверено"}[report["https"]])
         for dc, result in report["dcs"].items():
             status = "OK" if result["ok"] else "ошибка"
