@@ -1372,3 +1372,5 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+// ci scope data-plane probe
