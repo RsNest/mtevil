@@ -5378,3 +5378,53 @@ fn media_rotation_is_independent_per_dc() {
         assert_eq!(counters.next_media_seq(-4), seq);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn media_download_counts_resumed_gap_and_blocked_write_separately() -> Result<()> {
+    for media_dc in [false, true] {
+        let c = Arc::new(telemetry::Counters::default());
+        let stats = RelayStats {
+            counters: Some(c.clone()),
+            media_dc,
+            ..Default::default()
+        };
+        let (mut source, input) = tokio::io::duplex(16 * 1024);
+        let (output, mut client) = tokio::io::duplex(1024);
+        let sender = async {
+            source.write_all(&vec![1; 64 * 1024]).await?;
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            source.write_all(&[2; 128]).await?;
+            source.shutdown().await
+        };
+        let receiver = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let mut out = vec![];
+            client.read_to_end(&mut out).await?;
+            Ok::<_, std::io::Error>(out.len())
+        };
+        let (sent, received, copied) = tokio::join!(
+            sender,
+            receiver,
+            download(
+                input,
+                output,
+                AesCtr::new_from_slices(&[0; 32], &[0; 16])?,
+                AesCtr::new_from_slices(&[0; 32], &[0; 16])?,
+                false,
+                Duration::from_secs(10),
+                &stats
+            )
+        );
+        sent?;
+        copied?;
+        assert_eq!(received?, 65664);
+        let snap = c.snapshot_json("direct");
+        assert_eq!(snap["media_read_gaps"], u64::from(media_dc));
+        assert_eq!(snap["media_slow_writes"], u64::from(media_dc));
+        assert_eq!(
+            snap["media_delivered_bytes"],
+            if media_dc { 65664 } else { 0 }
+        );
+    }
+    Ok(())
+}

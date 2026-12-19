@@ -3183,6 +3183,13 @@ def save_rollback_snapshot(
     return rollback_tag
 
 
+def run_telegram_probe(base: list[str], svc: str, dc: int, timeout_s: int) -> subprocess.CompletedProcess[str]:
+    return run(base + [
+        "exec", "-T", svc, "mtevil", "probe-telegram", "--config", "/etc/mtevil/config.json",
+        "--dc", str(dc), "--timeout-secs", str(timeout_s),
+    ], check=False)
+
+
 def verify_telegram_e2e(
     base: list[str],
     *,
@@ -3196,23 +3203,7 @@ def verify_telegram_e2e(
     svc = compose_service(base)
     last_err = ""
     for idx in range(1, attempts + 1):
-        proc = run(
-            base
-            + [
-                "exec",
-                "-T",
-                svc,
-                "mtevil",
-                "probe-telegram",
-                "--config",
-                "/etc/mtevil/config.json",
-                "--dc",
-                str(dc),
-                "--timeout-secs",
-                str(timeout_s),
-            ],
-            check=False,
-        )
+        proc = run_telegram_probe(base, svc, dc, timeout_s)
         if proc.returncode == 0:
             detail = (proc.stdout or "").strip()
             try:
@@ -3782,7 +3773,323 @@ def get_available_rollback_version(deploy_dir: Path, project: str) -> str:
     return f"{ver} (образ доступен локально)" if has_local else f"{ver} (локальный образ отсутствует)"
 
 
-def doctor_report(deploy_dir: Path) -> dict:
+DOCTOR_COUNTERS = {
+    "active_sessions": "Сейчас подключено сессий",
+    "completed_sessions": "Завершено успешно",
+    "failed_sessions": "Завершено с ошибкой",
+    "client_hello_incomplete_timeout": "Не дождались первого TLS-сообщения целиком",
+    "client_hello_incomplete_close": "Соединение закрыто во время первого TLS-сообщения",
+    "inner_header_incomplete": "Не получен внутренний заголовок целиком",
+    "cover_dns_fail": "Ошибки DNS сайта",
+    "cover_rejected": "Отклонено подключений к сайту",
+    "dc_backup_started": "Запущено резервных подключений к Telegram",
+    "dc_backup_won": "Выиграл резервный адрес Telegram",
+    "egress_failover_total": "Переключений на резервный выход",
+    "downstream_retrans_segs": "Повторно отправлено TCP-сегментов к клиенту или Edge",
+    "upstream_retrans_segs": "Повторно отправлено TCP-сегментов к выходу или Telegram",
+    "uptime_ms": "Время работы, мс",
+}
+
+
+MEDIA_FIELDS = {
+    "media_delivered_bytes": "Передано через медиа-DC, байт",
+    "media_read_gaps": "Паузы перед получением данных",
+    "media_read_gap_ms": "Суммарное ожидание данных, мс",
+    "media_slow_writes": "Долгие записи получателю",
+    "media_slow_write_ms": "Суммарное время долгих записей, мс",
+    "media_write_failures": "Ошибки записи получателю",
+}
+
+
+def recommendations(report: dict) -> list[str]:
+    advice = []
+    failed = [dc for dc, result in report.get("dcs", {}).items() if not result["ok"]]
+    if failed:
+        advice.append(f"Нет ответа от DC {', '.join(failed)}. Проверьте их адреса и повторите mtevilctl doctor --all-dcs с выходного узла.")
+    if report.get("https") is False:
+        advice.append("Не прошла проверка HTTPS. Сверьте домен, сертификат и доступность сайта с сервера.")
+    elif report.get("certificate_days") is not None and report["certificate_days"] < 14:
+        advice.append("Сертификат действует меньше 14 дней. Проверьте автоматическое продление.")
+    counters = report.get("counters", {})
+    if counters.get("client_hello_incomplete_timeout") or counters.get("client_hello_incomplete_close"):
+        advice.append("С запуска были неполные ClientHello. Повторите подключение с Wi-Fi и мобильной сети.")
+    media = report.get("media")
+    if not media:
+        return advice
+    if "error" in media:
+        return advice + ["Замер прерван. Проверьте состояние процесса и повторите замер."]
+    d = media["delta"]
+    upstream = "Edge → Egress" if report["role"] == "edge" else "прокси → Telegram"
+    downstream = "Egress → Edge" if report["role"] == "egress" else "прокси → клиент"
+    if d.get("media_read_gaps"):
+        advice.append(f"Пауз перед поступлением данных — {d['media_read_gaps']}. Проверьте участок {upstream} и повторите загрузку без перемотки.")
+    if d.get("media_slow_writes") or d.get("media_write_failures"):
+        advice.append(f"Долгих записей — {d.get('media_slow_writes', 0)}, ошибок — {d.get('media_write_failures', 0)}. Проверьте пропускную способность участка {downstream}.")
+    if d.get("downstream_retrans_segs"):
+        advice.append(f"Повторно отправлено TCP-сегментов на участке {downstream} — {d['downstream_retrans_segs']}. Сравните прирост при том же объёме данных на другой сети.")
+    if d.get("upstream_retrans_segs"):
+        advice.append(f"Повторно отправлено TCP-сегментов на участке {upstream} — {d['upstream_retrans_segs']}. Сравните другой маршрут с сервера.")
+    if d.get("dc_backup_won"):
+        advice.append(f"Подключений через резервный адрес DC — {d['dc_backup_won']}. Сравните время подключения к основному адресу при повторных замерах.")
+    if d.get("egress_failover_total"):
+        advice.append(f"Переключений выхода — {d['egress_failover_total']}. Проверьте доступность основного Egress.")
+    if d.get("failed_sessions"):
+        advice.append(f"Сессий с ошибками за замер — {d['failed_sessions']}. Сопоставьте время обрыва с журналом прокси.")
+    if media.get("quiet_tail_ms"):
+        advice.append(f"Последние {media['quiet_tail_ms'] / 1000:g} с данные по медиа-DC не передавались. Если загрузка ещё шла, повторите замер с большим файлом и проверьте, возобновляется ли передача.")
+    if not all(key in d for key in MEDIA_FIELDS):
+        advice.append("Нет детальных счётчиков медиа. Проверьте версию образа на сервере.")
+    elif not d["media_delivered_bytes"] and not d["media_write_failures"]:
+        advice.append("Передачи по медиа-DC не видно. Скачайте новый файл и проверьте, что клиент использует этот прокси. Для Middle Proxy доступны общие показатели.")
+    elif not (media.get("quiet_tail_ms") or d["media_read_gaps"] or d["media_slow_writes"] or d["media_write_failures"]):
+        advice.append("Завершённых пауз от 2 с в наблюдаемых медиапотоках не было. Если видео останавливается, повторите замер на другом устройстве и отметьте время остановки.")
+    return advice
+
+
+def valid_count(value):
+    return type(value) is int and 0 <= value < 2**64
+
+
+def load_measurement(path: Path) -> dict:
+    # Never echo arbitrary report data, including keys, labels and probe errors.
+    if not path.is_file():
+        raise ValueError
+    with path.open("rb") as stream:
+        raw = stream.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError
+    data = json.loads(raw)
+    if not isinstance(data, dict) or data.get("role") not in ("direct", "edge", "egress"):
+        raise ValueError
+    media = data.get("media")
+    if not isinstance(media, dict) or "error" in media or not isinstance(media.get("delta"), dict):
+        raise ValueError
+    elapsed = media.get("elapsed_ms")
+    if not valid_count(elapsed) or not elapsed:
+        raise ValueError
+    delta = media["delta"]
+    allowed = (*MEDIA_FIELDS, "downstream_tx_bytes", "upstream_rx_bytes", "downstream_retrans_segs",
+               "upstream_retrans_segs", "failed_sessions", "completed_sessions", "egress_failover_total", "dc_backup_won")
+    clean = {k: delta[k] for k in allowed if k in delta}
+    if not all(valid_count(v) for v in clean.values()) or not {"downstream_tx_bytes", "upstream_rx_bytes"} <= clean.keys():
+        raise ValueError
+    dcs = {}
+    if not isinstance(data.get("dcs", {}), dict):
+        raise ValueError
+    for key in ("1", "2", "3", "4", "5"):
+        if key not in data.get("dcs", {}):
+            continue
+        item = data["dcs"][key]
+        if not isinstance(item, dict) or type(item.get("ok")) is not bool:
+            raise ValueError
+        rtt = item.get("rtt_ms")
+        if rtt is not None and not valid_count(rtt):
+            raise ValueError
+        dcs[key] = {"ok": item["ok"], "rtt_ms": rtt if item["ok"] else None}
+    window = {"elapsed_ms": elapsed, "delta": clean}
+    if "quiet_tail_ms" in media:
+        tail = media["quiet_tail_ms"]
+        if not valid_count(tail) or not 2000 <= tail <= elapsed:
+            raise ValueError
+        window["quiet_tail_ms"] = tail
+    return {"role": data["role"], "media": window, "dcs": dcs}
+
+
+QUALITY_LABELS = {
+    "media_bytes_per_sec": "Скорость медиа-DC",
+    "downstream_bytes_per_sec": "Общая отдача",
+    "upstream_bytes_per_sec": "Общий приём",
+    "read_gaps_per_min": "Паузы чтения за минуту",
+    "slow_writes_per_min": "Долгие записи за минуту",
+    "write_failures_per_min": "Ошибки записи за минуту",
+    "downstream_retrans_per_mib": "Повторные сегменты на МиБ отдачи",
+    "failed_percent": "Доля ошибок среди завершённых сессий, %",
+}
+
+
+def quality_values(media: dict) -> dict:
+    delta, ms = media["delta"], media["elapsed_ms"]
+    values = {}
+    for key, field in (("downstream_bytes_per_sec", "downstream_tx_bytes"), ("upstream_bytes_per_sec", "upstream_rx_bytes"),
+                       ("media_bytes_per_sec", "media_delivered_bytes")):
+        if field in delta:
+            values[key] = round(delta[field] * 1000 / ms, 2)
+    if delta.get("media_delivered_bytes"):
+        for key, field in (("read_gaps_per_min", "media_read_gaps"), ("slow_writes_per_min", "media_slow_writes"),
+                           ("write_failures_per_min", "media_write_failures")):
+            if field in delta:
+                values[key] = round(delta[field] * 60000 / ms, 2)
+    if "downstream_retrans_segs" in delta and delta["downstream_tx_bytes"] >= 1024**2:
+        values["downstream_retrans_per_mib"] = round(delta["downstream_retrans_segs"] * 1024**2 / delta["downstream_tx_bytes"], 2)
+    if "failed_sessions" in delta and "completed_sessions" in delta:
+        total = delta["completed_sessions"] + delta["failed_sessions"]
+        if total:
+            values["failed_percent"] = round(100 * delta["failed_sessions"] / total, 2)
+    return values
+
+
+def compare_measurements(first: dict, second: dict) -> dict:
+    if first["role"] != second["role"]:
+        return {"error": "different_roles"}
+    a, b = (quality_values(item["media"]) for item in (first, second))
+    pairs = {}
+    for key in QUALITY_LABELS:
+        if key in a and key in b:
+            pairs[key] = {"before": a[key], "after": b[key], "change": round(b[key] - a[key], 2)}
+    common = {dc: {"before": result, "after": second["dcs"][dc]}
+              for dc, result in first["dcs"].items() if dc in second["dcs"]}
+    for key, field in (("read_gaps_per_min", "media_read_gaps"),
+                       ("slow_writes_per_min", "media_slow_writes"),
+                       ("write_failures_per_min", "media_write_failures")):
+        if key in pairs:
+            pairs[key]["counts"] = [item["media"]["delta"][field] for item in (first, second)]
+    for pair in common.values():
+        old, new = pair["before"]["rtt_ms"], pair["after"]["rtt_ms"]
+        if old is not None and new is not None:
+            pair["change_ms"] = new - old
+    advice = []
+    if not first["media"].get("quiet_tail_ms") and not second["media"].get("quiet_tail_ms"):
+        if not a.get("media_bytes_per_sec") and b.get("media_bytes_per_sec"):
+            advice.append("В первом замере нет данных о передаче медиа. Повторите его с новым файлом.")
+        elif b.get("media_bytes_per_sec") and b["media_bytes_per_sec"] < a.get("media_bytes_per_sec", 0):
+            advice.append("Скорость медиа снизилась. Повторите серию с файлами близкого размера при одинаковой нагрузке.")
+    elif not second["media"].get("quiet_tail_ms"):
+        advice.append("Первый замер закончился без передачи медиа. Выберите файл, который будет скачиваться весь интервал.")
+    if first["dcs"].keys() != second["dcs"].keys():
+        advice.append("Списки DC различаются. Для полного сравнения повторите оба замера с --all-dcs.")
+    advice.extend(recommendations(second))
+    return {"role": first["role"], "elapsed_ms": [first["media"]["elapsed_ms"], second["media"]["elapsed_ms"]],
+            "metrics": pairs, "dcs": common, "recommendations": advice}
+
+
+def run_comparison(paths: list[Path], as_json: bool) -> int:
+    try:
+        result = compare_measurements(*(load_measurement(path) for path in paths))
+    except (OSError, ValueError, RecursionError):
+        result = {"error": "invalid_measurement"}
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    elif "error" in result:
+        print("Сравнивайте узлы одной роли." if result["error"] == "different_roles" else
+              "Нужны два корректных отчёта doctor --media с флагом --json.", file=sys.stderr)
+    else:
+        first, second = result["elapsed_ms"]
+        print(heading(f"Первый → второй замер ({result['role']}, {first/1000:g} → {second/1000:g} с)"))
+        for key, pair in result["metrics"].items():
+            fmt = format_rate_ru if key.endswith("_per_sec") else str
+            note = ""
+            if "counts" in pair:
+                left, right = pair["counts"]
+                note = f" (за замер {left} → {right})"
+            elif key.endswith("_per_sec") and pair["before"] > 0:
+                note = f" ({100 * pair['change'] / pair['before']:+.1f}%)"
+            print(f"  {QUALITY_LABELS[key]} — {fmt(pair['before'])} → {fmt(pair['after'])}{note}")
+        def describe(item):
+            if not item["ok"]:
+                return "ошибка"
+            return "OK" if item["rtt_ms"] is None else f"{item['rtt_ms']} мс"
+
+        for dc, pair in result["dcs"].items():
+            change = f" ({pair['change_ms']:+d} мс)" if "change_ms" in pair else ""
+            print(f"  DC {dc} — {describe(pair['before'])} → {describe(pair['after'])}{change}")
+        if result["recommendations"]:
+            print(heading("Что проверить"))
+        for advice in result["recommendations"]:
+            print(f"  • {advice}")
+    return int("error" in result)
+
+
+
+def media_interval(before: dict | None, after: dict | None) -> dict:
+    """Only compare counters from the same process, using its sample timestamps."""
+    if not before or not after:
+        return {"error": "missing_stats"}
+    for sample in (before, after):
+        if any(type(sample.get(k)) is not int or sample[k] <= 0 for k in ("started_unix_ms", "ts_unix_ms")):
+            return {"error": "missing_timestamps"}
+    if before["started_unix_ms"] != after["started_unix_ms"]:
+        return {"error": "process_restarted"}
+    elapsed = after["ts_unix_ms"] - before["ts_unix_ms"]
+    if elapsed <= 0:
+        return {"error": "stale_stats"}
+    delta = {}
+    for key in (*MEDIA_FIELDS, "downstream_tx_bytes", "upstream_rx_bytes", "downstream_retrans_segs",
+                "upstream_retrans_segs", "dc_backup_started", "dc_backup_won",
+                "completed_sessions", "failed_sessions", "egress_failover_total"):
+        start, end = before.get(key), after.get(key)
+        if type(start) is int and type(end) is int:
+            if not valid_count(start) or not valid_count(end) or end < start:
+                return {"error": "counter_reset"}
+            delta[key] = end - start
+    if "downstream_tx_bytes" not in delta or "upstream_rx_bytes" not in delta:
+        return {"error": "missing_bytes"}
+    return {"elapsed_ms": elapsed, "delta": delta,
+            "downstream_bytes_per_sec": round(delta["downstream_tx_bytes"] * 1000 / elapsed, 2),
+            "upstream_bytes_per_sec": round(delta["upstream_rx_bytes"] * 1000 / elapsed, 2)}
+
+
+def observed_window(before: dict, checkpoint: dict | None, after: dict | None) -> dict:
+    window = media_interval(before, after)
+    if not checkpoint or "error" in window:
+        return window
+    # A resumed gap is only counted on the next read. Also flag silence at the
+    # end of an active sample, without treating a completed transfer as a stall.
+    head = media_interval(before, checkpoint)
+    tail = media_interval(checkpoint, after)
+    if (head.get("delta", {}).get("media_delivered_bytes", 0) >= 65536
+            and tail.get("elapsed_ms", 0) >= 2000
+            and tail["delta"].get("media_delivered_bytes") == 0):
+        window["quiet_tail_ms"] = tail["elapsed_ms"]
+    return window
+
+
+def media_lines(role: str, interval: dict) -> list[str]:
+    if "error" in interval:
+        reason = {
+            "process_restarted": "процесс перезапустился",
+            "counter_reset": "счётчики сбросились",
+            "stale_stats": "статистика не обновилась",
+        }.get(interval["error"], "не хватает данных")
+        return [f"  Замер недоступен ({reason}). Повторите проверку."]
+    delta = interval["delta"]
+    upstream = "от Egress" if role == "edge" else "от Telegram"
+    downstream = "к Edge" if role == "egress" else "к клиентам"
+    lines = [
+        f"  Все подключения за {interval['elapsed_ms'] / 1000:.1f} с",
+        f"    Получено {upstream} — {format_bytes_ru(delta['upstream_rx_bytes'])}, в среднем {format_rate_ru(interval['upstream_bytes_per_sec'])}",
+        f"    Отправлено {downstream} — {format_bytes_ru(delta['downstream_tx_bytes'])}, в среднем {format_rate_ru(interval['downstream_bytes_per_sec'])}",
+    ]
+    for key in ("downstream_retrans_segs", "upstream_retrans_segs", "failed_sessions",
+                "dc_backup_started", "dc_backup_won", "egress_failover_total"):
+        if key in delta:
+            lines.append(f"    {DOCTOR_COUNTERS[key]} — {delta[key]}")
+    if "media_delivered_bytes" in delta:
+        lines.append(f"  Отдельно по медиа-DC — {format_bytes_ru(delta['media_delivered_bytes'])}, в среднем {format_rate_ru(delta['media_delivered_bytes'] * 1000 / interval['elapsed_ms'])}")
+        for key, label in MEDIA_FIELDS.items():
+            if key != "media_delivered_bytes" and key in delta:
+                lines.append(f"    {label} — {delta[key]}")
+    if not delta["downstream_tx_bytes"]:
+        lines.append("  Передачи к получателю не было. Повторите замер с файлом, который ещё не скачивали.")
+    return lines
+
+
+def probe_dc(base: list[str], svc: str, dc: int) -> dict:
+    # Only export the duration. Raw probe output also contains a target address.
+    failure = {"ok": False, "rtt_ms": None}
+    try:
+        proc = run_telegram_probe(base, svc, dc, 8)
+        if proc.returncode:
+            return failure
+        data = json.loads(proc.stdout)
+    except (OSError, ValueError):
+        return failure
+    if not isinstance(data, dict) or data.get("status") != "ok" or data.get("dc") != dc:
+        return failure
+    rtt = data.get("rtt_ms")
+    return {"ok": True, "rtt_ms": rtt if type(rtt) is int and rtt >= 0 else None}
+
+
+def doctor_report(deploy_dir: Path, *, all_dcs: bool = False, media: int | None = None) -> dict:
     saved = load_existing_defaults(deploy_dir)
     cfg = saved.get("config")
     if not isinstance(cfg, dict) or not cfg or not (deploy_dir / "compose.yaml").is_file():
@@ -3802,13 +4109,25 @@ def doctor_report(deploy_dir: Path) -> dict:
 
     # Allowlist numbers only. Probe errors and raw container output can contain private details.
     stats = read_container_runtime_stats(base, svc) or {}
-    fields = ("active_sessions", "completed_sessions", "failed_sessions",
-              "client_hello_incomplete_timeout", "client_hello_incomplete_close",
-              "inner_header_incomplete", "cover_dns_fail", "cover_rejected",
-              "dc_backup_started", "dc_backup_won", "egress_failover_total",
-              "downstream_retrans_segs", "upstream_retrans_segs", "uptime_ms")
-    report = {"role": role, "https": None, "certificate_days": None,
-              "counters": {k: stats[k] for k in fields if type(stats.get(k)) is int}}
+    report = {"role": role, "https": None, "certificate_days": None}
+    if media is not None:
+        # Keep synthetic probes outside the measurement window.
+        if stats:
+            print(f"Идёт замер {media} с. Начните загрузку нового файла в Telegram.", file=sys.stderr, flush=True)
+            checkpoint = None
+            if media >= 6:
+                deadline = time.monotonic() + media
+                time.sleep(media - 3)
+                checkpoint = read_container_runtime_stats(base, svc)
+                time.sleep(max(0, deadline - time.monotonic()))
+            else:
+                time.sleep(media)
+            after = read_container_runtime_stats(base, svc)
+            report["media"] = observed_window(stats, checkpoint, after)
+            stats = after or {}
+        else:
+            report["media"] = {"error": "missing_stats"}
+    report["counters"] = {k: stats[k] for k in DOCTOR_COUNTERS if type(stats.get(k)) is int}
     bind = str(saved.get("MTEVIL_BIND") or "")
     port = str(saved.get("MTEVIL_PORT") or "")
     if role != "egress" and not cfg.get("proxy_protocol") and not saved.get("webproxy"):
@@ -3816,23 +4135,37 @@ def doctor_report(deploy_dir: Path) -> dict:
             host = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(bind, bind)
             ok, _, days = probe_cover_status(host, int(port), str(cfg["sni"]), timeout_s=3)
             report.update(https=ok, certificate_days=days)
-    report["telegram_dc2"] = verify_telegram_e2e(base, attempts=1)[0]
+    if all_dcs:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            probes = {str(dc): pool.submit(probe_dc, base, svc, dc) for dc in range(1, 6)}
+            report["dcs"] = {dc: future.result() for dc, future in probes.items()}
+    else:
+        report["dcs"] = {"2": probe_dc(base, svc, 2)}
+    report["telegram_dc2"] = report["dcs"]["2"]["ok"]
+    report["recommendations"] = recommendations(report)
     return report
 
 
-def run_doctor_command(deploy_dir: Path, as_json: bool) -> int:
+def run_doctor_command(deploy_dir: Path, as_json: bool, *, all_dcs: bool = False, media: int | None = None) -> int:
     try:
-        report = doctor_report(deploy_dir)
+        report = doctor_report(deploy_dir, all_dcs=all_dcs, media=media)
     except (OSError, RuntimeError, ValueError):
         report = {"error": "diagnostics_unavailable"}
     if as_json:
-        print(json.dumps(report, sort_keys=True))
+        print(json.dumps(report, ensure_ascii=False, sort_keys=True))
     elif "error" in report:
         print(err_text(f"Диагностика недоступна ({report['error']}). Проверьте каталог установки и Docker Compose."))
     else:
         print(heading(f"Диагностика mtevil ({report['role']})"))
-        for key, title in (("https", "Локальный HTTPS"), ("telegram_dc2", "Telegram DC 2 через прокси")):
-            print(f"  {title}: " + {True: "OK", False: "ошибка", None: "не проверено"}[report[key]])
+        if "media" in report:
+            print("\n".join(media_lines(report["role"], report["media"])))
+        print("  Локальный HTTPS — " + {True: "OK", False: "ошибка", None: "не проверено"}[report["https"]])
+        for dc, result in report["dcs"].items():
+            status = "OK" if result["ok"] else "ошибка"
+            if result["rtt_ms"] is not None:
+                status += f", {result['rtt_ms']} мс"
+            print(f"  Telegram DC {dc} через прокси — {status}")
         days = report["certificate_days"]
         if days is not None:
             print(f"  До истечения сертификата: {days} дн.")
@@ -3842,13 +4175,14 @@ def run_doctor_command(deploy_dir: Path, as_json: bool) -> int:
         else:
             print("  Счётчики с запуска процесса")
             for key, value in counters.items():
-                print(f"    {key}: {value}")
-        if counters.get("client_hello_incomplete_timeout") or counters.get("client_hello_incomplete_close"):
-            print("  Есть неполные ClientHello. Сравните подключение через Wi-Fi и мобильную сеть.")
-        if report["telegram_dc2"] is False:
-            print("  Проверьте доступность DC 2 и состояние выходного узла.")
-    return int("error" in report or report.get("https") is False or report.get("telegram_dc2") is False)
-
+                print(f"    {DOCTOR_COUNTERS[key]} — {value}")
+        if report["recommendations"]:
+            print(heading("Что проверить"))
+            for tip in report["recommendations"]:
+                print(f"  • {tip}")
+    return int("error" in report or report.get("https") is False
+               or "error" in report.get("media", {})
+               or any(not item["ok"] for item in report.get("dcs", {}).values()))
 
 
 def run_status_command(deploy_dir: Path) -> int:
@@ -5574,6 +5908,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", type=str, default=None, help="Target release version override for update")
     parser.add_argument("--prerelease", action="store_true", help="Allow selecting alpha/beta/rc prereleases in update")
     parser.add_argument("--reexec", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--compare", type=Path, nargs=2, metavar=("BEFORE", "AFTER"), help="Compare two saved doctor --media JSON reports offline")
+    parser.add_argument("--all-dcs", action="store_true", help="Probe Telegram DC 1–5 from the proxy")
+    parser.add_argument("--media", type=int, metavar="SECONDS", help="Sample process traffic for 3–300 seconds")
     parser.add_argument("--json", action="store_true", help="Print doctor report as JSON")
     parser.add_argument("--live", action="store_true", help="Refresh traffic statistics every second")
     parser.add_argument("--iterations", type=int, default=None, help=argparse.SUPPRESS)
@@ -5592,6 +5929,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Trusted source CIDR(s) allowed to send PROXY protocol v2 headers (comma-separated or repeatable)",
     )
     args = parser.parse_args(argv)
+    if args.compare:
+        if args.command != "doctor" or args.media is not None or args.all_dcs:
+            parser.error("--compare используется отдельно от --media и --all-dcs в команде doctor")
+        return run_comparison(args.compare, args.json)
+    if args.command != "doctor" and (args.media is not None or args.all_dcs):
+        parser.error("--media и --all-dcs доступны только в команде doctor")
+    if args.media is not None and not 3 <= args.media <= 300:
+        parser.error("--media принимает длительность от 3 до 300 секунд")
 
     try:
         cli_pp_allow_from = _parse_cli_proxy_protocol_allow_from(args.proxy_protocol_allow_from)
@@ -5603,7 +5948,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in ("status", "doctor", "update", "rollback", "traffic", "traf", "link", "sni", "user", "adtag", "egress", "tuning"):
         deploy_dir = (args.dir or default_deploy_dir(repo_root)).resolve()
         if args.command == "doctor":
-            return run_doctor_command(deploy_dir, args.json)
+            return run_doctor_command(deploy_dir, args.json, all_dcs=args.all_dcs, media=args.media)
         if args.command == "status":
             return run_status_command(deploy_dir)
         if args.command == "update":
