@@ -54,12 +54,14 @@ fn fragmented(raw: &[u8], records: usize) -> Vec<u8> {
 
 pub(crate) fn state(cover: SocketAddr, dc: SocketAddr) -> Arc<State> {
     Arc::new(State {
-        secrets: std::sync::RwLock::new(Arc::new(vec![NamedSecret {
-            name: "default".into(),
-            key: Zeroizing::new(secret()),
-        }])),
+        access: access_lock(
+            vec![NamedSecret {
+                name: "default".into(),
+                key: Zeroizing::new(secret()),
+            }],
+            "example.com",
+        ),
         sni: "example.com".into(),
-        allowed_snis: std::sync::RwLock::new(Arc::new("example.com".into())),
         cover_resolver: Arc::new(CoverResolver::new(
             cover.to_string(),
             Duration::from_secs(config::default_cover_dns_ttl_secs()),
@@ -1015,16 +1017,19 @@ async fn multi_secret_and_flight_shaping_authenticate_and_relay() -> Result<()> 
     let dc_addr = dc.local_addr()?;
     let mut cfg = state(cover.addr, dc_addr);
     let state_mut = Arc::get_mut(&mut cfg).context("unique state")?;
-    state_mut.secrets = std::sync::RwLock::new(Arc::new(vec![
-        NamedSecret {
-            name: "other".into(),
-            key: Zeroizing::new([0x11u8; 16]),
-        },
-        NamedSecret {
-            name: "alice".into(),
-            key: Zeroizing::new(secret()),
-        },
-    ]));
+    state_mut.access = access_lock(
+        vec![
+            NamedSecret {
+                name: "other".into(),
+                key: Zeroizing::new([0x11u8; 16]),
+            },
+            NamedSecret {
+                name: "alice".into(),
+                key: Zeroizing::new(secret()),
+            },
+        ],
+        "example.com",
+    );
     state_mut.flight_shaping = true;
     state_mut.handshake = Duration::from_secs(1);
 
@@ -1325,6 +1330,171 @@ async fn probe_egress_separates_tcp_token_and_dc_failures() -> Result<()> {
 }
 
 #[tokio::test]
+async fn reload_publishes_atomic_generation_and_rejects_bad_allowed_sni() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!(
+        "mtevil-access-reload-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let users = dir.join("users.json");
+    let allowed = dir.join("allowed-sni.txt");
+    std::fs::write(
+        &users,
+        format!("{{\"alice\":\"{}\"}}\n", hex::encode(secret())),
+    )?;
+    std::fs::write(&allowed, "example.com\nold.example.com\n")?;
+    let cfg: Config = serde_json::from_value(json!({
+        "role": "direct",
+        "listen": "127.0.0.1:0",
+        "users_file": users,
+        "sni": "example.com",
+        "cover": "127.0.0.1:1",
+        "dc": ["2=127.0.0.1:1"]
+    }))?;
+    let mut st = state("127.0.0.1:1".parse()?, "127.0.0.1:1".parse()?);
+    {
+        let sm = Arc::get_mut(&mut st).context("unique state")?;
+        sm.sni = "example.com".into();
+        sm.access = access_lock(
+            vec![NamedSecret {
+                name: "alice".into(),
+                key: Zeroizing::new(secret()),
+            }],
+            "example.com,old.example.com",
+        );
+    }
+    let initial = st.current_access();
+    ensure!(initial.generation == 1);
+    // Change users AND break allowed-sni: nothing may be published.
+    std::fs::write(
+        &users,
+        format!("{{\"bob\":\"{}\"}}\n", hex::encode([0x55u8; 16])),
+    )?;
+    std::fs::write(&allowed, "not a valid hostname\n")?;
+    st.reload_secrets(&cfg);
+    let after_bad = st.current_access();
+    ensure!(after_bad.generation == 1);
+    ensure!(after_bad.secrets[0].name == "alice");
+    ensure!(*after_bad.allowed_snis == "example.com,old.example.com");
+    ensure!(
+        State::access_error_code(&anyhow::anyhow!("invalid SNI hostname in allowed-SNI file"))
+            == "allowed_sni_invalid"
+    );
+    ensure!(
+        State::access_error_code(&anyhow::anyhow!("invalid 32-hex secret in users_file"))
+            == "users_file_invalid_secret"
+    );
+    ensure!(State::access_error_code(&anyhow::anyhow!("users file")) == "users_file_unreadable");
+    ensure!(
+        State::access_error_code(&anyhow::anyhow!("allowed-SNI file exceeds 256 KiB"))
+            == "allowed_sni_too_large"
+    );
+
+    // Fix allowed-sni: both users and SNI publish together under generation 2.
+    std::fs::write(&allowed, "example.com\nnew.example.com\n")?;
+    st.reload_secrets(&cfg);
+    let updated = st.current_access();
+    ensure!(updated.generation == 2);
+    ensure!(updated.secrets.len() == 1 && updated.secrets[0].name == "bob");
+    ensure!(*updated.allowed_snis == "example.com,new.example.com");
+    // A handshake holding the old snapshot keeps generation 1 values.
+    ensure!(initial.generation == 1);
+    ensure!(initial.secrets[0].name == "alice");
+    ensure!(*initial.allowed_snis == "example.com,old.example.com");
+
+    // Explicit empty valid users list revokes everyone; missing file must not resurrect them.
+    std::fs::write(&users, "{}\n")?;
+    st.reload_secrets(&cfg);
+    let empty = st.current_access();
+    ensure!(empty.generation == 3);
+    ensure!(empty.secrets.is_empty());
+    std::fs::remove_file(&users)?;
+    st.reload_secrets(&cfg);
+    let still_empty = st.current_access();
+    ensure!(still_empty.generation == 3);
+    ensure!(still_empty.secrets.is_empty());
+
+    // Read error / parse error on allowed-sni also keeps the whole snapshot unchanged.
+    std::fs::write(
+        &users,
+        format!("{{\"carol\":\"{}\"}}\n", hex::encode(secret())),
+    )?;
+    std::fs::remove_file(&allowed)?;
+    std::fs::create_dir(&allowed)?;
+    st.reload_secrets(&cfg);
+    let blocked = st.current_access();
+    ensure!(blocked.generation == 3);
+    ensure!(blocked.secrets.is_empty());
+    std::fs::remove_dir(&allowed)?;
+
+    // Missing optional allowed-sni file publishes primary-only list together with users.
+    st.reload_secrets(&cfg);
+    let primary = st.current_access();
+    ensure!(primary.generation == 4);
+    ensure!(primary.secrets.len() == 1 && primary.secrets[0].name == "carol");
+    ensure!(*primary.allowed_snis == "example.com");
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn access_snapshot_readers_never_see_mixed_generation() -> Result<()> {
+    let st = Arc::new(state("127.0.0.1:1".parse()?, "127.0.0.1:1".parse()?));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..4usize {
+        let st = st.clone();
+        let done = done.clone();
+        readers.push(tokio::spawn(async move {
+            let mut reads = 0usize;
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let snap = st.current_access();
+                let name = snap.secrets.first().map(|s| s.name.as_str());
+                let sni = snap.allowed_snis.as_str();
+                ensure!(
+                    (name == Some("alice") && sni == "example.com,old.example.com")
+                        || (name == Some("bob") && sni == "example.com,new.example.com"),
+                    "mixed snapshot generation {}: name={name:?} sni={sni}",
+                    snap.generation
+                );
+                reads += 1;
+                if reads.is_multiple_of(64) {
+                    tokio::task::yield_now().await;
+                }
+            }
+            Ok::<_, anyhow::Error>(reads)
+        }));
+    }
+    for i in 0..200usize {
+        let current = st.current_access();
+        let to_bob = i % 2 == 0;
+        let candidate = AccessCandidate {
+            secrets: Arc::new(vec![NamedSecret {
+                name: if to_bob { "bob" } else { "alice" }.into(),
+                key: Zeroizing::new(if to_bob { [0x55u8; 16] } else { secret() }),
+            }]),
+            allowed_snis: if to_bob {
+                "example.com,new.example.com".into()
+            } else {
+                "example.com,old.example.com".into()
+            },
+        };
+        st.publish_access_candidate(candidate, &current);
+        if i % 32 == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut total = 0usize;
+    for reader in readers {
+        total += reader.await??;
+    }
+    ensure!(total > 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn users_hot_reload_add_and_delete_during_active_download() -> Result<()> {
     let mut cover = cover_mock().await?;
     let dc = TcpListener::bind("127.0.0.1:0").await?;
@@ -1395,7 +1565,7 @@ async fn users_hot_reload_add_and_delete_during_active_download() -> Result<()> 
     let mut proxy_state = state(cover.addr, dc_addr);
     {
         let sm = Arc::get_mut(&mut proxy_state).context("unique state")?;
-        sm.secrets = std::sync::RwLock::new(Arc::new(file_cfg.secrets()?));
+        sm.access = access_lock(file_cfg.secrets()?, "example.com");
         sm.enable_dd = true;
         sm.client_hello = Duration::from_secs(1);
         sm.handshake = Duration::from_secs(1);
@@ -2804,13 +2974,19 @@ async fn allowed_sni_file_accepts_previous_and_current_sni_without_breaking_link
         metrics_listen: None,
         me: config::MeConfig::default(),
     };
-    assert_eq!(cfg.allowed_snis(), "ya.ru,example.com,vk.com");
+    assert_eq!(cfg.allowed_snis()?, "ya.ru,example.com,vk.com");
 
     let mut proxy_state = state(cover.addr, dc_addr);
     {
         let sm = Arc::get_mut(&mut proxy_state).context("unique state")?;
         sm.sni = "ya.ru".into();
-        sm.allowed_snis = std::sync::RwLock::new(Arc::new(cfg.allowed_snis()));
+        let secrets = sm.current_access().secrets.clone();
+        let generation = sm.current_access().generation + 1;
+        sm.access = std::sync::RwLock::new(Arc::new(AccessSnapshot {
+            generation,
+            secrets,
+            allowed_snis: Arc::new(cfg.allowed_snis()?),
+        }));
     }
 
     // Client connecting with old SNI "example.com" still authenticates even though primary sni is "ya.ru".

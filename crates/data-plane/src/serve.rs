@@ -649,9 +649,9 @@ pub(crate) async fn connection_inner(
         }
     }
     if matches!(received, Ok(Ok(None))) {
-        let secrets = state.current_secrets();
+        let access = state.current_access();
         let frame: &[u8; 64] = raw.as_slice().try_into()?;
-        if let Some((user, transport)) = secrets.iter().find_map(|s| {
+        if let Some((user, transport)) = access.secrets.iter().find_map(|s| {
             wire::client_transport(frame, &s.key)
                 .ok()
                 .map(|t| (s.name.clone(), t))
@@ -712,14 +712,13 @@ pub(crate) async fn connection_inner(
     } else {
         1
     };
-    let secrets = state.current_secrets();
-    let allowed_snis = state.current_allowed_snis();
+    let access = state.current_access();
     let (auth, failure) = match received {
         Ok(Ok(Some(bytes))) => match wire::authenticate_candidates(
             &bytes,
             record_minor,
-            secrets.iter().map(|s| (s, &*s.key)),
-            &allowed_snis,
+            access.secrets.iter().map(|s| (s, &*s.key)),
+            access.allowed_snis.as_str(),
             now,
         ) {
             Ok(matched) => (Some(matched), String::new()),

@@ -1726,12 +1726,14 @@ mod tests {
 
         let client_secret = [0x23; 16];
         let st = Arc::new(State {
-            secrets: std::sync::RwLock::new(Arc::new(vec![NamedSecret {
-                name: "default".into(),
-                key: Zeroizing::new(client_secret),
-            }])),
+            access: access_lock(
+                vec![NamedSecret {
+                    name: "default".into(),
+                    key: Zeroizing::new(client_secret),
+                }],
+                "example.com",
+            ),
             sni: "example.com".into(),
-            allowed_snis: std::sync::RwLock::new(Arc::new("example.com".into())),
             cover_resolver: Arc::new(CoverResolver::new(
                 "127.0.0.1:1".into(),
                 Duration::from_secs(60),
@@ -2022,12 +2024,14 @@ mod tests {
         let mut st_dcs = HashMap::new();
         st_dcs.insert(2, SocketAddr::from(([127, 0, 0, 1], 1)));
         let st = Arc::new(State {
-            secrets: std::sync::RwLock::new(Arc::new(vec![NamedSecret {
-                name: "default".into(),
-                key: Zeroizing::new(client_secret),
-            }])),
+            access: access_lock(
+                vec![NamedSecret {
+                    name: "default".into(),
+                    key: Zeroizing::new(client_secret),
+                }],
+                "example.com",
+            ),
             sni: "example.com".into(),
-            allowed_snis: std::sync::RwLock::new(Arc::new("example.com".into())),
             cover_resolver: Arc::new(CoverResolver::new(
                 "127.0.0.1:1".into(),
                 Duration::from_secs(60),
@@ -2264,12 +2268,14 @@ mod tests {
         let mut dcs = HashMap::new();
         dcs.insert(2, dc_addr);
         let st = Arc::new(State {
-            secrets: std::sync::RwLock::new(Arc::new(vec![NamedSecret {
-                name: "default".into(),
-                key: Zeroizing::new(client_secret),
-            }])),
+            access: access_lock(
+                vec![NamedSecret {
+                    name: "default".into(),
+                    key: Zeroizing::new(client_secret),
+                }],
+                "example.com",
+            ),
             sni: "example.com".into(),
-            allowed_snis: std::sync::RwLock::new(Arc::new("example.com".into())),
             cover_resolver: Arc::new(CoverResolver::new(
                 "127.0.0.1:1".into(),
                 Duration::from_secs(60),
@@ -2386,12 +2392,14 @@ mod tests {
     ) -> Arc<State> {
         let count = upstreams.len();
         Arc::new(State {
-            secrets: std::sync::RwLock::new(Arc::new(vec![NamedSecret {
-                name: "default".into(),
-                key: Zeroizing::new(client_secret),
-            }])),
+            access: access_lock(
+                vec![NamedSecret {
+                    name: "default".into(),
+                    key: Zeroizing::new(client_secret),
+                }],
+                "example.com",
+            ),
             sni: "example.com".into(),
-            allowed_snis: std::sync::RwLock::new(Arc::new("example.com".into())),
             cover_resolver: Arc::new(CoverResolver::new(
                 "127.0.0.1:1".into(),
                 Duration::from_secs(60),
@@ -3037,12 +3045,14 @@ mod tests {
         let mut st_dcs = HashMap::new();
         st_dcs.insert(2, SocketAddr::from(([127, 0, 0, 1], 1)));
         let st = Arc::new(State {
-            secrets: std::sync::RwLock::new(Arc::new(vec![NamedSecret {
-                name: "default".into(),
-                key: Zeroizing::new(client_secret),
-            }])),
+            access: access_lock(
+                vec![NamedSecret {
+                    name: "default".into(),
+                    key: Zeroizing::new(client_secret),
+                }],
+                "example.com",
+            ),
             sni: "example.com".into(),
-            allowed_snis: std::sync::RwLock::new(Arc::new("example.com".into())),
             cover_resolver: Arc::new(CoverResolver::new(
                 "127.0.0.1:1".into(),
                 Duration::from_secs(60),
@@ -3263,12 +3273,14 @@ mod tests {
         let mut dcs = HashMap::new();
         dcs.insert(2, SocketAddr::from(([127, 0, 0, 1], 1)));
         Arc::new(State {
-            secrets: std::sync::RwLock::new(Arc::new(vec![NamedSecret {
-                name: "default".into(),
-                key: Zeroizing::new(client_secret),
-            }])),
+            access: access_lock(
+                vec![NamedSecret {
+                    name: "default".into(),
+                    key: Zeroizing::new(client_secret),
+                }],
+                "example.com",
+            ),
             sni: "example.com".into(),
-            allowed_snis: std::sync::RwLock::new(Arc::new("example.com".into())),
             cover_resolver: Arc::new(CoverResolver::new(
                 "127.0.0.1:1".into(),
                 Duration::from_secs(60),
