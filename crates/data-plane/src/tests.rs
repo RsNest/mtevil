@@ -5428,3 +5428,581 @@ async fn media_download_counts_resumed_gap_and_blocked_write_separately() -> Res
     }
     Ok(())
 }
+
+struct ShortWriter {
+    out: Vec<u8>,
+    max_write: usize,
+}
+
+impl AsyncWrite for ShortWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if buf.is_empty() {
+            return std::task::Poll::Ready(Ok(0));
+        }
+        let n = buf.len().min(self.max_write.max(1));
+        self.out.extend_from_slice(&buf[..n]);
+        std::task::Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+struct ZeroAfterWriter {
+    out: Vec<u8>,
+    zero_after: usize,
+}
+
+impl AsyncWrite for ZeroAfterWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.out.len() >= self.zero_after {
+            return std::task::Poll::Ready(Ok(0));
+        }
+        let n = (self.zero_after - self.out.len()).min(buf.len());
+        self.out.extend_from_slice(&buf[..n]);
+        std::task::Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+struct ResetAfterWriter {
+    out: Vec<u8>,
+    reset_after: usize,
+}
+
+impl AsyncWrite for ResetAfterWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.out.len() >= self.reset_after {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "simulated reset",
+            )));
+        }
+        let n = (self.reset_after - self.out.len()).min(buf.len());
+        self.out.extend_from_slice(&buf[..n]);
+        std::task::Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+struct BlockingWriter {
+    accepted: Arc<std::sync::atomic::AtomicUsize>,
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl AsyncWrite for BlockingWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.accepted.load(Relaxed) == 0 {
+            self.accepted.store(1, Relaxed);
+            self.notify.notify_one();
+            return std::task::Poll::Ready(Ok(1));
+        }
+        std::task::Poll::Pending
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for BlockingWriter {
+    fn drop(&mut self) {
+        self.dropped
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+struct ChunkedReader {
+    chunks: std::collections::VecDeque<Vec<u8>>,
+}
+
+impl AsyncRead for ChunkedReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        while let Some(front) = self.chunks.front_mut() {
+            if front.is_empty() {
+                self.chunks.pop_front();
+                continue;
+            }
+            let n = buf.remaining().min(front.len());
+            if n == 0 {
+                break;
+            }
+            buf.put_slice(&front[..n]);
+            front.drain(..n);
+            if front.is_empty() {
+                self.chunks.pop_front();
+            }
+            break;
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// F-09/F-10, INV-04/05. A slow reader keeps accepting part of a single record.
+#[tokio::test(start_paused = true)]
+async fn fin_progress_inside_one_record() -> Result<()> {
+    let stats = RelayStats::default();
+    let (writer, mut peer) = tokio::io::duplex(1024);
+    let data: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+    let cipher = || AesCtr::new_from_slices(&[0; 32], &[0; 16]);
+    let relay = relay_until_end(
+        &stats,
+        Duration::from_secs(60),
+        async { Ok(()) },
+        download(
+            &data[..],
+            writer,
+            cipher()?,
+            cipher()?,
+            true,
+            RELAY_WRITE_TIMEOUT,
+            &stats,
+        ),
+    );
+    let reader = async {
+        let mut received = Vec::new();
+        let mut chunk = [0; 1024];
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let n = peer.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&chunk[..n]);
+        }
+        Ok::<_, std::io::Error>(received)
+    };
+    let (result, wire_bytes) = tokio::join!(relay, reader);
+    let wire_bytes = wire_bytes?;
+    ensure!(
+        result.is_ok(),
+        "relay={result:?}, received={}/8197, payload_counter={}",
+        wire_bytes.len(),
+        stats.summary()["downloaded_bytes"]
+    );
+    assert_eq!(wire_bytes.len(), 8197);
+    assert_eq!(&wire_bytes[..5], &[0x17, 3, 3, 32, 0]);
+    assert_eq!(&wire_bytes[5..], data.as_slice());
+    assert_eq!(stats.summary()["downloaded_bytes"], 8192);
+    assert_eq!(stats.summary()["client_writes"], 1);
+    Ok(())
+}
+
+/// F-09/F-10, INV-03/04. Progress during the header must not count as payload.
+/// A blocked receiver must still be disconnected during the next idle window.
+#[tokio::test(start_paused = true)]
+async fn fin_progress_partial_header_then_stall() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let counters = Arc::new(telemetry::Counters::default());
+    let stats = RelayStats {
+        counters: Some(counters.clone()),
+        ..Default::default()
+    };
+    let (writer, mut peer) = tokio::io::duplex(1);
+    let cipher = || AesCtr::new_from_slices(&[0; 32], &[0; 16]);
+    let relay = relay_until_end(
+        &stats,
+        Duration::from_secs(60),
+        async { Ok(()) },
+        download(
+            &b"abc"[..],
+            writer,
+            cipher()?,
+            cipher()?,
+            true,
+            RELAY_WRITE_TIMEOUT,
+            &stats,
+        ),
+    );
+    let start = Instant::now();
+    let reader = async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut byte = [0];
+        peer.read_exact(&mut byte).await?;
+        assert_eq!(byte[0], 0x17);
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, read) = tokio::join!(relay, reader);
+    read?;
+    assert!(result.is_err());
+    assert_eq!(start.elapsed(), CLIENT_EOF_REPLY_TIMEOUT * 2);
+    assert_eq!(stats.downloaded.load(Relaxed), 0);
+    assert_eq!(stats.client_writes.load(Relaxed), 0);
+    assert_eq!(stats.client_write_progress.load(Relaxed), 2);
+    assert_eq!(counters.downstream_tx_bytes.load(Relaxed), 2);
+    Ok(())
+}
+
+/// F-09/F-10, INV-05. A path reporting progress only through legacy counters
+/// still resets a FIN drain window (for example the MTV4 egress relay).
+#[tokio::test(start_paused = true)]
+async fn fin_progress_timer_sees_downloaded_only_progress() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let stats = RelayStats::default();
+    let start = Instant::now();
+    let download = async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        stats.downloaded.fetch_add(1, Relaxed);
+        std::future::pending::<()>().await;
+        Ok(())
+    };
+    let result = relay_until_end(&stats, Duration::from_secs(60), async { Ok(()) }, download).await;
+    assert!(result.is_err());
+    assert_eq!(start.elapsed(), CLIENT_EOF_REPLY_TIMEOUT * 2);
+    Ok(())
+}
+
+/// F-09/F-13, INV-05. Every split point of framed and unframed streams keeps
+/// the exact payload and counter semantics: one completed client write per
+/// frame, while TLS headers never enter downloaded_bytes.
+#[tokio::test]
+async fn fin_progress_short_writes_table_is_exact_for_framed_and_unframed() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let payload: Vec<u8> = (0..23u8)
+        .map(|i| i.wrapping_mul(7).wrapping_add(3))
+        .collect();
+    let cipher = || AesCtr::new_from_slices(&[0; 32], &[0; 16]);
+    for framed in [false, true] {
+        let wire_len = payload.len() + if framed { 5 } else { 0 };
+        for cut in [1usize, 4, 5, 6, wire_len - 1] {
+            let counters = Arc::new(telemetry::Counters::default());
+            let stats = RelayStats {
+                counters: Some(counters.clone()),
+                ..RelayStats::default()
+            };
+            let mut writer = ShortWriter {
+                out: Vec::new(),
+                max_write: cut,
+            };
+            download(
+                payload.as_slice(),
+                &mut writer,
+                cipher()?,
+                cipher()?,
+                framed,
+                Duration::from_secs(1),
+                &stats,
+            )
+            .await?;
+            let mut expected = Vec::new();
+            if framed {
+                expected.extend_from_slice(&[0x17, 3, 3]);
+                expected.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            }
+            expected.extend_from_slice(&payload);
+            assert_eq!(writer.out, expected, "framed={framed} cut={cut}");
+            let summary = stats.summary();
+            assert_eq!(
+                summary["downloaded_bytes"],
+                payload.len() as u64,
+                "framed={framed} cut={cut}"
+            );
+            assert_eq!(summary["client_writes"], 1, "framed={framed} cut={cut}");
+            assert_eq!(summary["dc_reads"], 1, "framed={framed} cut={cut}");
+            assert_eq!(counters.downstream_tx_bytes.load(Relaxed), wire_len as u64);
+            assert_eq!(stats.client_write_progress.load(Relaxed), wire_len as u64);
+        }
+    }
+    Ok(())
+}
+
+/// F-09/F-10, INV-05. Two different records keep their boundaries, order and
+/// cipher offsets across short writes without gaps or duplicated bytes.
+#[tokio::test]
+async fn fin_progress_two_records_keep_order_without_gaps_or_duplicates() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let first = b"first-different-frame".to_vec();
+    let second = b"second-frame-body".to_vec();
+    let reader = ChunkedReader {
+        chunks: [first.clone(), second.clone()].into(),
+    };
+    let counters = Arc::new(telemetry::Counters::default());
+    let stats = RelayStats {
+        counters: Some(counters.clone()),
+        ..RelayStats::default()
+    };
+    let mut writer = ShortWriter {
+        out: Vec::new(),
+        max_write: 4,
+    };
+    let cipher = || AesCtr::new_from_slices(&[0; 32], &[0; 16]);
+    download(
+        reader,
+        &mut writer,
+        cipher()?,
+        cipher()?,
+        true,
+        Duration::from_secs(1),
+        &stats,
+    )
+    .await?;
+    let mut expected = Vec::new();
+    for chunk in [&first, &second] {
+        expected.extend_from_slice(&[0x17, 3, 3]);
+        expected.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+        expected.extend_from_slice(chunk);
+    }
+    assert_eq!(writer.out, expected);
+    let summary = stats.summary();
+    assert_eq!(
+        summary["downloaded_bytes"],
+        (first.len() + second.len()) as u64
+    );
+    assert_eq!(summary["client_writes"], 2);
+    assert_eq!(summary["dc_reads"], 2);
+    assert_eq!(
+        counters.downstream_tx_bytes.load(Relaxed),
+        expected.len() as u64
+    );
+    Ok(())
+}
+
+/// F-09, INV-05. A zero-length write on a nonempty remainder is WriteZero,
+/// not silent success or an infinite retry.
+#[tokio::test]
+async fn fin_progress_zero_write_after_partial_prefix_is_write_zero() -> Result<()> {
+    let cipher = || AesCtr::new_from_slices(&[0; 32], &[0; 16]);
+    for framed in [false, true] {
+        let stats = RelayStats::default();
+        let mut writer = ZeroAfterWriter {
+            out: Vec::new(),
+            zero_after: 2,
+        };
+        let result = download(
+            b"abc".as_slice(),
+            &mut writer,
+            cipher()?,
+            cipher()?,
+            framed,
+            Duration::from_secs(1),
+            &stats,
+        )
+        .await;
+        let error = result.err().context("expected WriteZero error")?;
+        let io_error = error
+            .downcast_ref::<std::io::Error>()
+            .context("WriteZero must be an io::Error")?;
+        assert_eq!(io_error.kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(io_kind(&error), "write_zero");
+        assert_eq!(writer.out.len(), 2);
+        let summary = stats.summary();
+        assert_eq!(summary["downloaded_bytes"], if framed { 0 } else { 2 });
+        assert_eq!(summary["client_writes"], 0);
+        assert_eq!(summary["initiator"], "client_write_error");
+        assert_eq!(summary["initiator_detail"], "write_zero");
+    }
+    Ok(())
+}
+
+/// F-09/F-10/F-11, INV-04/05. A reset after a partial record propagates as a
+/// reset, preserves accepted payload accounting and does not finish the frame.
+#[tokio::test]
+async fn fin_progress_reset_after_partial_record_propagates_reset() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cipher = || AesCtr::new_from_slices(&[0; 32], &[0; 16]);
+    for framed in [false, true] {
+        let counters = Arc::new(telemetry::Counters::default());
+        let stats = RelayStats {
+            counters: Some(counters.clone()),
+            ..RelayStats::default()
+        };
+        let mut writer = ResetAfterWriter {
+            out: Vec::new(),
+            reset_after: 6,
+        };
+        let result = relay_until_end(
+            &stats,
+            Duration::from_secs(60),
+            async { Ok(()) },
+            download(
+                b"abcdefgh".as_slice(),
+                &mut writer,
+                cipher()?,
+                cipher()?,
+                framed,
+                Duration::from_secs(5),
+                &stats,
+            ),
+        )
+        .await;
+        let error = result.err().context("expected reset error")?;
+        assert_eq!(io_kind(&error), "reset");
+        assert_eq!(writer.out.len(), 6);
+        let summary = stats.summary();
+        assert_eq!(summary["downloaded_bytes"], if framed { 1 } else { 6 });
+        assert_eq!(summary["client_writes"], 0);
+        assert_eq!(summary["initiator"], "client_write_error");
+        assert_eq!(summary["initiator_detail"], "reset");
+        assert_eq!(counters.downstream_tx_bytes.load(Relaxed), 6);
+    }
+    Ok(())
+}
+
+/// F-09/F-10, INV-05. Cancelling the relay mid-record drops the write future
+/// and writer; no extra bytes are accepted after cancellation.
+#[tokio::test]
+async fn fin_progress_cancel_mid_record_stops_writes() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let stats = RelayStats::default();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let writer = BlockingWriter {
+        accepted: accepted.clone(),
+        dropped: dropped.clone(),
+        notify: notify.clone(),
+    };
+    let cipher = || AesCtr::new_from_slices(&[0; 32], &[0; 16]);
+    {
+        let relay = relay_until_end(
+            &stats,
+            Duration::from_secs(60),
+            async { Ok(()) },
+            download(
+                b"abc".as_slice(),
+                writer,
+                cipher()?,
+                cipher()?,
+                true,
+                Duration::from_secs(5),
+                &stats,
+            ),
+        );
+        tokio::pin!(relay);
+        tokio::select! {
+            result = &mut relay => bail!("relay completed unexpectedly: {result:?}"),
+            () = notify.notified() => {}
+        }
+    }
+    assert_eq!(accepted.load(Ordering::Relaxed), 1);
+    assert!(dropped.load(Ordering::Relaxed));
+    assert_eq!(stats.client_write_progress.load(Ordering::Relaxed), 1);
+    assert_eq!(stats.downloaded.load(Ordering::Relaxed), 0);
+    assert_eq!(stats.client_writes.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+/// F-09/F-13, INV-03/05. Slow but steady bytes do not extend the per-record
+/// deadline indefinitely.
+#[tokio::test(start_paused = true)]
+async fn fin_progress_trickle_beyond_frame_deadline_times_out() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let counters = Arc::new(telemetry::Counters::default());
+    let stats = RelayStats {
+        counters: Some(counters.clone()),
+        ..RelayStats::default()
+    };
+    let (writer, mut peer) = tokio::io::duplex(1);
+    let cipher = || AesCtr::new_from_slices(&[0; 32], &[0; 16]);
+    let write_deadline = Duration::from_millis(2500);
+    let started = Instant::now();
+    let download_future = async {
+        let result = download(
+            b"abc".as_slice(),
+            writer,
+            cipher()?,
+            cipher()?,
+            true,
+            write_deadline,
+            &stats,
+        )
+        .await;
+        Ok::<_, anyhow::Error>((result, Instant::now()))
+    };
+    let reader = async {
+        let mut received = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let n = peer.read(&mut byte).await?;
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&byte[..n]);
+        }
+        Ok::<_, anyhow::Error>(received)
+    };
+    let ((result, finished), received) = tokio::try_join!(download_future, reader)?;
+    let error = result
+        .err()
+        .context("trickled record unexpectedly succeeded")?;
+    assert!(
+        error.is::<tokio::time::error::Elapsed>(),
+        "unexpected error: {error:#}"
+    );
+    assert_eq!(finished.duration_since(started), write_deadline);
+    assert_eq!(received, vec![0x17, 3, 3]);
+    assert_eq!(stats.downloaded.load(Relaxed), 0);
+    assert_eq!(stats.client_writes.load(Relaxed), 0);
+    assert_eq!(counters.downstream_tx_bytes.load(Relaxed), 3);
+    Ok(())
+}

@@ -940,6 +940,7 @@ pub(crate) async fn relay_egress_mtv4_me<E: AsyncRead + AsyncWrite + Unpin>(
                 relay
                     .downloaded
                     .fetch_add(wire_frame.len() as u64, Ordering::Relaxed);
+                relay.note_client_write(wire_frame.len());
                 relay.stamp(&relay.first_dn_us, &relay.last_dn_us);
                 counters
                     .downstream_tx_bytes
@@ -1193,6 +1194,7 @@ async fn write_client_encrypted<W: tokio::io::AsyncWrite + Unpin>(
         relay
             .downloaded
             .fetch_add(data.len() as u64, Ordering::Relaxed);
+        relay.note_client_write(data.len());
         relay.client_writes.fetch_add(1, Ordering::Relaxed);
         relay.stamp(&relay.first_dn_us, &relay.last_dn_us);
         if let Some(c) = &relay.counters {
@@ -1210,6 +1212,7 @@ async fn write_client_encrypted<W: tokio::io::AsyncWrite + Unpin>(
         relay
             .downloaded
             .fetch_add(rec.len() as u64, Ordering::Relaxed);
+        relay.note_client_write(rec.len());
         relay.client_writes.fetch_add(1, Ordering::Relaxed);
         relay.stamp(&relay.first_dn_us, &relay.last_dn_us);
         if let Some(c) = &relay.counters {

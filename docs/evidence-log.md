@@ -1212,3 +1212,32 @@ wire-точность. Перебор высоких портов сгорает
   - ресурсы контейнера: `~9 МиБ` RAM (`0.39% CPU`);
   - приватность логов: `grep -c` по значению `ad_tag` и внешнему IP клиента в логах контейнера — `0`.
 - **Что не проверялось:** `me.send_client_ip = false` (`0.0.0.0:0`) с реальным клиентом Telegram (остаётся экспериментальным режимом) и массовая пользовательская нагрузка.
+
+
+## 2026-12-19 · PR 1: прогресс записи клиенту после FIN (`v0.5.0`, `792d6af`)
+
+Метод: локальный Rust workspace (`rustc`/`cargo` 1.100.0), виртуальное время Tokio; исходная точка `792d6afc8ccc052118560de937a677fed845fc44`. Сеть, реальное устройство и Docker не использовались.
+
+### Воспроизведение до исправления
+- Применены только тесты из `relay-fin.patch` в отдельном рабочем дереве `v0.5.0`.
+- `cargo test --locked -p mtevil-data-plane fin_progress_inside_one_record -- --nocapture`: FAILED, `relay=Err(deadline has elapsed), received=6144/8197, payload_counter=0` — тест дошёл до расхода `CLIENT_EOF_REPLY_TIMEOUT`, а не падал на сборке или отсутствии теста.
+- `fin_progress_partial_header_then_stall`: FAILED, завершение через `5s` вместо ожидаемых `10s` (два окна).
+
+### Причина и изменение
+- `relay.rs::download` писал кадр одним `write_all` под `timeout(write_timeout, ...)`, а `relay_until_end_with_drain` каждые 5 с сравнивал только `downloaded`, который рос после завершения всей записи. Медленный клиент, принявший часть кадра, выглядел как полная остановка.
+- Запись кадра теперь идёт циклом по принятым байтам (`offset += sent`) в одном подготовленном буфере, без повторного шифрования; нулевая запись непустого остатка возвращает `WriteZero`; один общий дедлайн `write_timeout` действует на весь кадр; `Interrupted` повторяется.
+- Добавлен внутренний `RelayStats::client_write_progress` (все принятые байты, включая TLS-заголовок). Таймер FIN-окна сравнивает `(client_write_progress, downloaded, client_writes)`, поэтому учитывает частичный прогресс и сохраняет совместимость с путями, где растёт только `downloaded` (MTV4 egress); в `write_client_encrypted` и `relay_egress_mtv4_me` добавлена запись прогресса.
+- Внешние счётчики сохранены: `client_writes` — число полностью завершённых записей кадров, `downloaded` — только полезные байты без TLS-заголовка, `media_delivered_bytes` — только после успешной записи кадра; `downstream_tx_bytes` учитывает принятые байты по мере записи.
+- Таймауты конфигурации не менялись; прототип из `relay-fin.patch` не применялся к рабочей ветке целиком (изменение семантики `client_writes` не переносилось).
+
+### Проверки
+- `cargo test --locked -p mtevil-data-plane fin_progress_`: 9 passed (2 сценария из патча, таблица коротких записей для потока без заголовка и с заголовком на позициях 1/4/5/6/перед последним байтом, два разных кадра, WriteZero, RST, отмена, медленная передача дольше дедлайна кадра, путь с прогрессом только в `downloaded`).
+- `cargo test --locked -p mtevil-data-plane media_`: 10 passed, включая `media_download_after_client_fin_preserves_two_mib_across_windows` и `media_silent_dc_after_client_fin_still_times_out`.
+- `cargo fmt --all -- --check`: ok; `cargo clippy --workspace --all-targets --locked -- -D warnings`: 0 предупреждений; `git diff --check`: ok.
+- `cargo test --workspace --locked`: 169 passed, 0 failed, 4 ignored (main 117/119 + chaos 5 + egress 1 + guard 4 + harness 11 + me-pool 12/13 + proto 19/20).
+- `python3 scripts/check_repo_hygiene.py`: 0 нарушений; `python3 -m unittest discover -s scripts -p 'test_ci_scope.py'`: 2 OK.
+
+### Ограничения
+- Подтверждён только локальный дефект `relay.rs::download` в виртуальном времени; связь со всеми зависаниями Telegram на реальных устройствах не установлена.
+- Остальные пути (ME, upload, WS и т. п.) не переводились на общий обработчик записи; их поведение — предмет PR 2. Принятие данных локальным сокетом не доказывает просмотр на устройстве.
+- Docker, полный `deploy/run_tests.py`, реальный стенд и сравнение `doctor --compare` не запускались.
