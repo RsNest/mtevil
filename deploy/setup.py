@@ -3183,6 +3183,13 @@ def save_rollback_snapshot(
     return rollback_tag
 
 
+def run_telegram_probe(base: list[str], svc: str, dc: int, timeout_s: int) -> subprocess.CompletedProcess[str]:
+    return run(base + [
+        "exec", "-T", svc, "mtevil", "probe-telegram", "--config", "/etc/mtevil/config.json",
+        "--dc", str(dc), "--timeout-secs", str(timeout_s),
+    ], check=False)
+
+
 def verify_telegram_e2e(
     base: list[str],
     *,
@@ -3196,23 +3203,7 @@ def verify_telegram_e2e(
     svc = compose_service(base)
     last_err = ""
     for idx in range(1, attempts + 1):
-        proc = run(
-            base
-            + [
-                "exec",
-                "-T",
-                svc,
-                "mtevil",
-                "probe-telegram",
-                "--config",
-                "/etc/mtevil/config.json",
-                "--dc",
-                str(dc),
-                "--timeout-secs",
-                str(timeout_s),
-            ],
-            check=False,
-        )
+        proc = run_telegram_probe(base, svc, dc, timeout_s)
         if proc.returncode == 0:
             detail = (proc.stdout or "").strip()
             try:
@@ -3782,7 +3773,94 @@ def get_available_rollback_version(deploy_dir: Path, project: str) -> str:
     return f"{ver} (образ доступен локально)" if has_local else f"{ver} (локальный образ отсутствует)"
 
 
-def doctor_report(deploy_dir: Path) -> dict:
+DOCTOR_COUNTERS = {
+    "active_sessions": "Сейчас подключено сессий",
+    "completed_sessions": "Завершено успешно",
+    "failed_sessions": "Завершено с ошибкой",
+    "client_hello_incomplete_timeout": "Не дождались первого TLS-сообщения целиком",
+    "client_hello_incomplete_close": "Соединение закрыто во время первого TLS-сообщения",
+    "inner_header_incomplete": "Не получен внутренний заголовок целиком",
+    "cover_dns_fail": "Ошибки DNS сайта",
+    "cover_rejected": "Отклонено подключений к сайту",
+    "dc_backup_started": "Запущено резервных подключений к Telegram",
+    "dc_backup_won": "Выиграл резервный адрес Telegram",
+    "egress_failover_total": "Переключений на резервный выход",
+    "downstream_retrans_segs": "Повторно отправлено TCP-сегментов к клиенту или Edge",
+    "upstream_retrans_segs": "Повторно отправлено TCP-сегментов к выходу или Telegram",
+    "uptime_ms": "Время работы, мс",
+}
+
+
+def media_interval(before: dict | None, after: dict | None) -> dict:
+    """Only compare counters from the same process, using its sample timestamps."""
+    if not before or not after:
+        return {"error": "missing_stats"}
+    for sample in (before, after):
+        if any(type(sample.get(k)) is not int or sample[k] <= 0 for k in ("started_unix_ms", "ts_unix_ms")):
+            return {"error": "missing_timestamps"}
+    if before["started_unix_ms"] != after["started_unix_ms"]:
+        return {"error": "process_restarted"}
+    elapsed = after["ts_unix_ms"] - before["ts_unix_ms"]
+    if elapsed <= 0:
+        return {"error": "stale_stats"}
+    delta = {}
+    for key in ("downstream_tx_bytes", "upstream_rx_bytes", "downstream_retrans_segs",
+                "upstream_retrans_segs", "dc_backup_started", "dc_backup_won",
+                "completed_sessions", "failed_sessions", "egress_failover_total"):
+        start, end = before.get(key), after.get(key)
+        if type(start) is int and type(end) is int:
+            if start < 0 or end < start:
+                return {"error": "counter_reset"}
+            delta[key] = end - start
+    if "downstream_tx_bytes" not in delta or "upstream_rx_bytes" not in delta:
+        return {"error": "missing_bytes"}
+    return {"elapsed_ms": elapsed, "delta": delta,
+            "downstream_bytes_per_sec": round(delta["downstream_tx_bytes"] * 1000 / elapsed, 2),
+            "upstream_bytes_per_sec": round(delta["upstream_rx_bytes"] * 1000 / elapsed, 2)}
+
+
+def media_lines(role: str, interval: dict) -> list[str]:
+    if "error" in interval:
+        reason = {
+            "process_restarted": "процесс перезапустился",
+            "counter_reset": "счётчики сбросились",
+            "stale_stats": "статистика не обновилась",
+        }.get(interval["error"], "не хватает данных")
+        return [f"  Замер недоступен ({reason}). Повторите проверку."]
+    delta = interval["delta"]
+    upstream = "от Egress" if role == "edge" else "от Telegram"
+    downstream = "к Edge" if role == "egress" else "к клиентам"
+    lines = [
+        f"  Все подключения за {interval['elapsed_ms'] / 1000:.1f} с",
+        f"    Получено {upstream} — {format_bytes_ru(delta['upstream_rx_bytes'])}, в среднем {format_rate_ru(interval['upstream_bytes_per_sec'])}",
+        f"    Отправлено {downstream} — {format_bytes_ru(delta['downstream_tx_bytes'])}, в среднем {format_rate_ru(interval['downstream_bytes_per_sec'])}",
+    ]
+    for key in ("downstream_retrans_segs", "upstream_retrans_segs", "failed_sessions",
+                "dc_backup_started", "dc_backup_won", "egress_failover_total"):
+        if key in delta:
+            lines.append(f"    {DOCTOR_COUNTERS[key]} — {delta[key]}")
+    if not delta["downstream_tx_bytes"]:
+        lines.append("  Передачи к получателю не было. Повторите замер с файлом, который ещё не скачивали.")
+    return lines
+
+
+def probe_dc(base: list[str], svc: str, dc: int) -> dict:
+    # Only export the duration. Raw probe output also contains a target address.
+    failure = {"ok": False, "rtt_ms": None}
+    try:
+        proc = run_telegram_probe(base, svc, dc, 8)
+        if proc.returncode:
+            return failure
+        data = json.loads(proc.stdout)
+    except (OSError, ValueError):
+        return failure
+    if not isinstance(data, dict) or data.get("status") != "ok" or data.get("dc") != dc:
+        return failure
+    rtt = data.get("rtt_ms")
+    return {"ok": True, "rtt_ms": rtt if type(rtt) is int and rtt >= 0 else None}
+
+
+def doctor_report(deploy_dir: Path, *, all_dcs: bool = False, media: int | None = None) -> dict:
     saved = load_existing_defaults(deploy_dir)
     cfg = saved.get("config")
     if not isinstance(cfg, dict) or not cfg or not (deploy_dir / "compose.yaml").is_file():
@@ -3802,13 +3880,18 @@ def doctor_report(deploy_dir: Path) -> dict:
 
     # Allowlist numbers only. Probe errors and raw container output can contain private details.
     stats = read_container_runtime_stats(base, svc) or {}
-    fields = ("active_sessions", "completed_sessions", "failed_sessions",
-              "client_hello_incomplete_timeout", "client_hello_incomplete_close",
-              "inner_header_incomplete", "cover_dns_fail", "cover_rejected",
-              "dc_backup_started", "dc_backup_won", "egress_failover_total",
-              "downstream_retrans_segs", "upstream_retrans_segs", "uptime_ms")
-    report = {"role": role, "https": None, "certificate_days": None,
-              "counters": {k: stats[k] for k in fields if type(stats.get(k)) is int}}
+    report = {"role": role, "https": None, "certificate_days": None}
+    if media is not None:
+        # Keep synthetic probes outside the measurement window.
+        if stats:
+            print(f"Идёт замер {media} с. Начните загрузку нового файла в Telegram.", file=sys.stderr, flush=True)
+            time.sleep(media)
+            after = read_container_runtime_stats(base, svc)
+            report["media"] = media_interval(stats, after)
+            stats = after or {}
+        else:
+            report["media"] = {"error": "missing_stats"}
+    report["counters"] = {k: stats[k] for k in DOCTOR_COUNTERS if type(stats.get(k)) is int}
     bind = str(saved.get("MTEVIL_BIND") or "")
     port = str(saved.get("MTEVIL_PORT") or "")
     if role != "egress" and not cfg.get("proxy_protocol") and not saved.get("webproxy"):
@@ -3816,13 +3899,20 @@ def doctor_report(deploy_dir: Path) -> dict:
             host = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(bind, bind)
             ok, _, days = probe_cover_status(host, int(port), str(cfg["sni"]), timeout_s=3)
             report.update(https=ok, certificate_days=days)
-    report["telegram_dc2"] = verify_telegram_e2e(base, attempts=1)[0]
+    if all_dcs:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            probes = {str(dc): pool.submit(probe_dc, base, svc, dc) for dc in range(1, 6)}
+            report["dcs"] = {dc: future.result() for dc, future in probes.items()}
+    else:
+        report["dcs"] = {"2": probe_dc(base, svc, 2)}
+    report["telegram_dc2"] = report["dcs"]["2"]["ok"]
     return report
 
 
-def run_doctor_command(deploy_dir: Path, as_json: bool) -> int:
+def run_doctor_command(deploy_dir: Path, as_json: bool, *, all_dcs: bool = False, media: int | None = None) -> int:
     try:
-        report = doctor_report(deploy_dir)
+        report = doctor_report(deploy_dir, all_dcs=all_dcs, media=media)
     except (OSError, RuntimeError, ValueError):
         report = {"error": "diagnostics_unavailable"}
     if as_json:
@@ -3831,8 +3921,14 @@ def run_doctor_command(deploy_dir: Path, as_json: bool) -> int:
         print(err_text(f"Диагностика недоступна ({report['error']}). Проверьте каталог установки и Docker Compose."))
     else:
         print(heading(f"Диагностика mtevil ({report['role']})"))
-        for key, title in (("https", "Локальный HTTPS"), ("telegram_dc2", "Telegram DC 2 через прокси")):
-            print(f"  {title}: " + {True: "OK", False: "ошибка", None: "не проверено"}[report[key]])
+        if "media" in report:
+            print("\n".join(media_lines(report["role"], report["media"])))
+        print("  Локальный HTTPS — " + {True: "OK", False: "ошибка", None: "не проверено"}[report["https"]])
+        for dc, result in report["dcs"].items():
+            status = "OK" if result["ok"] else "ошибка"
+            if result["rtt_ms"] is not None:
+                status += f", {result['rtt_ms']} мс"
+            print(f"  Telegram DC {dc} через прокси — {status}")
         days = report["certificate_days"]
         if days is not None:
             print(f"  До истечения сертификата: {days} дн.")
@@ -3842,13 +3938,15 @@ def run_doctor_command(deploy_dir: Path, as_json: bool) -> int:
         else:
             print("  Счётчики с запуска процесса")
             for key, value in counters.items():
-                print(f"    {key}: {value}")
+                print(f"    {DOCTOR_COUNTERS[key]} — {value}")
         if counters.get("client_hello_incomplete_timeout") or counters.get("client_hello_incomplete_close"):
             print("  Есть неполные ClientHello. Сравните подключение через Wi-Fi и мобильную сеть.")
-        if report["telegram_dc2"] is False:
-            print("  Проверьте доступность DC 2 и состояние выходного узла.")
-    return int("error" in report or report.get("https") is False or report.get("telegram_dc2") is False)
-
+        failed = [dc for dc, result in report["dcs"].items() if not result["ok"]]
+        if failed:
+            print(f"  Проверьте маршрут к DC {', '.join(failed)} и состояние выходного узла.")
+    return int("error" in report or report.get("https") is False
+               or "error" in report.get("media", {})
+               or any(not item["ok"] for item in report.get("dcs", {}).values()))
 
 
 def run_status_command(deploy_dir: Path) -> int:
@@ -5574,6 +5672,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", type=str, default=None, help="Target release version override for update")
     parser.add_argument("--prerelease", action="store_true", help="Allow selecting alpha/beta/rc prereleases in update")
     parser.add_argument("--reexec", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--all-dcs", action="store_true", help="Probe Telegram DC 1–5 from the proxy")
+    parser.add_argument("--media", type=int, metavar="SECONDS", help="Sample process traffic for 3–300 seconds")
     parser.add_argument("--json", action="store_true", help="Print doctor report as JSON")
     parser.add_argument("--live", action="store_true", help="Refresh traffic statistics every second")
     parser.add_argument("--iterations", type=int, default=None, help=argparse.SUPPRESS)
@@ -5592,6 +5692,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Trusted source CIDR(s) allowed to send PROXY protocol v2 headers (comma-separated or repeatable)",
     )
     args = parser.parse_args(argv)
+    if args.command != "doctor" and (args.media is not None or args.all_dcs):
+        parser.error("--media и --all-dcs доступны только в команде doctor")
+    if args.media is not None and not 3 <= args.media <= 300:
+        parser.error("--media принимает длительность от 3 до 300 секунд")
 
     try:
         cli_pp_allow_from = _parse_cli_proxy_protocol_allow_from(args.proxy_protocol_allow_from)
@@ -5603,7 +5707,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in ("status", "doctor", "update", "rollback", "traffic", "traf", "link", "sni", "user", "adtag", "egress", "tuning"):
         deploy_dir = (args.dir or default_deploy_dir(repo_root)).resolve()
         if args.command == "doctor":
-            return run_doctor_command(deploy_dir, args.json)
+            return run_doctor_command(deploy_dir, args.json, all_dcs=args.all_dcs, media=args.media)
         if args.command == "status":
             return run_status_command(deploy_dir)
         if args.command == "update":
