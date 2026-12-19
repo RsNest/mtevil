@@ -6221,3 +6221,651 @@ async fn egress_counted_copy_partial_timeout_aligns_media_and_tx_counter() -> Re
     assert_eq!(counters.media_slow_write_ms.load(Relaxed), 2500);
     Ok(())
 }
+
+struct SilentReader;
+
+impl AsyncRead for SilentReader {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+#[derive(Default)]
+struct RecordingWriter {
+    out: Vec<u8>,
+    accept_at: Vec<Instant>,
+}
+
+impl AsyncWrite for RecordingWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if buf.is_empty() {
+            return std::task::Poll::Ready(Ok(0));
+        }
+        self.accept_at.push(Instant::now());
+        self.out.extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+fn zero_cipher() -> Result<AesCtr> {
+    AesCtr::new_from_slices(&[0; 32], &[0; 16]).map_err(Into::into)
+}
+
+pub(crate) fn media_zero(counters: &telemetry::Counters) {
+    let snap = counters.snapshot_json("direct");
+    for key in [
+        "media_delivered_bytes",
+        "media_completed_frames",
+        "media_completed_bytes",
+        "media_read_gaps",
+        "media_read_gap_ms",
+        "media_slow_writes",
+        "media_slow_write_ms",
+        "media_write_failures",
+    ] {
+        assert_eq!(snap[key], 0, "{key} must stay zero");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn upload_silent_source_waits_until_idle_without_writes() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let counters = Arc::new(telemetry::Counters::default());
+    let stats = RelayStats {
+        counters: Some(counters.clone()),
+        media_dc: true,
+        ..RelayStats::default()
+    };
+    let mut writer = RecordingWriter::default();
+    let started = Instant::now();
+    let timed = tokio::time::timeout(
+        Duration::from_secs(3),
+        upload(
+            SilentReader,
+            &mut writer,
+            None,
+            zero_cipher()?,
+            zero_cipher()?,
+            Duration::from_secs(10),
+            &stats,
+        ),
+    )
+    .await;
+    assert!(timed.is_err(), "silent upload unexpectedly finished");
+    assert_eq!(started.elapsed(), Duration::from_secs(3));
+    assert!(writer.out.is_empty());
+    assert!(writer.accept_at.is_empty());
+    assert_eq!(stats.uploaded.load(Relaxed), 0);
+    let summary = stats.summary();
+    assert!(summary["first_up_us"].is_null());
+    assert!(summary["last_up_us"].is_null());
+    assert_eq!(summary["client_reads"], 0);
+    assert_eq!(summary["dc_writes"], 0);
+    media_zero(&counters);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn upload_stopped_receiver_counts_only_blocked_write_time() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let counters = Arc::new(telemetry::Counters::default());
+    let stats = RelayStats {
+        counters: Some(counters.clone()),
+        media_dc: true,
+        ..RelayStats::default()
+    };
+    let mut writer = PrefixThenPendingWriter {
+        out: Vec::new(),
+        accept: 2,
+    };
+    let started = Instant::now();
+    let result = upload(
+        b"abcdef".as_slice(),
+        &mut writer,
+        None,
+        zero_cipher()?,
+        zero_cipher()?,
+        Duration::from_millis(2500),
+        &stats,
+    )
+    .await;
+    let error = result
+        .err()
+        .context("blocked upload unexpectedly succeeded")?;
+    assert!(error.is::<tokio::time::error::Elapsed>());
+    assert_eq!(started.elapsed(), Duration::from_millis(2500));
+    assert_eq!(writer.out.len(), 2);
+    assert_eq!(stats.uploaded.load(Relaxed), 2);
+    assert_eq!(counters.upstream_tx_bytes.load(Relaxed), 2);
+    let summary = stats.summary();
+    assert_eq!(summary["uploaded_bytes"], 2);
+    assert_eq!(summary["client_reads"], 1);
+    assert_eq!(summary["dc_writes"], 0);
+    let first_up = summary["first_up_us"]
+        .as_u64()
+        .context("missing first_up")?;
+    let last_up = summary["last_up_us"].as_u64().context("missing last_up")?;
+    assert!(last_up >= first_up);
+    assert_eq!(summary["initiator"], "dc_write_idle");
+    assert_eq!(summary["initiator_detail"], "timed_out");
+    media_zero(&counters);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn upload_slow_receiver_keeps_progress_without_read_gap() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let counters = Arc::new(telemetry::Counters::default());
+    let stats = RelayStats {
+        counters: Some(counters.clone()),
+        media_dc: true,
+        ..RelayStats::default()
+    };
+    let input = vec![0x55u8; 8192];
+    let (writer, mut peer) = tokio::io::duplex(1024);
+    let started = Instant::now();
+    let upload_fut = upload(
+        input.as_slice(),
+        writer,
+        None,
+        zero_cipher()?,
+        zero_cipher()?,
+        Duration::from_secs(30),
+        &stats,
+    );
+    let reader = async {
+        let mut received = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let n = peer.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&buf[..n]);
+        }
+        Ok::<_, std::io::Error>(received)
+    };
+    let (result, received) = tokio::join!(upload_fut, reader);
+    result?;
+    assert_eq!(received?, input);
+    assert_eq!(counters.upstream_tx_bytes.load(Relaxed), 8192);
+    assert_eq!(stats.uploaded.load(Relaxed), 8192);
+    let summary = stats.summary();
+    assert_eq!(summary["uploaded_bytes"], 8192);
+    assert_eq!(summary["client_reads"], 1);
+    assert_eq!(summary["dc_writes"], 1);
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    assert!(!summary["first_up_us"].is_null());
+    let first_up = summary["first_up_us"]
+        .as_u64()
+        .context("missing first_up")?;
+    let last_up = summary["last_up_us"].as_u64().context("missing last_up")?;
+    assert!(last_up >= first_up);
+    media_zero(&counters);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn upload_resume_after_pause_waits_for_source_without_write_block() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let counters = Arc::new(telemetry::Counters::default());
+    let stats = RelayStats {
+        counters: Some(counters.clone()),
+        media_dc: true,
+        ..RelayStats::default()
+    };
+    let mut writer = RecordingWriter::default();
+    let (mut input, reader) = tokio::io::duplex(1024);
+    let sender = async move {
+        input.write_all(b"first").await?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        input.write_all(b"second").await?;
+        input.shutdown().await?;
+        Ok::<_, std::io::Error>(())
+    };
+    let upload_fut = upload(
+        reader,
+        &mut writer,
+        None,
+        zero_cipher()?,
+        zero_cipher()?,
+        Duration::from_secs(10),
+        &stats,
+    );
+    let (sent, result) = tokio::join!(sender, upload_fut);
+    sent?;
+    result?;
+    assert_eq!(writer.out, b"firstsecond");
+    assert_eq!(writer.accept_at.len(), 2);
+    let wait = writer.accept_at[1].duration_since(writer.accept_at[0]);
+    assert_eq!(wait, Duration::from_secs(3));
+    assert_eq!(counters.upstream_tx_bytes.load(Relaxed), 11);
+    assert_eq!(stats.uploaded.load(Relaxed), 11);
+    let summary = stats.summary();
+    assert_eq!(summary["uploaded_bytes"], 11);
+    assert_eq!(summary["client_reads"], 2);
+    assert_eq!(summary["dc_writes"], 2);
+    assert!(!summary["first_up_us"].is_null());
+    assert!(!summary["last_up_us"].is_null());
+    media_zero(&counters);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn download_silent_source_hits_idle_without_media_events() -> Result<()> {
+    let counters = Arc::new(telemetry::Counters::default());
+    let stats = RelayStats {
+        counters: Some(counters.clone()),
+        media_dc: true,
+        ..RelayStats::default()
+    };
+    let mut writer = RecordingWriter::default();
+    let started = Instant::now();
+    let timed = tokio::time::timeout(
+        Duration::from_secs(3),
+        download(
+            SilentReader,
+            &mut writer,
+            zero_cipher()?,
+            zero_cipher()?,
+            false,
+            Duration::from_secs(10),
+            &stats,
+        ),
+    )
+    .await;
+    assert!(timed.is_err(), "silent download unexpectedly finished");
+    assert_eq!(started.elapsed(), Duration::from_secs(3));
+    assert!(writer.out.is_empty());
+    let summary = stats.summary();
+    assert_eq!(summary["downloaded_bytes"], 0);
+    assert_eq!(summary["dc_reads"], 0);
+    assert_eq!(summary["client_writes"], 0);
+    assert!(summary["first_dn_us"].is_null());
+    assert!(summary["last_dn_us"].is_null());
+    media_zero(&counters);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn download_stopped_receiver_separates_partial_bytes_and_blocked_write() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let counters = Arc::new(telemetry::Counters::default());
+    let stats = RelayStats {
+        counters: Some(counters.clone()),
+        media_dc: true,
+        ..RelayStats::default()
+    };
+    let mut writer = PrefixThenPendingWriter {
+        out: Vec::new(),
+        accept: 8,
+    };
+    let started = Instant::now();
+    let result = download(
+        b"abcdefgh".as_slice(),
+        &mut writer,
+        zero_cipher()?,
+        zero_cipher()?,
+        true,
+        Duration::from_millis(2500),
+        &stats,
+    )
+    .await;
+    let error = result
+        .err()
+        .context("blocked download unexpectedly succeeded")?;
+    assert!(error.is::<tokio::time::error::Elapsed>());
+    assert_eq!(started.elapsed(), Duration::from_millis(2500));
+    assert_eq!(writer.out.len(), 8);
+    let summary = stats.summary();
+    assert_eq!(summary["downloaded_bytes"], 3);
+    assert_eq!(summary["client_writes"], 0);
+    assert_eq!(summary["initiator"], "client_write_idle");
+    assert_eq!(summary["initiator_detail"], "timed_out");
+    assert!(!summary["first_dn_us"].is_null());
+    assert!(!summary["last_dn_us"].is_null());
+    assert_eq!(counters.media_delivered_bytes.load(Relaxed), 3);
+    assert_eq!(counters.media_completed_frames.load(Relaxed), 0);
+    assert_eq!(counters.media_completed_bytes.load(Relaxed), 0);
+    assert_eq!(counters.media_read_gaps.load(Relaxed), 0);
+    assert_eq!(counters.media_read_gap_ms.load(Relaxed), 0);
+    assert_eq!(counters.media_slow_writes.load(Relaxed), 1);
+    assert_eq!(counters.media_slow_write_ms.load(Relaxed), 2500);
+    assert_eq!(counters.media_write_failures.load(Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn download_slow_receiver_counts_slow_write_once_not_read_gap() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let counters = Arc::new(telemetry::Counters::default());
+    let stats = RelayStats {
+        counters: Some(counters.clone()),
+        media_dc: true,
+        ..RelayStats::default()
+    };
+    let payload = vec![0xa5u8; 8192];
+    let (writer, mut peer) = tokio::io::duplex(1024);
+    let started = Instant::now();
+    let download_fut = download(
+        payload.as_slice(),
+        writer,
+        zero_cipher()?,
+        zero_cipher()?,
+        false,
+        Duration::from_secs(30),
+        &stats,
+    );
+    let reader = async {
+        let mut total = 0usize;
+        let mut buf = [0u8; 1024];
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let n = peer.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        Ok::<_, std::io::Error>(total)
+    };
+    let (result, total) = tokio::join!(download_fut, reader);
+    result?;
+    assert_eq!(total?, 8192);
+    let summary = stats.summary();
+    assert_eq!(summary["downloaded_bytes"], 8192);
+    assert_eq!(summary["client_writes"], 1);
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    let first_dn = summary["first_dn_us"]
+        .as_u64()
+        .context("missing first_dn")?;
+    let last_dn = summary["last_dn_us"].as_u64().context("missing last_dn")?;
+    assert!(last_dn >= first_dn);
+    assert_eq!(counters.media_delivered_bytes.load(Relaxed), 8192);
+    assert_eq!(counters.media_completed_frames.load(Relaxed), 1);
+    assert_eq!(counters.media_completed_bytes.load(Relaxed), 8192);
+    assert_eq!(counters.media_read_gaps.load(Relaxed), 0);
+    assert_eq!(counters.media_read_gap_ms.load(Relaxed), 0);
+    assert_eq!(counters.media_slow_writes.load(Relaxed), 1);
+    assert!(counters.media_slow_write_ms.load(Relaxed) >= 2000);
+    assert_eq!(counters.media_write_failures.load(Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn download_resume_after_pause_counts_read_gap_once_without_slow_write() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let counters = Arc::new(telemetry::Counters::default());
+    let stats = RelayStats {
+        counters: Some(counters.clone()),
+        media_dc: true,
+        ..RelayStats::default()
+    };
+    let (mut source, input) = tokio::io::duplex(256 * 1024);
+    let sender = async move {
+        source.write_all(&vec![1u8; 64 * 1024]).await?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        source.write_all(&[2u8; 128]).await?;
+        source.shutdown().await?;
+        Ok::<_, std::io::Error>(())
+    };
+    let mut sink = RecordingWriter::default();
+    let started = Instant::now();
+    let download_fut = download(
+        input,
+        &mut sink,
+        zero_cipher()?,
+        zero_cipher()?,
+        false,
+        Duration::from_secs(30),
+        &stats,
+    );
+    let (sent, result) = tokio::join!(sender, download_fut);
+    sent?;
+    result?;
+    assert_eq!(started.elapsed(), Duration::from_secs(3));
+    assert_eq!(sink.out.len(), 64 * 1024 + 128);
+    let last_accept = sink.accept_at.last().context("missing sink write")?;
+    assert_eq!(
+        last_accept.duration_since(sink.accept_at[0]),
+        Duration::from_secs(3)
+    );
+    let summary = stats.summary();
+    assert_eq!(summary["downloaded_bytes"], 64 * 1024 + 128);
+    let first_dn = summary["first_dn_us"]
+        .as_u64()
+        .context("missing first_dn")?;
+    let last_dn = summary["last_dn_us"].as_u64().context("missing last_dn")?;
+    assert!(last_dn >= first_dn);
+    assert_eq!(
+        counters.media_delivered_bytes.load(Relaxed),
+        64 * 1024 + 128
+    );
+    assert_eq!(
+        counters.media_completed_bytes.load(Relaxed),
+        counters.media_delivered_bytes.load(Relaxed)
+    );
+    assert!(counters.media_completed_frames.load(Relaxed) >= 1);
+    assert_eq!(counters.media_read_gaps.load(Relaxed), 1);
+    assert_eq!(counters.media_read_gap_ms.load(Relaxed), 3000);
+    assert_eq!(counters.media_slow_writes.load(Relaxed), 0);
+    assert_eq!(counters.media_slow_write_ms.load(Relaxed), 0);
+    assert_eq!(counters.media_write_failures.load(Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn counted_copy_silent_source_times_out_without_media_events() -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let counters = telemetry::Counters::default();
+    let mut writer = RecordingWriter::default();
+    let last_activity_ms = AtomicU64::new(0);
+    let rx = AtomicU64::new(0);
+    let tx = AtomicU64::new(0);
+    let retrans = AtomicU64::new(0);
+    let started = Instant::now();
+    let idle = Duration::from_secs(3);
+    let result = counted_copy(
+        SilentReader,
+        &mut writer,
+        idle,
+        started,
+        &last_activity_ms,
+        &rx,
+        &tx,
+        None,
+        &retrans,
+        Some(&counters),
+    )
+    .await;
+    let error = result
+        .err()
+        .context("silent counted_copy unexpectedly finished")?;
+    assert!(format!("{error:#}").contains("egress_relay_idle_timeout"));
+    assert_eq!(started.elapsed(), idle);
+    assert!(writer.out.is_empty());
+    assert_eq!(rx.load(Relaxed), 0);
+    assert_eq!(tx.load(Relaxed), 0);
+    assert_eq!(last_activity_ms.load(Relaxed), 0);
+    media_zero(&counters);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn counted_copy_stopped_receiver_aligns_partial_bytes_and_timeout() -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let counters = telemetry::Counters::default();
+    let mut writer = PrefixThenPendingWriter {
+        out: Vec::new(),
+        accept: 3,
+    };
+    let last_activity_ms = AtomicU64::new(0);
+    let rx = AtomicU64::new(0);
+    let tx = AtomicU64::new(0);
+    let retrans = AtomicU64::new(0);
+    let started = Instant::now();
+    let idle = Duration::from_millis(2500);
+    let result = counted_copy(
+        b"abcdef".as_slice(),
+        &mut writer,
+        idle,
+        started,
+        &last_activity_ms,
+        &rx,
+        &tx,
+        None,
+        &retrans,
+        Some(&counters),
+    )
+    .await;
+    let error = result
+        .err()
+        .context("blocked counted_copy unexpectedly succeeded")?;
+    assert!(error.is::<tokio::time::error::Elapsed>());
+    assert_eq!(started.elapsed(), idle);
+    assert_eq!(writer.out, b"abc");
+    assert_eq!(rx.load(Relaxed), 6);
+    assert_eq!(tx.load(Relaxed), 3);
+    assert_eq!(counters.media_delivered_bytes.load(Relaxed), 3);
+    assert_eq!(counters.media_completed_frames.load(Relaxed), 0);
+    assert_eq!(counters.media_completed_bytes.load(Relaxed), 0);
+    assert_eq!(counters.media_read_gaps.load(Relaxed), 0);
+    assert_eq!(counters.media_read_gap_ms.load(Relaxed), 0);
+    assert_eq!(counters.media_slow_writes.load(Relaxed), 1);
+    assert_eq!(counters.media_slow_write_ms.load(Relaxed), 2500);
+    assert_eq!(counters.media_write_failures.load(Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn counted_copy_slow_receiver_counts_slow_write_once_not_read_gap() -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let counters = telemetry::Counters::default();
+    let payload = vec![0x33u8; 8192];
+    let (writer, mut peer) = tokio::io::duplex(1024);
+    let last_activity_ms = AtomicU64::new(0);
+    let rx = AtomicU64::new(0);
+    let tx = AtomicU64::new(0);
+    let retrans = AtomicU64::new(0);
+    let started = Instant::now();
+    let copy_fut = counted_copy(
+        payload.as_slice(),
+        writer,
+        Duration::from_secs(30),
+        started,
+        &last_activity_ms,
+        &rx,
+        &tx,
+        None,
+        &retrans,
+        Some(&counters),
+    );
+    let reader = async {
+        let mut total = 0usize;
+        let mut buf = [0u8; 1024];
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let n = peer.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        Ok::<_, std::io::Error>(total)
+    };
+    let (result, total) = tokio::join!(copy_fut, reader);
+    result?;
+    assert_eq!(total?, 8192);
+    assert_eq!(rx.load(Relaxed), 8192);
+    assert_eq!(tx.load(Relaxed), 8192);
+    assert_eq!(counters.media_delivered_bytes.load(Relaxed), 8192);
+    assert_eq!(counters.media_completed_frames.load(Relaxed), 1);
+    assert_eq!(counters.media_completed_bytes.load(Relaxed), 8192);
+    assert_eq!(counters.media_read_gaps.load(Relaxed), 0);
+    assert_eq!(counters.media_read_gap_ms.load(Relaxed), 0);
+    assert_eq!(counters.media_slow_writes.load(Relaxed), 1);
+    assert!(counters.media_slow_write_ms.load(Relaxed) >= 2000);
+    assert_eq!(counters.media_write_failures.load(Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn counted_copy_resume_after_pause_counts_read_gap_once_without_slow_write() -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let counters = telemetry::Counters::default();
+    let (mut source, input) = tokio::io::duplex(256 * 1024);
+    let sender = async move {
+        source.write_all(&vec![1u8; 64 * 1024]).await?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        source.write_all(&[2u8; 128]).await?;
+        source.shutdown().await?;
+        Ok::<_, std::io::Error>(())
+    };
+    let mut sink = ShortWriter {
+        out: Vec::new(),
+        max_write: usize::MAX,
+    };
+    let last_activity_ms = AtomicU64::new(0);
+    let rx = AtomicU64::new(0);
+    let tx = AtomicU64::new(0);
+    let retrans = AtomicU64::new(0);
+    let started = Instant::now();
+    let copy_fut = counted_copy(
+        input,
+        &mut sink,
+        Duration::from_secs(10),
+        started,
+        &last_activity_ms,
+        &rx,
+        &tx,
+        None,
+        &retrans,
+        Some(&counters),
+    );
+    let (sent, result) = tokio::join!(sender, copy_fut);
+    sent?;
+    result?;
+    assert_eq!(started.elapsed(), Duration::from_secs(3));
+    assert_eq!(sink.out.len(), 64 * 1024 + 128);
+    assert_eq!(rx.load(Relaxed), 64 * 1024 + 128);
+    assert_eq!(tx.load(Relaxed), 64 * 1024 + 128);
+    assert_eq!(last_activity_ms.load(Relaxed), 3000);
+    assert_eq!(
+        counters.media_delivered_bytes.load(Relaxed),
+        64 * 1024 + 128
+    );
+    assert_eq!(
+        counters.media_completed_bytes.load(Relaxed),
+        counters.media_delivered_bytes.load(Relaxed)
+    );
+    assert!(counters.media_completed_frames.load(Relaxed) >= 1);
+    assert_eq!(counters.media_read_gaps.load(Relaxed), 1);
+    assert_eq!(counters.media_read_gap_ms.load(Relaxed), 3000);
+    assert_eq!(counters.media_slow_writes.load(Relaxed), 0);
+    assert_eq!(counters.media_slow_write_ms.load(Relaxed), 0);
+    assert_eq!(counters.media_write_failures.load(Relaxed), 0);
+    Ok(())
+}

@@ -843,9 +843,21 @@ pub(crate) async fn upload<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         prefix_len += take;
         stats.observe_prefix(&prefix[..prefix_len], true);
         wire::crypt(&mut encrypt, &mut buf[..n]);
-        match timeout(write_timeout, w.write_all(&buf[..n])).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
+        // F-09/F-10, INV-03/05. Upstream writes use the same short-write
+        // progress contract as downstream writes: accepted bytes advance
+        // counters/timestamps and keep the outer idle timer from treating a
+        // slow DC as a silent client.
+        let write = write_all_counted(&mut w, &buf[..n], 0, write_timeout, |wire, _payload| {
+            if let Some(counters) = &stats.counters {
+                counters.upstream_tx_bytes.fetch_add(wire as u64, Relaxed);
+            }
+            stats.uploaded.fetch_add(wire as u64, Relaxed);
+            stats.stamp(&stats.first_up_us, &stats.last_up_us);
+        })
+        .await;
+        match write {
+            Ok(()) => {}
+            Err(error) if error.is::<tokio::time::error::Elapsed>() => {
                 if let Some(counters) = &stats.counters {
                     sample_fd_retrans(
                         stats.upstream_fd,
@@ -853,7 +865,7 @@ pub(crate) async fn upload<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                         &counters.upstream_retrans_segs,
                     );
                 }
-                return stats.failed("dc_write_error", error.into());
+                return stats.failed("dc_write_idle", error);
             }
             Err(error) => {
                 if let Some(counters) = &stats.counters {
@@ -863,11 +875,10 @@ pub(crate) async fn upload<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                         &counters.upstream_retrans_segs,
                     );
                 }
-                return stats.failed("dc_write_idle", error.into());
+                return stats.failed("dc_write_error", error);
             }
         }
         if let Some(counters) = &stats.counters {
-            counters.upstream_tx_bytes.fetch_add(n as u64, Relaxed);
             if last_retrans_sample.elapsed() >= RETRANS_SAMPLE_INTERVAL {
                 sample_fd_retrans(
                     stats.upstream_fd,
@@ -877,12 +888,10 @@ pub(crate) async fn upload<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 last_retrans_sample = Instant::now();
             }
         }
-        stats.uploaded.fetch_add(n as u64, Relaxed);
         stats.dc_writes.fetch_add(1, Relaxed);
         if stats.diagnostics {
             stats.timeline.mark("dc_write", n as u64);
         }
-        stats.stamp(&stats.first_up_us, &stats.last_up_us);
     }
 }
 /// Write prepared downstream bytes with one deadline and exact short-write
@@ -1032,10 +1041,17 @@ impl<'a> MediaProgress<'a> {
             self.burst_bytes = if success { bytes } else { 0 };
         }
         if success {
+            self.counters.media_completed_frames.fetch_add(1, Relaxed);
+            self.counters
+                .media_completed_bytes
+                .fetch_add(bytes as u64, Relaxed);
             self.last_write = Some(now);
         } else {
             self.counters.media_write_failures.fetch_add(1, Relaxed);
         }
+        // Accepted bytes stay in media_delivered_bytes; media_completed_bytes
+        // contains only fully written frames, so their difference is the
+        // payload accepted as part of an unfinished/failed frame.
     }
 }
 
@@ -1305,5 +1321,7 @@ mod media_progress_tests {
         assert_eq!(snap["media_slow_write_ms"], 2000);
         assert_eq!(snap["media_write_failures"], 1);
         assert_eq!(snap["media_delivered_bytes"], 66688);
+        assert_eq!(snap["media_completed_frames"], 6);
+        assert_eq!(snap["media_completed_bytes"], 66688);
     }
 }

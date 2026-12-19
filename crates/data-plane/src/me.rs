@@ -746,16 +746,29 @@ pub(crate) async fn relay_edge_mtv4_session(
                             wire::Mtv4Frame::Payload(frame.payload)
                         };
                         let wire_frame = wire::encode_mtv4_frame(&mtv4_frame)?;
-                        timeout(RELAY_WRITE_TIMEOUT, uw.write_all(&wire_frame))
-                            .await
-                            .context("edge_mtv4_upload_timeout")?
-                            .context("edge_mtv4_upload_failed")?;
+                        write_all_counted(
+                            &mut uw,
+                            &wire_frame,
+                            0,
+                            RELAY_WRITE_TIMEOUT,
+                            |wire, _payload| {
+                                relay.record_activity();
+                                relay.stamp(&relay.first_up_us, &relay.last_up_us);
+                                if let Some(c) = &relay.counters {
+                                    c.upstream_tx_bytes
+                                        .fetch_add(wire as u64, Ordering::Relaxed);
+                                }
+                            },
+                        )
+                        .await
+                        .map_err(|error| {
+                            write_error_context(
+                                error,
+                                "edge_mtv4_upload_timeout",
+                                "edge_mtv4_upload_failed",
+                            )
+                        })?;
                         relay.dc_writes.fetch_add(1, Ordering::Relaxed);
-                        relay.stamp(&relay.first_up_us, &relay.last_up_us);
-                        if let Some(c) = &relay.counters {
-                            c.upstream_tx_bytes
-                                .fetch_add(wire_frame.len() as u64, Ordering::Relaxed);
-                        }
                     }
                 }
                 if let Ok(eof_frame) = wire::encode_mtv4_frame(&wire::Mtv4Frame::Eof) {
@@ -882,7 +895,6 @@ pub(crate) async fn relay_egress_mtv4_me<E: AsyncRead + AsyncWrite + Unpin>(
                     wire::Mtv4Frame::Payload(payload) => {
                         let wire_len = wire::MTV4_FRAME_HEADER_LEN + payload.len();
                         relay.uploaded.fetch_add(wire_len as u64, Ordering::Relaxed);
-                        relay.stamp(&relay.first_up_us, &relay.last_up_us);
                         counters
                             .downstream_rx_bytes
                             .fetch_add(wire_len as u64, Ordering::Relaxed);
@@ -892,6 +904,10 @@ pub(crate) async fn relay_egress_mtv4_me<E: AsyncRead + AsyncWrite + Unpin>(
                         )
                         .await
                         .context("egress_mtv4_me_send_timeout")??;
+                        // F-09/F-10, INV-03/05. Timestamp and TX counters move
+                        // only after the ME pool accepted the frame; a blocked
+                        // queue send is not reported as transfer progress.
+                        relay.stamp(&relay.first_up_us, &relay.last_up_us);
                         counters
                             .upstream_tx_bytes
                             .fetch_add(payload.len() as u64, Ordering::Relaxed);
@@ -899,7 +915,6 @@ pub(crate) async fn relay_egress_mtv4_me<E: AsyncRead + AsyncWrite + Unpin>(
                     wire::Mtv4Frame::PayloadQuickAck(payload) => {
                         let wire_len = wire::MTV4_FRAME_HEADER_LEN + payload.len();
                         relay.uploaded.fetch_add(wire_len as u64, Ordering::Relaxed);
-                        relay.stamp(&relay.first_up_us, &relay.last_up_us);
                         counters
                             .downstream_rx_bytes
                             .fetch_add(wire_len as u64, Ordering::Relaxed);
@@ -909,6 +924,7 @@ pub(crate) async fn relay_egress_mtv4_me<E: AsyncRead + AsyncWrite + Unpin>(
                         )
                         .await
                         .context("egress_mtv4_me_send_timeout")??;
+                        relay.stamp(&relay.first_up_us, &relay.last_up_us);
                         counters
                             .upstream_tx_bytes
                             .fetch_add(payload.len() as u64, Ordering::Relaxed);
@@ -2420,6 +2436,37 @@ mod tests {
         })
     }
 
+    async fn tcp_pair_with_buffers(buffer: u32) -> Result<(TcpStream, TcpStream)> {
+        let listener_socket = tokio::net::TcpSocket::new_v4()?;
+        listener_socket.set_recv_buffer_size(buffer)?;
+        listener_socket.set_send_buffer_size(buffer)?;
+        listener_socket.bind("127.0.0.1:0".parse()?)?;
+        let listener = listener_socket.listen(1)?;
+        let addr = listener.local_addr()?;
+        let client_socket = tokio::net::TcpSocket::new_v4()?;
+        client_socket.set_recv_buffer_size(buffer)?;
+        client_socket.set_send_buffer_size(buffer)?;
+        let client = client_socket.connect(addr).await?;
+        let (server, _) = listener.accept().await?;
+        for stream in [&client, &server] {
+            let sock = socket2::SockRef::from(stream);
+            sock.set_recv_buffer_size(buffer as usize)?;
+            sock.set_send_buffer_size(buffer as usize)?;
+        }
+        Ok((client, server))
+    }
+
+    fn edge_state_with_idle(
+        mut state: Arc<State>,
+        idle: Duration,
+        drain: Duration,
+    ) -> Result<Arc<State>> {
+        let inner = Arc::get_mut(&mut state).context("unique test state")?;
+        inner.idle = idle;
+        inner.drain = drain;
+        Ok(state)
+    }
+
     #[tokio::test]
     async fn mtv4_split_e2e_and_client_ip_and_logic_and_quick_ack() -> Result<()> {
         let dir = make_temp_dir("mtv4-e2e");
@@ -3463,6 +3510,636 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    /// F-09/F-10, INV-03/04. Edge MTV4 relay with silent source and receiver
+    /// closes by the idle timer without inventing media diagnostics.
+    #[tokio::test]
+    async fn edge_mtv4_source_silent_times_out_without_media_data() -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let counters = Arc::new(telemetry::Counters::default());
+        let secret = [0x31u8; 16];
+        let token = [0x32u8; 16];
+        let kind = wire::ClientProtoKind::Intermediate;
+        let (header, _enc, _dec) = wire::build_client_init_with_kind(&secret, -2, kind)?;
+        let transport = wire::client_transport(&header, &secret)?;
+        let state = edge_state_with_idle(
+            make_edge_state(secret, token, Vec::new(), None, counters.clone()),
+            Duration::from_millis(120),
+            Duration::from_millis(20),
+        )?;
+        let (_client_peer, client_server) = tcp_pair_with_buffers(4096).await?;
+        let (_upstream_mock, upstream_relay) = tcp_pair_with_buffers(4096).await?;
+        let mut client_server = client_server;
+        let started = Instant::now();
+        let result = relay_edge_mtv4_session(
+            &mut client_server,
+            UpstreamStream::Tcp(upstream_relay),
+            "egress_me",
+            &state,
+            1,
+            Instant::now(),
+            "edge-silent".into(),
+            transport,
+            None,
+            0,
+            None,
+            HelloDiag::default(),
+            inactive_drain_rx(),
+        )
+        .await;
+        let error = result
+            .err()
+            .context("silent edge MTV4 relay unexpectedly finished")?;
+        assert!(
+            format!("{error:#}").contains("session idle timeout"),
+            "error={error:#}"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(120));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        crate::tests::media_zero(&counters);
+        assert_eq!(counters.downstream_tx_bytes.load(Relaxed), 0);
+        assert_eq!(counters.upstream_tx_bytes.load(Relaxed), 0);
+        Ok(())
+    }
+
+    /// F-09/F-10, INV-04/05. Edge MTV4 download resumes after a 3 s source pause,
+    /// keeps exact payload bytes and reports no detailed ME media counters.
+    #[tokio::test(start_paused = true)]
+    async fn edge_mtv4_download_resume_after_pause_keeps_payload_and_media_absence() -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+        let counters = Arc::new(telemetry::Counters::default());
+        let secret = [0x41u8; 16];
+        let token = [0x42u8; 16];
+        let kind = wire::ClientProtoKind::Intermediate;
+        let (header, _enc, mut dec) = wire::build_client_init_with_kind(&secret, -2, kind)?;
+        let transport = wire::client_transport(&header, &secret)?;
+        let state = edge_state_with_idle(
+            make_edge_state(secret, token, Vec::new(), None, counters.clone()),
+            Duration::from_secs(60),
+            Duration::from_millis(20),
+        )?;
+        let (mut client_peer, client_server) = tcp_pair_with_buffers(64 * 1024).await?;
+        let (mut egress_peer, upstream_relay) = tcp_pair_with_buffers(64 * 1024).await?;
+        let mut client_server = client_server;
+        let payload1 = vec![0x11u8; 128];
+        let payload2 = vec![0x22u8; 64];
+        let expected1 = payload1.clone();
+        let expected2 = payload2.clone();
+        let egress = async move {
+            let frame1 = wire::encode_mtv4_frame(&wire::Mtv4Frame::Payload(payload1))?;
+            egress_peer.write_all(&frame1).await?;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let frame2 = wire::encode_mtv4_frame(&wire::Mtv4Frame::Payload(payload2))?;
+            egress_peer.write_all(&frame2).await?;
+            let eof = wire::encode_mtv4_frame(&wire::Mtv4Frame::Eof)?;
+            egress_peer.write_all(&eof).await?;
+            egress_peer.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let client = async move {
+            let mut plain = Vec::new();
+            let mut received = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = client_peer.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                let mut chunk = buf[..n].to_vec();
+                wire::crypt(&mut dec, &mut chunk);
+                plain.extend_from_slice(&chunk);
+                while let Some(frame) = wire::decode_client_frame(kind, &mut plain)? {
+                    received.push(frame.payload);
+                }
+            }
+            Ok::<_, anyhow::Error>(received)
+        };
+        let started = Instant::now();
+        let relay_fut = relay_edge_mtv4_session(
+            &mut client_server,
+            UpstreamStream::Tcp(upstream_relay),
+            "egress_me",
+            &state,
+            2,
+            Instant::now(),
+            "edge-resume".into(),
+            transport,
+            None,
+            0,
+            None,
+            HelloDiag::default(),
+            inactive_drain_rx(),
+        );
+        let (result, received, egress_result) = tokio::join!(relay_fut, client, egress);
+        result?;
+        egress_result?;
+        assert_eq!(received?, vec![expected1, expected2]);
+        assert!(started.elapsed() >= Duration::from_secs(3));
+        assert_eq!(counters.downstream_tx_bytes.load(Relaxed), 200);
+        assert_eq!(counters.upstream_tx_bytes.load(Relaxed), 0);
+        crate::tests::media_zero(&counters);
+        Ok(())
+    }
+
+    /// F-09/F-10, INV-04/05. Edge MTV4 upload pauses between client frames,
+    /// resumes and forwards both frames plus EOF exactly once.
+    #[tokio::test(start_paused = true)]
+    async fn edge_mtv4_upload_resume_after_pause_forwards_exact_frames() -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        use tokio::io::AsyncWriteExt;
+        let counters = Arc::new(telemetry::Counters::default());
+        let secret = [0x51u8; 16];
+        let token = [0x52u8; 16];
+        let kind = wire::ClientProtoKind::Intermediate;
+        let (header, mut enc, _dec) = wire::build_client_init_with_kind(&secret, -2, kind)?;
+        let transport = wire::client_transport(&header, &secret)?;
+        let state = edge_state_with_idle(
+            make_edge_state(secret, token, Vec::new(), None, counters.clone()),
+            Duration::from_secs(60),
+            Duration::from_millis(20),
+        )?;
+        let (mut client_peer, client_server) = tcp_pair_with_buffers(64 * 1024).await?;
+        let (upstream_mock, upstream_relay) = tcp_pair_with_buffers(64 * 1024).await?;
+        let mut client_server = client_server;
+        let payload1 = vec![0x31u8; 128];
+        let payload2 = vec![0x32u8; 64];
+        let expected1 = payload1.clone();
+        let expected2 = payload2.clone();
+        let client = async move {
+            let mut frame1 = wire::encode_client_frame(kind, &payload1, &[])?;
+            wire::crypt(&mut enc, &mut frame1);
+            client_peer.write_all(&frame1).await?;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let mut frame2 = wire::encode_client_frame(kind, &payload2, &[])?;
+            wire::crypt(&mut enc, &mut frame2);
+            client_peer.write_all(&frame2).await?;
+            client_peer.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let egress = async move {
+            let mut upstream_mock = upstream_mock;
+            let mut payloads = Vec::new();
+            while let Some(frame) = read_mtv4_frame(&mut upstream_mock).await? {
+                match frame {
+                    wire::Mtv4Frame::Payload(payload) => payloads.push(payload),
+                    wire::Mtv4Frame::Eof => {
+                        let eof = wire::encode_mtv4_frame(&wire::Mtv4Frame::Eof)?;
+                        upstream_mock.write_all(&eof).await?;
+                        break;
+                    }
+                    other => bail!("unexpected egress frame: {other:?}"),
+                }
+            }
+            upstream_mock.shutdown().await?;
+            Ok::<_, anyhow::Error>(payloads)
+        };
+        let started = Instant::now();
+        let relay_fut = relay_edge_mtv4_session(
+            &mut client_server,
+            UpstreamStream::Tcp(upstream_relay),
+            "egress_me",
+            &state,
+            3,
+            Instant::now(),
+            "edge-upload-resume".into(),
+            transport,
+            None,
+            0,
+            None,
+            HelloDiag::default(),
+            inactive_drain_rx(),
+        );
+        let (result, client_result, egress_result) = tokio::join!(relay_fut, client, egress);
+        result?;
+        client_result?;
+        assert_eq!(egress_result?, vec![expected1, expected2]);
+        assert!(started.elapsed() >= Duration::from_secs(3));
+        assert_eq!(counters.upstream_tx_bytes.load(Relaxed), 202);
+        assert_eq!(counters.downstream_rx_bytes.load(Relaxed), 200);
+        crate::tests::media_zero(&counters);
+        Ok(())
+    }
+
+    /// F-09/F-10/F-13, INV-03/05. Edge MTV4 upload into a stopped egress reader
+    /// fails at the write deadline after counting only accepted wire bytes.
+    #[tokio::test(start_paused = true)]
+    async fn edge_mtv4_upload_stopped_receiver_times_out_with_partial_bytes() -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        use tokio::io::AsyncWriteExt;
+        let counters = Arc::new(telemetry::Counters::default());
+        let secret = [0x61u8; 16];
+        let token = [0x62u8; 16];
+        let kind = wire::ClientProtoKind::Intermediate;
+        let (header, mut enc, _dec) = wire::build_client_init_with_kind(&secret, -2, kind)?;
+        let transport = wire::client_transport(&header, &secret)?;
+        let state = edge_state_with_idle(
+            make_edge_state(secret, token, Vec::new(), None, counters.clone()),
+            Duration::from_secs(60),
+            Duration::from_millis(20),
+        )?;
+        let (mut client_peer, client_server) = tcp_pair_with_buffers(256 * 1024).await?;
+        let (_upstream_mock, upstream_relay) = tcp_pair_with_buffers(1024).await?;
+        let mut client_server = client_server;
+        let payload = vec![0x6au8; 64 * 1024];
+        let expected_len = payload.len();
+        let client = async move {
+            let mut frame = wire::encode_client_frame(kind, &payload, &[])?;
+            wire::crypt(&mut enc, &mut frame);
+            client_peer.write_all(&frame).await?;
+            client_peer.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let started = Instant::now();
+        let relay_fut = relay_edge_mtv4_session(
+            &mut client_server,
+            UpstreamStream::Tcp(upstream_relay),
+            "egress_me",
+            &state,
+            4,
+            Instant::now(),
+            "edge-upload-blocked".into(),
+            transport,
+            None,
+            0,
+            None,
+            HelloDiag::default(),
+            inactive_drain_rx(),
+        );
+        let (result, client_result) = tokio::join!(relay_fut, client);
+        client_result?;
+        let error = result
+            .err()
+            .context("blocked edge MTV4 upload unexpectedly succeeded")?;
+        assert!(
+            format!("{error:#}").contains("edge_mtv4_upload_timeout"),
+            "error={error:#}"
+        );
+        assert!(started.elapsed() >= RELAY_WRITE_TIMEOUT);
+        assert!(started.elapsed() <= RELAY_WRITE_TIMEOUT + Duration::from_secs(1));
+        let accepted = counters.upstream_tx_bytes.load(Relaxed);
+        assert!(accepted > 0, "no accepted bytes");
+        assert!(
+            accepted < (5 + expected_len) as u64,
+            "accepted={accepted} full={}",
+            5 + expected_len
+        );
+        assert_eq!(
+            counters.downstream_rx_bytes.load(Relaxed),
+            (expected_len + 4) as u64
+        );
+        crate::tests::media_zero(&counters);
+        Ok(())
+    }
+
+    /// F-09/F-10, INV-03/05. A stopped client on the edge MTV4 download path
+    /// times out with only accepted bytes counted and no media_* events.
+    #[tokio::test(start_paused = true)]
+    async fn edge_mtv4_download_stopped_receiver_times_out_at_deadline() -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        use tokio::io::AsyncWriteExt;
+        let counters = Arc::new(telemetry::Counters::default());
+        let secret = [0x71u8; 16];
+        let token = [0x72u8; 16];
+        let kind = wire::ClientProtoKind::Intermediate;
+        let (header, _enc, _dec) = wire::build_client_init_with_kind(&secret, -2, kind)?;
+        let transport = wire::client_transport(&header, &secret)?;
+        let state = edge_state_with_idle(
+            make_edge_state(secret, token, Vec::new(), None, counters.clone()),
+            Duration::from_secs(60),
+            Duration::from_millis(20),
+        )?;
+        let (_client_peer, client_server) = tcp_pair_with_buffers(1024).await?;
+        let (mut egress_peer, upstream_relay) = tcp_pair_with_buffers(256 * 1024).await?;
+        let mut client_server = client_server;
+        let payload = vec![0x7au8; 32 * 1024];
+        let payload_len = payload.len();
+        let egress = async move {
+            let frame = wire::encode_mtv4_frame(&wire::Mtv4Frame::Payload(payload))?;
+            egress_peer.write_all(&frame).await?;
+            let eof = wire::encode_mtv4_frame(&wire::Mtv4Frame::Eof)?;
+            egress_peer.write_all(&eof).await?;
+            egress_peer.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let started = Instant::now();
+        let relay_fut = relay_edge_mtv4_session(
+            &mut client_server,
+            UpstreamStream::Tcp(upstream_relay),
+            "egress_me",
+            &state,
+            5,
+            Instant::now(),
+            "edge-download-blocked".into(),
+            transport,
+            None,
+            0,
+            None,
+            HelloDiag::default(),
+            inactive_drain_rx(),
+        );
+        let (result, egress_result) = tokio::join!(relay_fut, egress);
+        egress_result?;
+        let error = result
+            .err()
+            .context("blocked edge MTV4 download unexpectedly succeeded")?;
+        assert!(
+            format!("{error:#}").contains("me_download_write_timeout"),
+            "error={error:#}"
+        );
+        assert!(started.elapsed() >= RELAY_WRITE_TIMEOUT);
+        assert!(started.elapsed() <= RELAY_WRITE_TIMEOUT + Duration::from_secs(1));
+        let sent = counters.downstream_tx_bytes.load(Relaxed);
+        assert!(sent > 0, "no bytes accepted by client socket");
+        assert!(
+            sent < (payload_len + 4) as u64,
+            "sent={sent} full={}",
+            payload_len + 4
+        );
+        crate::tests::media_zero(&counters);
+        Ok(())
+    }
+
+    /// F-09/F-10, INV-04/05. A slow edge client on MTV4 download keeps exact
+    /// payload and progress; detailed media counters stay absent for ME mode.
+    #[tokio::test(start_paused = true)]
+    async fn edge_mtv4_download_slow_receiver_keeps_progress_and_media_absence() -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+        let counters = Arc::new(telemetry::Counters::default());
+        let secret = [0x81u8; 16];
+        let token = [0x82u8; 16];
+        let kind = wire::ClientProtoKind::Intermediate;
+        let (header, _enc, mut dec) = wire::build_client_init_with_kind(&secret, -2, kind)?;
+        let transport = wire::client_transport(&header, &secret)?;
+        let state = edge_state_with_idle(
+            make_edge_state(secret, token, Vec::new(), None, counters.clone()),
+            Duration::from_secs(60),
+            Duration::from_millis(20),
+        )?;
+        let (mut client_peer, mut client_server) = tcp_pair_with_buffers(4096).await?;
+        let (mut egress_peer, upstream_relay) = tcp_pair_with_buffers(256 * 1024).await?;
+        let payload = vec![0x8au8; 64 * 1024];
+        let expected = payload.clone();
+        let expected_wire = payload.len() + 4;
+        let egress_task = tokio::spawn(async move {
+            let frame = wire::encode_mtv4_frame(&wire::Mtv4Frame::Payload(payload))?;
+            egress_peer.write_all(&frame).await?;
+            let eof = wire::encode_mtv4_frame(&wire::Mtv4Frame::Eof)?;
+            egress_peer.write_all(&eof).await?;
+            egress_peer.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let client_task = tokio::spawn(async move {
+            let mut plain = Vec::new();
+            let mut received = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let n = client_peer.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                let mut chunk = buf[..n].to_vec();
+                wire::crypt(&mut dec, &mut chunk);
+                plain.extend_from_slice(&chunk);
+                while let Some(frame) = wire::decode_client_frame(kind, &mut plain)? {
+                    received.push(frame.payload);
+                }
+            }
+            Ok::<_, anyhow::Error>(received)
+        });
+        let started = Instant::now();
+        let result = relay_edge_mtv4_session(
+            &mut client_server,
+            UpstreamStream::Tcp(upstream_relay),
+            "egress_me",
+            &state,
+            6,
+            Instant::now(),
+            "edge-download-slow".into(),
+            transport,
+            None,
+            0,
+            None,
+            HelloDiag::default(),
+            inactive_drain_rx(),
+        )
+        .await;
+        drop(client_server);
+        let received = tokio::time::timeout(Duration::from_secs(20), client_task).await??;
+        egress_task.await??;
+        result?;
+        assert_eq!(received?, vec![expected]);
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        assert_eq!(
+            counters.downstream_tx_bytes.load(Relaxed),
+            expected_wire as u64
+        );
+        crate::tests::media_zero(&counters);
+        Ok(())
+    }
+
+    /// F-09/F-10, INV-03/04. Egress MTV4 relay with silent edge and ME closes
+    /// by the idle timer and records no media_* events.
+    #[tokio::test]
+    async fn egress_mtv4_me_source_silent_times_out_without_media_data() -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (me_rt, _mock_me, http_task, dir, counters) =
+            start_me_review_runtime("egress-mtv4-silent", 0).await?;
+        let kind = wire::ClientProtoKind::Intermediate;
+        let me_session = me_rt.open_session(2, None, kind)?;
+        let (mut edge, _edge_peer) = tokio::io::duplex(1024);
+        let started = Instant::now();
+        let result = relay_egress_mtv4_me(
+            &mut edge,
+            me_session,
+            Duration::from_millis(150),
+            counters.clone(),
+        )
+        .await;
+        let error = result.err().context("silent egress MTV4 relay finished")?;
+        assert!(
+            format!("{error:#}").contains("session idle timeout"),
+            "error={error:#}"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(counters.downstream_tx_bytes.load(Relaxed), 0);
+        assert_eq!(counters.upstream_tx_bytes.load(Relaxed), 0);
+        crate::tests::media_zero(&counters);
+        me_rt.shutdown();
+        http_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// F-09/F-10/F-13, INV-03/05. Egress MTV4 reply to a stopped edge reader
+    /// stops at the write deadline with partial accepted bytes and no media data.
+    #[tokio::test(start_paused = true)]
+    async fn egress_mtv4_me_stopped_edge_receiver_times_out_with_partial_bytes() -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        use tokio::io::AsyncWriteExt;
+        let (me_rt, _mock_me, http_task, dir, counters) =
+            start_me_review_runtime("egress-mtv4-blocked", 0).await?;
+        let kind = wire::ClientProtoKind::Intermediate;
+        let me_session = me_rt.open_session(2, None, kind)?;
+        let payload = vec![0x91u8; 16 * 1024];
+        let payload_len = payload.len();
+        let request = wire::encode_mtv4_frame(&wire::Mtv4Frame::Payload(payload))?;
+        let (mut edge, mut peer) = tokio::io::duplex(1024);
+        let peer_task = tokio::spawn(async move {
+            peer.write_all(&request).await?;
+            std::future::pending::<()>().await;
+            Ok::<_, std::io::Error>(())
+        });
+        let started = Instant::now();
+        let result = relay_egress_mtv4_me(
+            &mut edge,
+            me_session,
+            Duration::from_secs(60),
+            counters.clone(),
+        )
+        .await;
+        let error = result
+            .err()
+            .context("blocked egress MTV4 relay unexpectedly succeeded")?;
+        assert!(
+            format!("{error:#}").contains("egress_mtv4_edge_write_timeout"),
+            "error={error:#}"
+        );
+        assert!(started.elapsed() >= RELAY_WRITE_TIMEOUT);
+        assert!(started.elapsed() <= RELAY_WRITE_TIMEOUT + Duration::from_secs(1));
+        peer_task.abort();
+        assert_eq!(counters.upstream_tx_bytes.load(Relaxed), payload_len as u64);
+        assert_eq!(counters.upstream_rx_bytes.load(Relaxed), payload_len as u64);
+        let sent = counters.downstream_tx_bytes.load(Relaxed);
+        assert!(sent > 0, "no reply header/payload accepted");
+        assert!(sent < (payload_len + 5) as u64, "sent={sent}");
+        crate::tests::media_zero(&counters);
+        me_rt.shutdown();
+        http_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// F-09/F-10, INV-04/05. Slow edge reader on egress MTV4 keeps writing the
+    /// whole reply; ME mode still has no detailed media counters.
+    #[tokio::test(start_paused = true)]
+    async fn egress_mtv4_me_slow_edge_receiver_keeps_progress_and_media_absence() -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+        let (me_rt, _mock_me, http_task, dir, counters) =
+            start_me_review_runtime("egress-mtv4-slow", 0).await?;
+        let kind = wire::ClientProtoKind::Intermediate;
+        let me_session = me_rt.open_session(2, None, kind)?;
+        let payload = vec![0x92u8; 4096];
+        let payload_len = payload.len();
+        let request = wire::encode_mtv4_frame(&wire::Mtv4Frame::Payload(payload))?;
+        let response_len = request.len();
+        let (mut edge, mut peer) = tokio::io::duplex(1024);
+        let peer_task = tokio::spawn(async move {
+            peer.write_all(&request).await?;
+            let eof = wire::encode_mtv4_frame(&wire::Mtv4Frame::Eof)?;
+            peer.write_all(&eof).await?;
+            let mut received = Vec::new();
+            let mut buf = [0u8; 1024];
+            while received.len() < response_len {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let n = peer.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+            }
+            Ok::<_, anyhow::Error>(received)
+        });
+        let started = Instant::now();
+        let result = relay_egress_mtv4_me(
+            &mut edge,
+            me_session,
+            Duration::from_secs(60),
+            counters.clone(),
+        )
+        .await;
+        match result {
+            Ok(()) => {}
+            Err(error) if error.is::<tokio::time::error::Elapsed>() => {}
+            Err(error) => bail!("unexpected slow egress MTV4 error: {error:#}"),
+        }
+        let received = peer_task.await??;
+        assert_eq!(received.len(), response_len);
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        assert_eq!(counters.upstream_tx_bytes.load(Relaxed), payload_len as u64);
+        assert_eq!(
+            counters.downstream_tx_bytes.load(Relaxed),
+            response_len as u64
+        );
+        crate::tests::media_zero(&counters);
+        me_rt.shutdown();
+        http_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// F-09/F-10, INV-04/05. Edge source resumes after a 3 s pause on egress
+    /// MTV4; both replies arrive exactly once and media_* stays absent.
+    #[tokio::test(start_paused = true)]
+    async fn egress_mtv4_me_resume_after_pause_keeps_exact_replies() -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+        let (me_rt, _mock_me, http_task, dir, counters) =
+            start_me_review_runtime("egress-mtv4-resume", 0).await?;
+        let kind = wire::ClientProtoKind::Intermediate;
+        let me_session = me_rt.open_session(2, None, kind)?;
+        let payload1 = vec![0x93u8; 64];
+        let payload2 = vec![0x94u8; 64];
+        let expected_len = 2 * (5 + 64);
+        let frame1 = wire::encode_mtv4_frame(&wire::Mtv4Frame::Payload(payload1.clone()))?;
+        let frame2 = wire::encode_mtv4_frame(&wire::Mtv4Frame::Payload(payload2.clone()))?;
+        let expected = [frame1.clone(), frame2.clone()].concat();
+        let (mut edge, mut peer) = tokio::io::duplex(1024);
+        let peer_task = tokio::spawn(async move {
+            peer.write_all(&frame1).await?;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            peer.write_all(&frame2).await?;
+            let eof = wire::encode_mtv4_frame(&wire::Mtv4Frame::Eof)?;
+            peer.write_all(&eof).await?;
+            let mut received = vec![0u8; expected_len];
+            peer.read_exact(&mut received).await?;
+            Ok::<_, anyhow::Error>(received)
+        });
+        let started = Instant::now();
+        let result = relay_egress_mtv4_me(
+            &mut edge,
+            me_session,
+            Duration::from_secs(60),
+            counters.clone(),
+        )
+        .await;
+        match result {
+            Ok(()) => {}
+            Err(error) if error.is::<tokio::time::error::Elapsed>() => {}
+            Err(error) => bail!("unexpected egress MTV4 resume error: {error:#}"),
+        }
+        let received = peer_task.await??;
+        assert!(started.elapsed() >= Duration::from_secs(3));
+        assert_eq!(received, expected);
+        assert_eq!(
+            counters.downstream_tx_bytes.load(Relaxed),
+            expected_len as u64
+        );
+        assert_eq!(counters.upstream_tx_bytes.load(Relaxed), 128);
+        crate::tests::media_zero(&counters);
+        me_rt.shutdown();
+        http_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
 
 /// F-09/F-10, INV-04/05. Review reproduction: slow reader on framed ME reply
@@ -3782,6 +4459,206 @@ mod me_fin_review_tests {
         assert!(error.is::<tokio::time::error::Elapsed>());
         assert!(writer.out.is_empty());
         assert_eq!(stats.downloaded.load(Relaxed), 0);
+        Ok(())
+    }
+
+    /// F-09/F-10/F-13, INV-03/05. The ME reply write path stops exactly at the
+    /// frame deadline when the receiver stops reading, keeps partial accepted
+    /// payload separate and does not invent media gap/slow-write counters.
+    #[tokio::test(start_paused = true)]
+    async fn me_write_client_encrypted_stopped_receiver_partial_payload() -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        for framed in [false, true] {
+            let counters = Arc::new(telemetry::Counters::default());
+            let stats = RelayStats {
+                counters: Some(counters.clone()),
+                media_dc: true,
+                ..RelayStats::default()
+            };
+            let (mut writer, _peer) = tokio::io::duplex(8);
+            let data = vec![0xab; 64];
+            let started = Instant::now();
+            let result = write_client_encrypted(
+                &mut writer,
+                &data,
+                framed,
+                Duration::from_millis(2500),
+                &stats,
+            )
+            .await;
+            let error = result
+                .err()
+                .context("blocked ME write unexpectedly succeeded")?;
+            assert!(error.is::<tokio::time::error::Elapsed>());
+            assert_eq!(started.elapsed(), Duration::from_millis(2500));
+            let expected_tag = if framed {
+                "me_download_tls_write_timeout"
+            } else {
+                "me_download_write_timeout"
+            };
+            ensure!(
+                format!("{error:#}").contains(expected_tag),
+                "error={error:#}"
+            );
+            let payload = if framed { 3 } else { 8 };
+            assert_eq!(stats.downloaded.load(Relaxed), payload);
+            assert_eq!(stats.client_writes.load(Relaxed), 0);
+            assert_eq!(stats.client_write_progress.load(Relaxed), 8);
+            assert_eq!(counters.downstream_tx_bytes.load(Relaxed), 8);
+            assert_ne!(stats.first_dn_us.load(Relaxed), NONE_US);
+            assert_ne!(stats.last_dn_us.load(Relaxed), NONE_US);
+            for key in [
+                "media_delivered_bytes",
+                "media_completed_frames",
+                "media_completed_bytes",
+                "media_read_gaps",
+                "media_slow_writes",
+                "media_write_failures",
+            ] {
+                assert_eq!(
+                    counters.snapshot_json("direct")[key],
+                    0,
+                    "{key} framed={framed}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// F-09/F-10, INV-03/05. Slow ME receiver keeps byte progress and stamps
+    /// first/last payload timestamps; ME/MTV4 paths remain outside media_*.
+    #[tokio::test(start_paused = true)]
+    async fn me_write_client_encrypted_slow_receiver_progress_and_media_absence() -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        use tokio::io::AsyncReadExt;
+        let data = vec![0x5c; 8192];
+        for framed in [false, true] {
+            let counters = Arc::new(telemetry::Counters::default());
+            let stats = RelayStats {
+                counters: Some(counters.clone()),
+                media_dc: true,
+                ..RelayStats::default()
+            };
+            let (writer, mut peer) = tokio::io::duplex(1024);
+            let started = Instant::now();
+            let payload = data.clone();
+            let stats_ref = &stats;
+            let writer_task = async move {
+                let mut writer = writer;
+                write_client_encrypted(
+                    &mut writer,
+                    &payload,
+                    framed,
+                    Duration::from_secs(30),
+                    stats_ref,
+                )
+                .await
+            };
+            let reader_task = async {
+                let mut total = 0usize;
+                let mut buf = [0u8; 1024];
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let n = peer.read(&mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                }
+                Ok::<_, std::io::Error>(total)
+            };
+            let (result, total) = tokio::join!(writer_task, reader_task);
+            result?;
+            let wire_len = data.len() + if framed { 5 } else { 0 };
+            assert_eq!(total?, wire_len, "framed={framed}");
+            assert!(started.elapsed() >= Duration::from_secs(2));
+            assert_eq!(stats.downloaded.load(Relaxed), 8192, "framed={framed}");
+            assert_eq!(stats.client_writes.load(Relaxed), 1, "framed={framed}");
+            assert_eq!(
+                stats.client_write_progress.load(Relaxed),
+                wire_len as u64,
+                "framed={framed}"
+            );
+            assert_ne!(stats.first_dn_us.load(Relaxed), NONE_US);
+            assert_ne!(stats.last_dn_us.load(Relaxed), NONE_US);
+            for key in [
+                "media_delivered_bytes",
+                "media_completed_frames",
+                "media_completed_bytes",
+                "media_read_gaps",
+                "media_read_gap_ms",
+                "media_slow_writes",
+                "media_slow_write_ms",
+                "media_write_failures",
+            ] {
+                assert_eq!(
+                    counters.snapshot_json("direct")[key],
+                    0,
+                    "{key} framed={framed}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// F-09/F-10, INV-03/05. A pause between ME replies does not reset the
+    /// first timestamp or double-count bytes; the ME mode has no media gap data.
+    #[tokio::test(start_paused = true)]
+    async fn me_write_client_encrypted_resume_after_pause_keeps_first_timestamp() -> Result<()> {
+        use crate::tests::ShortWriter;
+        use std::sync::atomic::Ordering::Relaxed;
+        let counters = Arc::new(telemetry::Counters::default());
+        let stats = RelayStats {
+            counters: Some(counters.clone()),
+            media_dc: true,
+            ..RelayStats::default()
+        };
+        let mut writer = ShortWriter {
+            out: Vec::new(),
+            max_write: 4,
+        };
+        let started = Instant::now();
+        write_client_encrypted(
+            &mut writer,
+            &[1u8; 128],
+            true,
+            Duration::from_secs(1),
+            &stats,
+        )
+        .await?;
+        let first = stats.first_dn_us.load(Relaxed);
+        let first_last = stats.last_dn_us.load(Relaxed);
+        assert_ne!(first, NONE_US);
+        assert_ne!(first_last, NONE_US);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        write_client_encrypted(
+            &mut writer,
+            &[2u8; 64],
+            true,
+            Duration::from_secs(1),
+            &stats,
+        )
+        .await?;
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
+        assert_eq!(stats.first_dn_us.load(Relaxed), first);
+        assert_ne!(stats.last_dn_us.load(Relaxed), NONE_US);
+        assert_eq!(stats.downloaded.load(Relaxed), 192);
+        assert_eq!(stats.client_writes.load(Relaxed), 2);
+        assert_eq!(stats.client_write_progress.load(Relaxed), 202);
+        assert_eq!(counters.downstream_tx_bytes.load(Relaxed), 202);
+        assert_eq!(writer.out.len(), 202);
+        for key in [
+            "media_delivered_bytes",
+            "media_completed_frames",
+            "media_completed_bytes",
+            "media_read_gaps",
+            "media_read_gap_ms",
+            "media_slow_writes",
+            "media_slow_write_ms",
+            "media_write_failures",
+        ] {
+            assert_eq!(counters.snapshot_json("direct")[key], 0, "{key}");
+        }
         Ok(())
     }
 }
