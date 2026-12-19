@@ -20,8 +20,17 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
+  preflight:
+    name: Full CI before release
     if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+    secrets: inherit
+
+  release:
+    needs: preflight
+    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' && needs.preflight.result == 'success' }}
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.publish_img.outputs.tag }}
