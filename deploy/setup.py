@@ -3773,6 +3773,8 @@ def get_available_rollback_version(deploy_dir: Path, project: str) -> str:
     return f"{ver} (образ доступен локально)" if has_local else f"{ver} (локальный образ отсутствует)"
 
 
+RUNTIME_STATS_STALE_AFTER_MS = 5000
+
 DOCTOR_COUNTERS = {
     "active_sessions": "Сейчас подключено сессий",
     "completed_sessions": "Завершено успешно",
@@ -3859,6 +3861,12 @@ def _me_summary(role: str, cfg: dict, stats: dict) -> dict:
 
 def recommendations(report: dict) -> list[str]:
     advice = []
+    if report.get("stats_stale_ms") is not None:
+        advice.append(_advice(
+            "Файл статистики процесса устарел — показанные счётчики не являются текущими.",
+            f"ts_unix_ms старше {report['stats_stale_ms']} мс (порог {RUNTIME_STATS_STALE_AFTER_MS} мс); запись runtime-stats.json могла остановиться",
+            "проверьте диск, права на каталог статистики и журнал процесса, затем повторите doctor",
+        ))
     failed = [dc for dc, result in report.get("dcs", {}).items() if not result["ok"]]
     if failed:
         advice.append(_advice(
@@ -4401,9 +4409,16 @@ def doctor_report(deploy_dir: Path, *, all_dcs: bool = False, media: int | None 
     stats = read_container_runtime_stats(base, svc) or {}
     report = {"role": role, "https": None, "certificate_days": None,
               "me": _me_summary(role, cfg, stats)}
+    stats_age_ms = runtime_stats_age_ms(stats)
+    stats_stale = stats_age_ms is not None and stats_age_ms > RUNTIME_STATS_STALE_AFTER_MS
+    if stats_stale:
+        report["stats_stale_ms"] = stats_age_ms
+        stats = {}
     if media is not None:
         # Keep synthetic probes outside the measurement window.
-        if stats:
+        if stats_stale:
+            report["media"] = {"error": "stale_stats"}
+        elif stats:
             print(f"Идёт замер {media} с. Начните загрузку нового файла в Telegram.", file=sys.stderr, flush=True)
             checkpoint = None
             if media >= 6:
@@ -4453,6 +4468,9 @@ def run_doctor_command(deploy_dir: Path, as_json: bool, *, all_dcs: bool = False
             print("\n".join(media_lines(report["role"], report["media"])))
             if report.get("me", {}).get("enabled"):
                 print("  Детальные счётчики медиа для Middle Proxy отсутствуют — данных нет.")
+        if report.get("stats_stale_ms") is not None:
+            print(f"  Статистика устарела: последнее обновление {report['stats_stale_ms'] / 1000:g} с назад.")
+
         print("  Локальный HTTPS — " + {True: "OK", False: "ошибка", None: "не проверено"}[report["https"]])
         for dc, result in report["dcs"].items():
             status = "OK" if result["ok"] else "ошибка"
@@ -4474,6 +4492,7 @@ def run_doctor_command(deploy_dir: Path, as_json: bool, *, all_dcs: bool = False
             for tip in report["recommendations"]:
                 print(f"  • {tip}")
     return int("error" in report or report.get("https") is False
+               or report.get("stats_stale_ms") is not None
                or "error" in report.get("media", {})
                or any(not item["ok"] for item in report.get("dcs", {}).values()))
 
@@ -4642,6 +4661,17 @@ def read_container_runtime_stats(base: list[str], svc: str) -> dict[str, object]
             except Exception:
                 pass
     return None
+
+
+def runtime_stats_age_ms(stats: dict[str, object] | None, now_ms: int | None = None) -> int | None:
+    if not isinstance(stats, dict):
+        return None
+    ts = stats.get("ts_unix_ms")
+    if not valid_count(ts) or not ts:
+        return None
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    return max(0, now_ms - ts)
 
 
 def direction_labels_for_role(role: str) -> tuple[str, str, str, str, str, str]:

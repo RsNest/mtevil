@@ -1628,6 +1628,556 @@ async fn ordered_egress_cooldown_8_parallel_skip_primary_and_single_probe_recove
     Ok(())
 }
 
+fn stats_test_dir(label: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "mtevil-stats-{label}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ))
+}
+
+struct SlowStatsIo {
+    delay: Duration,
+    calls: std::sync::atomic::AtomicUsize,
+    active: std::sync::atomic::AtomicUsize,
+    max_active: std::sync::atomic::AtomicUsize,
+    started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    finished: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl SlowStatsIo {
+    fn new(
+        delay: Duration,
+        started: Option<tokio::sync::oneshot::Sender<()>>,
+        finished: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Self {
+        Self {
+            delay,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            active: std::sync::atomic::AtomicUsize::new(0),
+            max_active: std::sync::atomic::AtomicUsize::new(0),
+            started: std::sync::Mutex::new(started),
+            finished: std::sync::Mutex::new(finished),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl RuntimeStatsIo for SlowStatsIo {
+    fn publish(
+        &self,
+        path: &std::path::Path,
+        tmp: &std::path::Path,
+        encoded: &[u8],
+    ) -> std::io::Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let active = self.active.fetch_add(1, SeqCst) + 1;
+        self.max_active.fetch_max(active, SeqCst);
+        let call = self.calls.fetch_add(1, SeqCst);
+        if call == 0 {
+            if let Some(tx) = self
+                .started
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = tx.send(());
+            }
+        }
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
+        let result = if self.fail.load(SeqCst) {
+            Err(std::io::Error::other("injected stats write failure"))
+        } else {
+            RealRuntimeStatsIo.publish(path, tmp, encoded)
+        };
+        self.active.fetch_sub(1, SeqCst);
+        if call == 0 {
+            if let Some(tx) = self
+                .finished
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = tx.send(());
+            }
+        }
+        result
+    }
+}
+
+struct GatedStatsIo {
+    started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    finished: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    active: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl RuntimeStatsIo for GatedStatsIo {
+    fn publish(
+        &self,
+        _path: &std::path::Path,
+        _tmp: &std::path::Path,
+        _encoded: &[u8],
+    ) -> std::io::Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.active.store(true, SeqCst);
+        if let Some(tx) = self
+            .started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = tx.send(());
+        }
+        let (lock, cv) = &*self.gate;
+        let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*released {
+            released = cv.wait(released).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(released);
+        self.active.store(false, SeqCst);
+        if let Some(tx) = self
+            .finished
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = tx.send(());
+        }
+        Ok(())
+    }
+}
+
+fn prometheus_metric_value(prometheus: &str, prefix: &str) -> Option<f64> {
+    prometheus.lines().find_map(|line| {
+        line.strip_prefix(prefix)
+            .and_then(|rest| rest.trim().parse::<f64>().ok())
+    })
+}
+
+async fn measure_local_transfer_latency() -> Result<Duration> {
+    let started = Instant::now();
+    let payload = vec![0x5au8; 32 * 1024];
+    let (mut writer, mut reader) = tokio::io::duplex(64 * 1024);
+    let sender = tokio::spawn(async move {
+        writer.write_all(&payload).await?;
+        writer.shutdown().await?;
+        Ok::<_, std::io::Error>(())
+    });
+    let mut received = Vec::new();
+    reader.read_to_end(&mut received).await?;
+    sender.await??;
+    ensure!(received.len() == 32 * 1024);
+    Ok(started.elapsed())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn runtime_stats_slow_disk_does_not_stall_single_worker_timer_or_transfer() -> Result<()> {
+    let dir = stats_test_dir("slow");
+    std::fs::create_dir_all(&dir)?;
+    let normal_path = dir.join("normal.json");
+    let normal_stop = tokio::sync::oneshot::channel::<()>();
+    let normal_writer = spawn_stats_writer(
+        Arc::new(telemetry::Counters::default()),
+        "direct",
+        normal_path.clone(),
+        Duration::from_millis(50),
+        None,
+        normal_stop.1,
+    );
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !normal_path.exists() {
+        ensure!(Instant::now() < deadline, "initial stats file missing");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let t_normal = Instant::now();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let normal_timer = t_normal.elapsed();
+    let normal_transfer = measure_local_transfer_latency().await?;
+    let _ = normal_stop.0.send(());
+    timeout(Duration::from_secs(1), normal_writer).await??;
+
+    let slow_path = dir.join("slow.json");
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+    let slow_io = Arc::new(SlowStatsIo::new(
+        Duration::from_secs(2),
+        Some(started_tx),
+        Some(finished_tx),
+    ));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let slow_writer = spawn_stats_writer_with_io(
+        Arc::new(telemetry::Counters::default()),
+        "direct",
+        slow_path,
+        Duration::from_millis(50),
+        None,
+        stop_rx,
+        slow_io,
+    );
+    timeout(Duration::from_secs(1), started_rx)
+        .await
+        .context("slow stats write did not start")??;
+    let t_slow = Instant::now();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let slow_timer = t_slow.elapsed();
+    let slow_transfer = measure_local_transfer_latency().await?;
+
+    let stop_started = Instant::now();
+    let _ = stop_tx.send(());
+    timeout(Duration::from_secs(2), slow_writer)
+        .await
+        .context("stats writer task did not stop")??;
+    let shutdown_wait = stop_started.elapsed();
+    let mut finished_rx = finished_rx;
+    ensure!(
+        matches!(
+            finished_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ),
+        "blocking write must still be running after bounded stop wait"
+    );
+    timeout(Duration::from_secs(3), finished_rx)
+        .await
+        .context("slow blocking write did not finish")??;
+    ensure!(shutdown_wait < Duration::from_secs(1));
+    ensure!(slow_timer < Duration::from_millis(500));
+    ensure!(slow_transfer < Duration::from_millis(500));
+    eprintln!(
+        "PR4A_MEASURE normal_timer_ms={:.1} normal_transfer_ms={:.1} slow_timer_ms={:.1} slow_transfer_ms={:.1} shutdown_wait_ms={:.1}",
+        normal_timer.as_secs_f64() * 1000.0,
+        normal_transfer.as_secs_f64() * 1000.0,
+        slow_timer.as_secs_f64() * 1000.0,
+        slow_transfer.as_secs_f64() * 1000.0,
+        shutdown_wait.as_secs_f64() * 1000.0
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_stats_writer_reports_missing_dir_write_failure_and_recovers() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = stats_test_dir("recover");
+    std::fs::create_dir_all(&dir)?;
+    let missing_parent = dir.join("missing");
+    let path = missing_parent.join("runtime-stats.json");
+    let counters = Arc::new(telemetry::Counters::default());
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let writer = spawn_stats_writer(
+        counters.clone(),
+        "direct",
+        path.clone(),
+        Duration::from_millis(20),
+        None,
+        stop_rx,
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while counters.runtime_stats_missing_dir.load(Relaxed) == 0 {
+        ensure!(Instant::now() < deadline, "missing_dir was not recorded");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let prom = counters.render_prometheus_with_me(&[], None, None, None);
+    ensure!(prometheus_metric_value(
+        &prom,
+        "mtevil_runtime_stats_writes_total{kind=\"missing_dir\"} "
+    )
+    .is_some_and(|v| v >= 1.0));
+    ensure!(
+        prometheus_metric_value(&prom, "mtevil_runtime_stats_last_success_age_seconds ")
+            == Some(-1.0)
+    );
+    ensure!(
+        prometheus_metric_value(
+            &prom,
+            "mtevil_runtime_stats_last_success_timestamp_seconds "
+        ) == Some(0.0)
+    );
+    ensure!(!path.exists());
+
+    std::fs::create_dir_all(&missing_parent)?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !path.exists() || counters.runtime_stats_published.load(Relaxed) == 0 {
+        ensure!(Instant::now() < deadline, "recovery publication missing");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let first_published = counters.runtime_stats_published.load(Relaxed);
+    let first_success_ms = counters.runtime_stats_last_success_unix_ms.load(Relaxed);
+    ensure!(first_success_ms > 0);
+    let parsed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+    ensure!(parsed["role"] == "direct");
+
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::create_dir(&tmp)?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while counters.runtime_stats_write_failed.load(Relaxed) == 0 {
+        ensure!(Instant::now() < deadline, "write failure was not recorded");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let published_during_failure = counters.runtime_stats_published.load(Relaxed);
+    ensure!(published_during_failure == first_published);
+    ensure!(counters.runtime_stats_last_success_unix_ms.load(Relaxed) == first_success_ms);
+    let prom = counters.render_prometheus_with_me(&[], None, None, None);
+    ensure!(prometheus_metric_value(
+        &prom,
+        "mtevil_runtime_stats_writes_total{kind=\"write_failed\"} "
+    )
+    .is_some_and(|v| v >= 1.0));
+    ensure!(
+        prometheus_metric_value(&prom, "mtevil_runtime_stats_last_success_age_seconds ")
+            .is_some_and(|v| v >= 0.0)
+    );
+    // The destination file stays readable and valid while publication fails.
+    let parsed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+    ensure!(parsed["role"] == "direct");
+
+    counters.active.store(7, Relaxed);
+    std::fs::remove_dir(&tmp)?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if counters.runtime_stats_published.load(Relaxed) > published_during_failure {
+            let parsed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+            if parsed["active_sessions"].as_u64() == Some(7) {
+                break;
+            }
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "disk recovery did not publish fresh snapshot"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    ensure!(counters.runtime_stats_last_success_unix_ms.load(Relaxed) >= first_success_ms);
+    let _ = stop_tx.send(());
+    timeout(Duration::from_secs(2), writer).await??;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn runtime_stats_error_logs_are_rate_limited_and_recovery_is_logged() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let counters = Arc::new(telemetry::Counters::default());
+    let mut reporter = RuntimeStatsReporter::new(counters.clone(), Duration::from_secs(60));
+    let start = Instant::now();
+    let mut logged = Vec::new();
+    for i in 0..5 {
+        if let Some(event) = reporter.record_missing_directory(start + Duration::from_secs(i)) {
+            logged.push(event);
+        }
+    }
+    ensure!(logged.len() == 1, "error log must be rate-limited");
+    ensure!(matches!(
+        &logged[0],
+        RuntimeStatsLogEvent::Error {
+            kind: "missing_dir",
+            suppressed: 0,
+            ..
+        }
+    ));
+    ensure!(reporter
+        .record_write_failed(start + Duration::from_secs(10), "disk".into())
+        .is_none());
+    let event = reporter
+        .record_missing_directory(start + Duration::from_secs(61))
+        .context("expected repeated error after log interval")?;
+    ensure!(
+        matches!(
+            &event,
+            RuntimeStatsLogEvent::Error {
+                kind: "missing_dir",
+                suppressed: 5,
+                ..
+            }
+        ),
+        "unexpected rate-limit event: {event:?}"
+    );
+    let event = reporter
+        .record_published(start + Duration::from_secs(62), 12_345)
+        .context("expected recovery event")?;
+    ensure!(
+        matches!(
+            &event,
+            RuntimeStatsLogEvent::Recovered {
+                previous_kind: "missing_dir",
+                suppressed: 0
+            }
+        ),
+        "unexpected recovery event: {event:?}"
+    );
+    ensure!(reporter
+        .record_published(start + Duration::from_secs(63), 12_346)
+        .is_none());
+    // Flapping error/recovery inside the log interval stays suppressed.
+    ensure!(reporter
+        .record_missing_directory(start + Duration::from_secs(64))
+        .is_none());
+    ensure!(reporter
+        .record_published(start + Duration::from_secs(65), 12_347)
+        .is_none());
+    ensure!(counters.runtime_stats_missing_dir.load(Relaxed) == 7);
+    ensure!(counters.runtime_stats_write_failed.load(Relaxed) == 1);
+    ensure!(counters.runtime_stats_published.load(Relaxed) == 3);
+    ensure!(counters.runtime_stats_last_success_unix_ms.load(Relaxed) == 12_347);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn runtime_stats_deadline_skips_accumulated_ticks_without_burst() {
+    let start = Instant::now();
+    let period = Duration::from_millis(500);
+    assert_eq!(next_stats_deadline(start, start, period), start + period);
+    assert_eq!(
+        next_stats_deadline(start, start + Duration::from_millis(200), period),
+        start + period
+    );
+    assert_eq!(
+        next_stats_deadline(start, start + Duration::from_millis(1400), period),
+        start + Duration::from_millis(1500)
+    );
+    assert_eq!(
+        next_stats_deadline(start + period, start + Duration::from_millis(600), period),
+        start + Duration::from_millis(1000)
+    );
+}
+
+#[tokio::test]
+async fn runtime_stats_writer_keeps_one_write_in_flight() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = stats_test_dir("serialize");
+    std::fs::create_dir_all(&dir)?;
+    let io = Arc::new(SlowStatsIo::new(Duration::from_millis(80), None, None));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let writer = spawn_stats_writer_with_io(
+        Arc::new(telemetry::Counters::default()),
+        "direct",
+        dir.join("runtime-stats.json"),
+        Duration::from_millis(10),
+        None,
+        stop_rx,
+        io.clone(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while io.calls.load(Relaxed) < 2 {
+        ensure!(Instant::now() < deadline, "writer did not publish twice");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    ensure!(io.max_active.load(Relaxed) == 1);
+    let _ = stop_tx.send(());
+    timeout(Duration::from_secs(2), writer).await??;
+    ensure!(io.max_active.load(Relaxed) == 1);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn runtime_stats_atomic_replace_keeps_json_readable_for_concurrent_reader() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = stats_test_dir("reader");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("runtime-stats.json");
+    let counters = telemetry::Counters::default();
+    ensure!(
+        write_runtime_stats_atomic(&path, &counters, "direct", None)?
+            == RuntimeStatsOutcome::Published
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_path = path.clone();
+    let reader_stop = stop.clone();
+    let reader = std::thread::spawn(move || -> Result<usize> {
+        let mut reads = 0usize;
+        while !reader_stop.load(Ordering::Relaxed) {
+            let raw = std::fs::read_to_string(&reader_path)?;
+            let parsed: serde_json::Value = serde_json::from_str(&raw)?;
+            ensure!(parsed.get("role").is_some());
+            reads += 1;
+        }
+        Ok(reads)
+    });
+    for value in 1..=300u64 {
+        counters.active.store(value, Ordering::Relaxed);
+        ensure!(
+            write_runtime_stats_atomic(&path, &counters, "direct", None)?
+                == RuntimeStatsOutcome::Published
+        );
+    }
+    stop.store(true, Ordering::Relaxed);
+    let reads = reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("reader thread panicked"))??;
+    ensure!(reads > 0);
+    let parsed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+    ensure!(parsed["active_sessions"].as_u64() == Some(300));
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    ensure!(!tmp.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn runtime_stats_writer_shutdown_is_bounded_while_blocking_write_continues() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = stats_test_dir("shutdown");
+    std::fs::create_dir_all(&dir)?;
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+    let io = Arc::new(GatedStatsIo {
+        started: std::sync::Mutex::new(Some(started_tx)),
+        finished: std::sync::Mutex::new(Some(finished_tx)),
+        gate: gate.clone(),
+        active: active.clone(),
+    });
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let writer = spawn_stats_writer_with_io(
+        Arc::new(telemetry::Counters::default()),
+        "direct",
+        dir.join("runtime-stats.json"),
+        Duration::from_millis(50),
+        None,
+        stop_rx,
+        io,
+    );
+    timeout(Duration::from_secs(1), started_rx)
+        .await
+        .context("gated stats write did not start")??;
+    let stop_started = Instant::now();
+    let _ = stop_tx.send(());
+    timeout(Duration::from_secs(2), writer)
+        .await
+        .context("stats writer task did not honor bounded shutdown")??;
+    let wait = stop_started.elapsed();
+    ensure!(
+        wait < Duration::from_secs(1),
+        "shutdown wait too long: {wait:?}"
+    );
+    ensure!(active.load(Relaxed), "blocking write must still be running");
+    let mut finished_rx = finished_rx;
+    ensure!(matches!(
+        finished_rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    {
+        let (lock, cv) = &*gate;
+        let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *released = true;
+        cv.notify_all();
+    }
+    timeout(Duration::from_secs(1), finished_rx)
+        .await
+        .context("blocking write did not finish after release")??;
+    ensure!(!active.load(Relaxed));
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 #[tokio::test]
 async fn runtime_stats_file_tracks_edge_and_egress_byte_counters() -> Result<()> {
     let cover = cover_mock().await?;
@@ -3454,6 +4004,13 @@ async fn metrics_endpoint_serves_prometheus_text_and_returns_404_on_other_paths(
     st.counters.forced_close.store(8, Relaxed);
     st.counters.egress_legacy_connections.store(9, Relaxed);
     st.counters.egress_mtv3_connections.store(10, Relaxed);
+    st.counters.runtime_stats_published.store(11, Relaxed);
+    st.counters.runtime_stats_missing_dir.store(2, Relaxed);
+    st.counters.runtime_stats_write_failed.store(3, Relaxed);
+    let stats_success_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+    st.counters
+        .runtime_stats_last_success_unix_ms
+        .store(stats_success_ms, Relaxed);
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -3487,6 +4044,11 @@ async fn metrics_endpoint_serves_prometheus_text_and_returns_404_on_other_paths(
         "mtevil_forced_close_total 8",
         "mtevil_egress_legacy_connections_total 9",
         "mtevil_egress_mtv3_connections_total 10",
+        "mtevil_runtime_stats_writes_total{kind=\"published\"} 11",
+        "mtevil_runtime_stats_writes_total{kind=\"missing_dir\"} 2",
+        "mtevil_runtime_stats_writes_total{kind=\"write_failed\"} 3",
+        "mtevil_runtime_stats_last_success_timestamp_seconds ",
+        "mtevil_runtime_stats_last_success_age_seconds ",
         "mtevil_fd_limit 4096",
         "mtevil_fd_used ",
     ] {
@@ -3495,6 +4057,17 @@ async fn metrics_endpoint_serves_prometheus_text_and_returns_404_on_other_paths(
             "missing metric line: {needle}\n{resp}"
         );
     }
+    assert_eq!(
+        prometheus_metric_value(
+            &resp,
+            "mtevil_runtime_stats_last_success_timestamp_seconds "
+        ),
+        Some((stats_success_ms as f64 / 1000.0 * 1000.0).round() / 1000.0)
+    );
+    assert!(
+        prometheus_metric_value(&resp, "mtevil_runtime_stats_last_success_age_seconds ")
+            .is_some_and(|age| age >= 0.0)
+    );
 
     // 2. Non-/metrics path returns HTTP 404.
     let mut s404 = TcpStream::connect(addr).await?;

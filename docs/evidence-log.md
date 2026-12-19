@@ -1370,3 +1370,52 @@ wire-точность. Перебор высоких портов сгорает
 - Проверка локальная (loopback WS mock); реальный TLS/WSS, внешняя сеть, Docker и реальный Telegram не запускались. Изменение общее для `ws://` и `wss://` (обе проходят через `dial_ws_endpoint`/`WsStream`), но TLS-путь отдельно на стенде не измерялся.
 - Масштаб влияния на живом трафике неизвестен; прототип не меняет таймауты, hedge, cooldown и правила эскалации.
 - Откат: один revert PR 3; изменения только в выборе класса ошибки/счётчиках прогретого handshake и тестах, конфигурация и протокол не меняются.
+
+
+## 2026-12-19 · PR 4а: медленный диск и достоверность runtime-stats
+
+Метод: локальный Rust workspace (`rustc`/`cargo` 1.100.0), тестовый Tokio runtime с одним рабочим потоком (`current_thread`), подменяемый `RuntimeStatsIo` с задержкой/ошибкой, реальный temp-каталог; для замера до исправления — отдельное временное дерево на базе `81645f1` с синхронной задержкой 2 с и тем же тестом латентности. Реальный Docker/сеть не использовались; процесс завершения проверялся локальным бинарником с FIFO вместо файла статистики.
+
+### Замер до и после (один рабочий поток)
+| Режим | Запись статистики | Задержка таймера (сон 50 мс) | Задержка локальной передачи 32 КиБ |
+|---|---:|---:|---:|
+| До PR, обычная запись | 0.2 мс | 51.4 мс | 0.3 мс (от планирования) |
+| До PR, синхронная запись 2 с | 2000.3 мс | 2000.5 мс | 2000.5 мс (от планирования) |
+| После PR, обычная запись | — (в `spawn_blocking`) | 51.4 мс | 0.1 мс |
+| После PR, задержка диска 2 с | 2000 мс в blocking-потоке | 51.2 мс | 0.1 мс |
+
+- Ограничение замера: короткие реальные интервалы на локальном loopback/duplex; это подтверждает устранение блокировки Tokio-worker синхронным диском, а не поведение конкретного физического диска.
+- Ограниченная остановка: при выключении во время блокирующей записи задача writer завершилась через `500.7 мс`, сама blocking-операция осталась выполняться; локальный процесс `mtevil` с FIFO на месте tmp-файла (запись никогда не завершается) после `SIGTERM` завершился с кодом 0 за `1014.9 мс` (500 мс ожидания writer + 500 мс `Runtime::shutdown_timeout`).
+
+### Изменения
+- `main.rs`: добавлен `RuntimeStatsIo` с продакшн-реализацией `RealRuntimeStatsIo` и `write_runtime_stats_atomic_with_io`; `write_runtime_stats_atomic` оставлен обёрткой. Исходы теперь различаются явно: `Published`, `MissingDirectory` и ошибка записи/сериализации.
+- `spawn_stats_writer` больше не пишет синхронно в рантайме: снапшот, сериализация и атомарная публикация (`tmp` + `rename`, очистка `tmp` при ошибке) выполняются в `spawn_blocking`; writer ждёт завершения операции и не запускает следующую параллельно (не более одной записи одновременно).
+- Накопленные тики пропускаются: следующий дедлайн считается как ближайшая граница периода строго после завершения записи (`next_stats_deadline`), без очереди снимков и без burst-догонки.
+- Блокировки сессий/`State` при работе с диском не удерживаются: снимок и сериализация завершаются до файловых операций; `io.publish` работает только с подготовленным буфером.
+- При остановке writer ждёт текущую/финальную запись не дольше `RUNTIME_STATS_SHUTDOWN_WAIT = 500 мс`, затем выходит; `main` заменён на явный `Runtime` с `shutdown_timeout(500 мс)`, чтобы уже запущенная blocking-операция не удерживала завершение процесса (отмена ожидания `JoinHandle` её не останавливает — blocking-поток продолжает работу и отсоединяется).
+- Ошибки и возраст последней успешной записи экспортируются независимо от файла через Prometheus/`Counters`: `mtevil_runtime_stats_writes_total{kind="published|missing_dir|write_failed"}`, `mtevil_runtime_stats_last_success_timestamp_seconds`, `mtevil_runtime_stats_last_success_age_seconds` (`-1`, если успешной записи ещё не было).
+- Журнал: `RuntimeStatsReporter` ограничивает сообщения об ошибках интервалом 60 с, считает подавленные повторы, пишет одно событие восстановления и не спамит при чередовании ошибка/восстановление внутри интервала.
+- `deploy/setup.py`: `doctor` распознаёт старый `runtime-stats.json` по `ts_unix_ms` старше `RUNTIME_STATS_STALE_AFTER_MS = 5000 мс` (порог writer 500 мс + запас на медленную запись), очищает `counters`, выставляет `stats_stale_ms` (и `media.error = "stale_stats"` для `--media`), возвращает код 1 и выдаёт рекомендацию с основанием/следующим замером. Старый JSON без `ts_unix_ms` не считается устаревшим по возрасту.
+
+### Тесты
+- `runtime_stats_slow_disk_does_not_stall_single_worker_timer_or_transfer` — сравнение обычной записи и задержки 2 с на `current_thread`, проверка границ задержки таймера/передачи и ограниченной остановки; выводит `PR4A_MEASURE`.
+- `runtime_stats_writer_reports_missing_dir_write_failure_and_recovers` — отсутствие каталога → `missing_dir`, сбой публикации → `write_failed` при сохранном читаемом старом JSON, затем восстановление каталога и свежий снимок; проверяются Prometheus-метрики и возраст.
+- `runtime_stats_error_logs_are_rate_limited_and_recovery_is_logged` — 5 ошибок за интервал дают 1 лог, повтор после 60 с с `suppressed=5`, восстановление и подавление flapping.
+- `runtime_stats_deadline_skips_accumulated_ticks_without_burst` — чистая проверка пропуска накопленных тиков.
+- `runtime_stats_writer_keeps_one_write_in_flight` — при периоде 10 мс и записи 80 мс максимум одновременно активных записей = 1.
+- `runtime_stats_atomic_replace_keeps_json_readable_for_concurrent_reader` — 300 замен при параллельном чтении: JSON всегда парсится, временный файл не остаётся.
+- `runtime_stats_writer_shutdown_is_bounded_while_blocking_write_continues` — writer завершается <1 с при заблокированной записи; blocking-операция продолжает работать до явного освобождения.
+- `metrics_endpoint_serves_prometheus_text_and_returns_404_on_other_paths` — дополнен проверкой новых метрик записи статистики и возраста.
+- `deploy/test_doctor.py`: 25 OK, включая `doctor` со старым `ts_unix_ms` (код 1, пустые counters, `stats_stale_ms`, `media.error=stale_stats` без ожидания `--media`) и свежий файл.
+
+### Проверки
+- `cargo fmt --all -- --check`: ok; `cargo clippy --workspace --all-targets --locked -- -D warnings`: 0 предупреждений; `git diff --check`: ok.
+- `cargo test --workspace --locked`: 218 passed, 0 failed, 4 ignored (main 166/168 + chaos 5 + egress 1 + guard 4 + harness 11 + me-pool 12/13 + proto 19/20).
+- `python3 -m unittest test_doctor.py`: 25 OK; `python3 -m unittest discover -s deploy -p 'test_*.py'`: 90 тестов, 9 ошибок — только отсутствие `docker` локально.
+- `python3 scripts/check_repo_hygiene.py`: 0 нарушений; `python3 -m unittest discover -s scripts -p 'test_ci_scope.py'`: 2 OK.
+- Локальный бинарник с FIFO на tmp-файле: завершение по `SIGTERM` за 1014.9 мс, код 0, событие `runtime_stats_shutdown_timeout`.
+
+### Ограничения и откат
+- Локальные замеры на `current_thread` и temp/FIFO; влияние на реальном медленном диске/VPS требует отдельного стенда. Порог устаревания 5 с выбран с запасом к периоду 500 мс и задержке 2 с; при другом периоде/диске его стоит пересмотреть по журналу/метрикам.
+- Изменения затрагивают `main.rs`, `telemetry.rs`, `serve` не менялся (метрики рендерятся в существующем `/metrics`), `deploy/setup.py` и тесты; протокол и таймауты relay/egress не менялись.
+- Откат: отдельный revert PR 4а. Новые поля/метрики необязательны; старый `runtime-stats.json` без `ts_unix_ms` читается doctor как раньше, новые Prometheus-метрики additive.
