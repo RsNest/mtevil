@@ -153,7 +153,7 @@ jobs:
           push: false
           load: true
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}
 
       - name: Save image for parallel deploy suites
         if: needs.scope.outputs.deploy_matrix != '[]'
