@@ -23,6 +23,8 @@ pub(crate) fn detect_fd_used() -> Option<usize> {
     std::fs::read_dir("/proc/self/fd").ok().map(|rd| rd.count())
 }
 
+pub(crate) const METRICS_MAX_INFLIGHT_HANDLERS: usize = 8;
+
 pub(crate) fn spawn_metrics_server(
     listener: TcpListener,
     counters: Arc<telemetry::Counters>,
@@ -31,83 +33,141 @@ pub(crate) fn spawn_metrics_server(
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let permits = Arc::new(Semaphore::new(METRICS_MAX_INFLIGHT_HANDLERS));
+        let mut handlers: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
         loop {
-            let accepted = tokio::select! {
-                res = listener.accept() => res,
+            while handlers.try_join_next().is_some() {}
+            tokio::select! {
+                biased;
                 _ = &mut stop_rx => break,
-            };
-            let Ok((mut stream, _)) = accepted else {
-                continue;
-            };
-            let counters = counters.clone();
-            let breaker_source = breaker_source.clone();
-            tokio::spawn(async move {
-                let mut req_buf = [0u8; 1024];
-                let Ok(Ok(n)) = timeout(Duration::from_secs(2), stream.read(&mut req_buf)).await
-                else {
-                    return;
-                };
-                if n == 0 {
-                    return;
-                }
-                let first_line = std::str::from_utf8(&req_buf[..n])
-                    .unwrap_or("")
-                    .lines()
-                    .next()
-                    .unwrap_or("");
-                let mut parts = first_line.split_whitespace();
-                let method = parts.next().unwrap_or("");
-                let path = parts.next().unwrap_or("");
-                let resp = if method == "GET"
-                    && (path == "/metrics" || path.starts_with("/metrics?"))
-                {
-                    let breaker_states = breaker_source
-                        .as_ref()
-                        .map(|st| {
-                            EgressHealth::snapshot_breaker_states(
-                                &st.egress_health,
-                                &st.egress_upstreams,
+                res = listener.accept() => {
+                    let Ok((mut stream, _)) = res else {
+                        continue;
+                    };
+                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                        // Separate bounded handler pool: never consume worker session permits.
+                        let _ = stream.shutdown().await;
+                        continue;
+                    };
+                    let counters = counters.clone();
+                    let breaker_source = breaker_source.clone();
+                    handlers.spawn(async move {
+                        let _permit = permit;
+                        let mut req_buf = [0u8; 1024];
+                        let Ok(Ok(n)) =
+                            timeout(Duration::from_secs(2), stream.read(&mut req_buf)).await
+                        else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let first_line = std::str::from_utf8(&req_buf[..n])
+                            .unwrap_or("")
+                            .lines()
+                            .next()
+                            .unwrap_or("");
+                        let mut parts = first_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("");
+                        let resp = if method == "GET"
+                            && (path == "/metrics" || path.starts_with("/metrics?"))
+                        {
+                            let breaker_states = breaker_source
+                                .as_ref()
+                                .map(|st| {
+                                    EgressHealth::snapshot_breaker_states(
+                                        &st.egress_health,
+                                        &st.egress_upstreams,
+                                    )
+                                })
+                                .unwrap_or_default();
+                            let me_snap = breaker_source
+                                .as_ref()
+                                .and_then(|st| st.me.as_ref().map(|m| m.telemetry_snapshot()));
+                            let body = counters.render_prometheus_with_me(
+                                &breaker_states,
+                                detect_fd_used(),
+                                fd_limit,
+                                me_snap.as_ref(),
+                            );
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
                             )
-                        })
-                        .unwrap_or_default();
-                    let me_snap = breaker_source
-                        .as_ref()
-                        .and_then(|st| st.me.as_ref().map(|m| m.telemetry_snapshot()));
-                    let body = counters.render_prometheus_with_me(
-                        &breaker_states,
-                        detect_fd_used(),
-                        fd_limit,
-                        me_snap.as_ref(),
-                    );
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    )
-                } else {
-                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        .to_string()
-                };
-                let _ = timeout(Duration::from_secs(2), stream.write_all(resp.as_bytes())).await;
-                let _ = stream.shutdown().await;
-            });
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        };
+                        let _ =
+                            timeout(Duration::from_secs(2), stream.write_all(resp.as_bytes())).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            }
         }
+        handlers.abort_all();
+        while handlers.join_next().await.is_some() {}
     })
 }
 
+pub(crate) const MIN_EFFECTIVE_MAX_CONNECTIONS: usize = 16;
+pub(crate) const MIN_FD_RESERVE: usize = 128;
+
+/// Reserve FDs for background resources that are simultaneously possible for a config.
+/// Default plain proxy stays at the historical 128-FD reserve; larger explicit feature
+/// budgets (WS warm pool / ME pool / metrics handlers) raise it only when their sum
+/// exceeds 128.
+pub(crate) fn configured_fd_reserve(cfg: &crate::config::Config) -> usize {
+    let base = 16usize; // stdio, listeners, replay/alerts/stats files
+    let extra_connects = 32usize; // EXTRA_DIALS static semaphore
+    let ws_nodes = cfg.egress_upstreams.iter().filter(|e| e.is_ws()).count();
+    let ws_pool = if ws_nodes > 0 {
+        ws_nodes.saturating_mul(cfg.egress_ws_pool_size.saturating_add(1))
+    } else {
+        0
+    };
+    let me_pool = if cfg.me.enabled {
+        cfg.me.pool_size.saturating_mul(5)
+    } else {
+        0
+    };
+    let metrics = if cfg.metrics_listen.is_some() {
+        METRICS_MAX_INFLIGHT_HANDLERS.saturating_add(1)
+    } else {
+        0
+    };
+    base.saturating_add(extra_connects)
+        .saturating_add(ws_pool)
+        .saturating_add(me_pool)
+        .saturating_add(metrics)
+        .max(MIN_FD_RESERVE)
+}
+
+pub(crate) fn compute_effective_max_connections_with_reserve(
+    configured_max: usize,
+    rlimit_nofile: Option<usize>,
+    fd_reserve: usize,
+) -> Result<usize> {
+    let reserve = fd_reserve.max(MIN_FD_RESERVE);
+    let effective = match rlimit_nofile {
+        Some(nofile) => configured_max.min(nofile.saturating_sub(reserve) / 2),
+        None => configured_max,
+    };
+    ensure!(
+        effective >= MIN_EFFECTIVE_MAX_CONNECTIONS,
+        "effective max_connections ({effective}) is below minimum {MIN_EFFECTIVE_MAX_CONNECTIONS} (configured max_connections={configured_max}, rlimit_nofile={rlimit_nofile:?}, fd_reserve={reserve})"
+    );
+    Ok(effective)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn compute_effective_max_connections(
     configured_max: usize,
     rlimit_nofile: Option<usize>,
 ) -> Result<usize> {
-    let effective = match rlimit_nofile {
-        Some(nofile) => configured_max.min(nofile.saturating_sub(128) / 2),
-        None => configured_max,
-    };
-    ensure!(
-        effective >= 16,
-        "effective max_connections ({effective}) is below minimum 16 (configured max_connections={configured_max}, rlimit_nofile={rlimit_nofile:?})"
-    );
-    Ok(effective)
+    compute_effective_max_connections_with_reserve(configured_max, rlimit_nofile, MIN_FD_RESERVE)
 }
 
 pub(crate) trait Acceptor {

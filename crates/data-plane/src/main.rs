@@ -1334,8 +1334,11 @@ async fn async_main() -> Result<()> {
             return Ok(());
         }
         let rlimit_nofile = detect_rlimit_nofile();
-        let effective_max =
-            compute_effective_max_connections(config.max_connections, rlimit_nofile)?;
+        let effective_max = compute_effective_max_connections_with_reserve(
+            config.max_connections,
+            rlimit_nofile,
+            configured_fd_reserve(&config),
+        )?;
         let allow_from = config.parsed_egress_allow_from()?;
         let listener = bind_listener(config.listen, None)?;
         let local_addr = listener.local_addr()?;
@@ -1470,7 +1473,11 @@ async fn async_main() -> Result<()> {
         return Ok(());
     }
     let rlimit_nofile = detect_rlimit_nofile();
-    let effective_max = compute_effective_max_connections(config.max_connections, rlimit_nofile)?;
+    let effective_max = compute_effective_max_connections_with_reserve(
+        config.max_connections,
+        rlimit_nofile,
+        configured_fd_reserve(&config),
+    )?;
     let replay_ttl = Duration::from_secs(300);
     let (replay, replay_load_status) = match &config.replay_file {
         Some(path) => ReplayCache::load_with_status(path.clone(), 65536, replay_ttl),

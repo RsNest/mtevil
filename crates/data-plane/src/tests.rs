@@ -3226,6 +3226,36 @@ Max processes             128                  128                  processes
     // Configured < 16 -> fail-fast Err
     assert!(compute_effective_max_connections(15, Some(4096)).is_err());
     assert!(compute_effective_max_connections(15, None).is_err());
+    let plain: Config = serde_json::from_value(json!({
+        "secret_file": "secret", "sni": "example.com", "cover": "example.com:443",
+        "dc": ["2=149.154.167.51:443"]
+    }))?;
+    assert_eq!(configured_fd_reserve(&plain), MIN_FD_RESERVE);
+    assert_eq!(
+        compute_effective_max_connections_with_reserve(
+            256,
+            Some(160),
+            configured_fd_reserve(&plain)
+        )?,
+        16
+    );
+    let heavy: Config = serde_json::from_value(json!({
+        "role": "edge", "secret_file": "secret", "sni": "example.com",
+        "cover": "example.com:443",
+        "egress_upstreams": ["ws://a.example/ws/x", "ws://b.example/ws/y"],
+        "egress_ws_pool_size": 64,
+        "metrics_listen": "127.0.0.1:9108",
+        "me": {"enabled": true, "pool_size": 16}
+    }))?;
+    let reserve = configured_fd_reserve(&heavy);
+    assert!(reserve > MIN_FD_RESERVE, "reserve={reserve}");
+    assert_eq!(
+        compute_effective_max_connections_with_reserve(4096, Some(reserve + 200), reserve)?,
+        100
+    );
+    assert!(
+        compute_effective_max_connections_with_reserve(256, Some(reserve + 30), reserve).is_err()
+    );
     Ok(())
 }
 
@@ -4153,6 +4183,50 @@ async fn bench_t12_relay_loopback_throughput() -> Result<()> {
             mib_per_s
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn metrics_handlers_are_bounded_and_reaped_without_session_permits() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let counters = Arc::new(telemetry::Counters::default());
+    let srv = spawn_metrics_server(listener, counters, None, Some(4096), stop_rx);
+    let mut slow = Vec::new();
+    for _ in 0..METRICS_MAX_INFLIGHT_HANDLERS {
+        slow.push(TcpStream::connect(addr).await?);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Handler slots are occupied by slow clients; an extra request is closed immediately.
+    let mut extra = TcpStream::connect(addr).await?;
+    extra
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await?;
+    let mut buf = [0u8; 64];
+    let n = timeout(Duration::from_millis(300), extra.read(&mut buf)).await??;
+    assert_eq!(n, 0, "excess metrics handler must be rejected/closed");
+    drop(slow);
+    // After handlers finish/time out, normal metrics requests work again and tasks are reaped.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let mut probe = TcpStream::connect(addr).await?;
+        probe
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await?;
+        let mut resp = String::new();
+        if timeout(Duration::from_millis(500), probe.read_to_string(&mut resp))
+            .await
+            .is_ok_and(|r| r.is_ok())
+            && resp.starts_with("HTTP/1.1 200 OK")
+        {
+            break;
+        }
+        ensure!(Instant::now() < deadline, "metrics server did not recover");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let _ = stop_tx.send(());
+    timeout(Duration::from_secs(2), srv).await??;
     Ok(())
 }
 
