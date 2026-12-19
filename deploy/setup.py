@@ -1699,6 +1699,10 @@ def read_allowed_snis_from_volume(base: list[str]) -> list[str]:
         raw = read_volume_secret(base, "/var/lib/mtevil/allowed-sni.txt")
     except Exception:
         return []
+    return parse_allowed_snis(raw)
+
+
+def parse_allowed_snis(raw: str) -> list[str]:
     out: list[str] = []
     for tok in re.split(r"[\r\n,]+", raw):
         s = tok.strip().lower()
@@ -2134,7 +2138,7 @@ def prompt_masking_config(
     default_cover: str,
 ) -> tuple[str, str]:
     print("\n" + heading("Шаг 3. Маскировка (HTTPS-cover)"))
-    print("Подсказка: после настройки можно уточнить fake_tls_cert_bytes в config.json под размер цепочки сертификата выбранного домена.")
+    print("По умолчанию размер ответа калибруется автоматически. Задание fake_tls_cert_bytes отключает автокалибровку.")
     sni = ask_validated("Домен для HTTPS-маскировки (SNI)", validate_sni, default_sni)
     warn_if_sni_suspicious(sni)
     cover_default = default_cover if sni == default_sni else f"{sni}:443"
@@ -2152,7 +2156,7 @@ def prompt_sni_choice(default_sni: str = DEFAULT_SNI) -> str:
         mark = " [текущий]" if dom == default_sni else ""
         print(f"  {idx}. {dom:<14} — {desc}{mark}")
     print("  Или введите любой другой домен с поддержкой TLS 1.3 (без https:// и порта).")
-    print("  Подсказка: для лучшего сходства подбирайте fake_tls_cert_bytes под выбранный домен (см. docs/dpi-audit/REPORT.md).")
+    print("  Без явного fake_tls_cert_bytes размер ответа калибруется автоматически.")
     while True:
         raw = ask(f"Домен SNI (номер 1-{len(POPULAR_SNIS)} или имя домена)", default_sni).strip()
         chosen: str | None = None
@@ -3778,6 +3782,75 @@ def get_available_rollback_version(deploy_dir: Path, project: str) -> str:
     return f"{ver} (образ доступен локально)" if has_local else f"{ver} (локальный образ отсутствует)"
 
 
+def doctor_report(deploy_dir: Path) -> dict:
+    saved = load_existing_defaults(deploy_dir)
+    cfg = saved.get("config")
+    if not isinstance(cfg, dict) or not cfg or not (deploy_dir / "compose.yaml").is_file():
+        return {"error": "installation_missing"}
+    role = cfg.get("role", "direct")
+    if role not in ("direct", "edge", "egress"):
+        return {"error": "invalid_role"}
+    if role == "direct" and cfg.get("egress_upstreams"):
+        role = "edge"
+    base = compose_cmd(deploy_dir, str(saved.get("MTEVIL_PROJECT") or f"mtevil-{role}"))
+    svc = compose_service(base)
+    ps = run(base + ["ps", "-q", svc], check=False)
+    if ps.returncode:
+        return {"error": "compose_unavailable"}
+    if not ps.stdout.strip():
+        return {"error": "container_stopped"}
+
+    # Allowlist numbers only. Probe errors and raw container output can contain private details.
+    stats = read_container_runtime_stats(base, svc) or {}
+    fields = ("active_sessions", "completed_sessions", "failed_sessions",
+              "client_hello_incomplete_timeout", "client_hello_incomplete_close",
+              "inner_header_incomplete", "cover_dns_fail", "cover_rejected",
+              "dc_backup_started", "dc_backup_won", "egress_failover_total",
+              "downstream_retrans_segs", "upstream_retrans_segs", "uptime_ms")
+    report = {"role": role, "https": None, "certificate_days": None,
+              "counters": {k: stats[k] for k in fields if type(stats.get(k)) is int}}
+    bind = str(saved.get("MTEVIL_BIND") or "")
+    port = str(saved.get("MTEVIL_PORT") or "")
+    if role != "egress" and not cfg.get("proxy_protocol") and not saved.get("webproxy"):
+        if port.isdecimal() and 0 < int(port) <= 65535 and cfg.get("sni"):
+            host = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(bind, bind)
+            ok, _, days = probe_cover_status(host, int(port), str(cfg["sni"]), timeout_s=3)
+            report.update(https=ok, certificate_days=days)
+    report["telegram_dc2"] = verify_telegram_e2e(base, attempts=1)[0]
+    return report
+
+
+def run_doctor_command(deploy_dir: Path, as_json: bool) -> int:
+    try:
+        report = doctor_report(deploy_dir)
+    except (OSError, RuntimeError, ValueError):
+        report = {"error": "diagnostics_unavailable"}
+    if as_json:
+        print(json.dumps(report, sort_keys=True))
+    elif "error" in report:
+        print(err_text(f"Диагностика недоступна ({report['error']}). Проверьте каталог установки и Docker Compose."))
+    else:
+        print(heading(f"Диагностика mtevil ({report['role']})"))
+        for key, title in (("https", "Локальный HTTPS"), ("telegram_dc2", "Telegram DC 2 через прокси")):
+            print(f"  {title}: " + {True: "OK", False: "ошибка", None: "не проверено"}[report[key]])
+        days = report["certificate_days"]
+        if days is not None:
+            print(f"  До истечения сертификата: {days} дн.")
+        counters = report["counters"]
+        if not counters:
+            print("  Счётчики недоступны.")
+        else:
+            print("  Счётчики с запуска процесса")
+            for key, value in counters.items():
+                print(f"    {key}: {value}")
+        if counters.get("client_hello_incomplete_timeout") or counters.get("client_hello_incomplete_close"):
+            print("  Есть неполные ClientHello. Сравните подключение через Wi-Fi и мобильную сеть.")
+        if report["telegram_dc2"] is False:
+            print("  Проверьте доступность DC 2 и состояние выходного узла.")
+    return int("error" in report or report.get("https") is False or report.get("telegram_dc2") is False)
+
+
+
 def run_status_command(deploy_dir: Path) -> int:
     check_prerequisites()
     compose_file = deploy_dir / "compose.yaml"
@@ -4051,6 +4124,10 @@ def render_traffic_snapshot(
         f"  Ретрансмиссии TCP ({down_leg_name}): {format_retrans_count(down_retrans, retrans_ok)}",
         f"  Ретрансмиссии TCP ({up_leg_name}): {format_retrans_count(up_retrans, retrans_ok)}",
     ])
+    started, won = stats.get("dc_backup_started"), stats.get("dc_backup_won")
+    if role != "edge" and isinstance(started, int) and isinstance(won, int):
+        ratio = f"{won}/{started} ({won / started:.1%})" if started else "попыток не было"
+        lines.append(f"  Победы резервного адреса DC: {ratio}")
     return "\n".join(lines)
 
 
@@ -4108,6 +4185,9 @@ def run_traffic_command(deploy_dir: Path, *, live: bool = False, max_iterations:
         while True:
             now_wall = time.monotonic()
             stats = read_container_runtime_stats(base, svc)
+            if stats and prev_stats and stats.get("started_unix_ms") != prev_stats.get("started_unix_ms"):
+                prev_stats = None
+                prev_ts = None
             dt = (now_wall - prev_ts) if (prev_ts is not None and now_wall > prev_ts) else 1.0
 
             def delta_metric(key: str) -> float | None:
@@ -4364,7 +4444,50 @@ def run_link_command(
     return 0
 
 
+def snapshot_snis(base: list[str]) -> str | None:
+    # Docker failures must never be treated as an empty list.
+    path = "/var/lib/mtevil/allowed-sni.txt"
+    result = run(base + ["run", "--rm", "-T", "--no-deps", "--entrypoint", "/bin/sh",
+                         compose_service(base), "-c",
+                         f'if test -e {path}; then /bin/cat {path}; else printf "ABSENT!"; fi'])
+    return None if result.stdout == "ABSENT!" else result.stdout
+
+
+def replace_snis(base: list[str], text: str | None) -> None:
+    path = "/var/lib/mtevil/allowed-sni.txt"
+    command = (f"rm -f {path}" if text is None else
+               f'umask 077 && cat > {path}.tmp.$$ && mv -f {path}.tmp.$$ {path}')
+    run(base + ["run", "--rm", "-T", "--no-deps", "--entrypoint", "/bin/sh",
+                compose_write_service(base), "-c", command], input_text=text)
+
+
+def replace_config(path: Path, data: bytes) -> None:
+    # Keep the container's existing read permissions across the rename.
+    stat = path.stat()
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        name = Path(tmp.name)
+        try:
+            tmp.write(data)
+            tmp.flush()
+            if os.name == "posix":
+                os.fchown(tmp.fileno(), stat.st_uid, stat.st_gid)
+            os.chmod(name, stat.st_mode & 0o777)
+            tmp.close()
+            name.replace(path)
+        finally:
+            name.unlink(missing_ok=True)
+
+
 def run_sni_command(deploy_dir: Path, new_sni_arg: str | None = None) -> int:
+    if sys.platform.startswith("linux") and deploy_dir.is_dir():
+        import fcntl
+        with (deploy_dir / ".sni.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return change_sni(deploy_dir, new_sni_arg)
+    return change_sni(deploy_dir, new_sni_arg)
+
+
+def change_sni(deploy_dir: Path, new_sni_arg: str | None) -> int:
     check_prerequisites()
     compose_file = deploy_dir / "compose.yaml"
     env_file = deploy_dir / ".env"
@@ -4393,7 +4516,9 @@ def run_sni_command(deploy_dir: Path, new_sni_arg: str | None = None) -> int:
     else:
         new_sni = prompt_sni_choice(old_sni)
 
-    new_cover = f"{new_sni}:443"
+    old_cover = str(saved_cfg.get("cover") or "").strip()
+    custom = bool(old_cover and old_cover.lower() != f"{old_sni.lower()}:443")
+    new_cover = old_cover if custom else f"{new_sni}:443"
     project = str(saved.get("MTEVIL_PROJECT") or f"mtevil-{role}")
     base = compose_cmd(deploy_dir, project)
     svc = compose_service(base)
@@ -4406,32 +4531,46 @@ def run_sni_command(deploy_dir: Path, new_sni_arg: str | None = None) -> int:
         print(err_text(f"HTTPS-сайт для маскировки ({new_cover}, SNI {new_sni}) не прошёл проверку."), file=sys.stderr)
         if cover_out:
             print(f"Детали: {cover_out}", file=sys.stderr)
-        if not sys.stdin.isatty() or not ask_yes_no("Всё равно применить этот SNI?", default=False):
+        if custom or not sys.stdin.isatty() or not ask_yes_no("Всё равно применить этот SNI?", default=False):
             print("Отменено без изменений.")
             return 1
 
-    merged_snis = record_allowed_snis_in_volume(base, [new_sni, old_sni])
-    orig_cfg_text = cfg_file.read_text(encoding="utf-8")
-    new_cfg = dict(saved_cfg)
-    new_cfg["sni"] = new_sni
-    new_cfg["cover"] = new_cover
-    cfg_file.write_text(json.dumps(new_cfg, indent=2) + "\n", encoding="utf-8")
-
-    up_proc = run(base + ["up", "-d", "--no-build", "--force-recreate", svc], check=False)
-    if up_proc.returncode != 0:
-        cfg_file.write_text(orig_cfg_text, encoding="utf-8")
-        run(base + ["up", "-d", "--no-build", "--force-recreate", svc], check=False)
-        detail = (up_proc.stderr or up_proc.stdout or "").strip()
-        print(err_text(f"Не удалось перезапустить контейнер с новым SNI: {detail}"), file=sys.stderr)
+    try:
+        original = cfg_file.read_bytes()
+        if json.loads(original) != saved_cfg:
+            raise ValueError("config.json изменился во время проверки")
+        previous = snapshot_snis(base)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(err_text(f"Не удалось сохранить состояние перед сменой SNI: {exc}"), file=sys.stderr)
         return 1
 
+    merged_snis = list(dict.fromkeys([new_sni.lower(), old_sni.lower(), *parse_allowed_snis(previous or "")]))
+    new_cfg = dict(saved_cfg, sni=new_sni, cover=new_cover)
+    recreate = base + ["up", "-d", "--no-build", "--force-recreate", svc]
     try:
+        replace_snis(base, "\n".join(merged_snis) + "\n")
+        replace_config(cfg_file, (json.dumps(new_cfg, indent=2) + "\n").encode())
+        run(recreate)
         wait_healthy(base)
-    except TimeoutError:
-        print_failed_container_logs(base)
-        cfg_file.write_text(orig_cfg_text, encoding="utf-8")
-        run(base + ["up", "-d", "--no-build", "--force-recreate", svc], check=False)
-        print(err_text("Контейнер не перешёл в статус healthy; возвращён прежний SNI."), file=sys.stderr)
+    except (Exception, KeyboardInterrupt) as exc:
+        if isinstance(exc, TimeoutError):
+            print_failed_container_logs(base)
+        print(err_text(f"Смена SNI прервана ({exc}). Восстанавливаем прежние настройки."), file=sys.stderr)
+        errors = []
+        for label, restore in (
+            ("config.json", lambda: replace_config(cfg_file, original)),
+            ("allowed-sni.txt", lambda: replace_snis(base, previous)),
+            ("compose up", lambda: run(recreate)),
+            ("healthcheck", lambda: wait_healthy(base)),
+        ):
+            try:
+                restore()
+            except Exception as error:
+                errors.append(f"{label}: {error}")
+        if errors:
+            print(err_text("Откат не подтверждён: " + ", ".join(errors)), file=sys.stderr)
+        else:
+            print(ok_text("Восстановлены прежние настройки SNI. Контейнер исправен."), file=sys.stderr)
         return 1
 
     if os.environ.get("MTEVIL_SKIP_E2E_PROBE") != "1":
@@ -5349,6 +5488,7 @@ def main(argv: list[str] | None = None) -> int:
             "setup",
             "reconfigure",
             "status",
+            "doctor",
             "update",
             "rollback",
             "traffic",
@@ -5361,7 +5501,7 @@ def main(argv: list[str] | None = None) -> int:
             "tuning",
         ),
         default="wizard",
-        help="Action to perform: wizard (default), setup, status, update, rollback, traffic, link, sni, user, adtag, egress, tuning",
+        help="Action to perform: wizard (default), setup, status, doctor, update, rollback, traffic, link, sni, user, adtag, egress, tuning",
     )
     parser.add_argument("extra", nargs="*", help=argparse.SUPPRESS)
     parser.add_argument("--dir", type=Path, default=None, help="Target deployment directory (default: deploy/wizard)")
@@ -5434,6 +5574,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", type=str, default=None, help="Target release version override for update")
     parser.add_argument("--prerelease", action="store_true", help="Allow selecting alpha/beta/rc prereleases in update")
     parser.add_argument("--reexec", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--json", action="store_true", help="Print doctor report as JSON")
     parser.add_argument("--live", action="store_true", help="Refresh traffic statistics every second")
     parser.add_argument("--iterations", type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--sni", type=str, default=None, help="Custom SNI domain for link generation")
@@ -5459,8 +5600,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     repo_root = Path(__file__).resolve().parent.parent
-    if args.command in ("status", "update", "rollback", "traffic", "traf", "link", "sni", "user", "adtag", "egress", "tuning"):
+    if args.command in ("status", "doctor", "update", "rollback", "traffic", "traf", "link", "sni", "user", "adtag", "egress", "tuning"):
         deploy_dir = (args.dir or default_deploy_dir(repo_root)).resolve()
+        if args.command == "doctor":
+            return run_doctor_command(deploy_dir, args.json)
         if args.command == "status":
             return run_status_command(deploy_dir)
         if args.command == "update":

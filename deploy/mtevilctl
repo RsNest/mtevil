@@ -33,6 +33,7 @@ print_help() {
 Управление установкой mtevil (mtevilctl)
 
 Команды:
+  mtevilctl doctor [--json]   Проверить HTTPS, Telegram DC 2 и счётчики соединений
   mtevilctl status            Показать текущую версию, роль, SNI, состояние контейнера, время работы и версию для отката
   mtevilctl link              Показать текущую ссылку для подключения в Telegram (--sni <домен>, --user <имя>, --all, --webproxy)
   mtevilctl sni [домен]       Сменить основной домен маскировки (SNI) с сохранением работы прежних ссылок
@@ -89,7 +90,7 @@ case "$CMD" in
     print_help
     exit 1
     ;;
-  status|update|rollback|traffic|traf|link|sni|user|adtag|egress|tuning|setup|reconfigure)
+  status|doctor|update|rollback|traffic|traf|link|sni|user|adtag|egress|tuning|setup|reconfigure)
     shift
     for arg in "$@"; do
       if [[ "$arg" == "-h" || "$arg" == "--help" ]]; then

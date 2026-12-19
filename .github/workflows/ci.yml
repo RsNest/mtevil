@@ -5,6 +5,7 @@ on:
     branches:
       - main
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,7 +15,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  scope:
+    name: Repository checks and CI scope
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.paths.outputs.rust }}
+      docker: ${{ steps.paths.outputs.docker }}
+      security: ${{ steps.paths.outputs.security }}
+      fuzz: ${{ steps.paths.outputs.fuzz }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: python3 scripts/check_repo_hygiene.py
+      - run: python3 -m unittest discover -s scripts -p 'test_ci_scope.py'
+      - id: paths
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 scripts/ci_scope.py | tee -a "$GITHUB_OUTPUT"
+        shell: bash
+
   check:
+    needs: scope
+    if: needs.scope.outputs.rust == 'true'
     name: Format, Clippy, Tests
     runs-on: ubuntu-latest
     steps:
@@ -29,9 +52,6 @@ jobs:
       - name: Cargo cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Check repository hygiene (no real IPs/domains/ASNs)
-        run: python3 scripts/check_repo_hygiene.py
-
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -41,10 +61,9 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
-      - name: Run deploy setup unit tests
-        run: MTEVIL_REQUIRE_ALL_TESTS=0 python3 deploy/run_tests.py
-
   security:
+    needs: scope
+    if: needs.scope.outputs.security == 'true'
     name: Cargo Deny & Audit
     runs-on: ubuntu-latest
     steps:
@@ -62,6 +81,8 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
   fuzz:
+    needs: scope
+    if: needs.scope.outputs.fuzz == 'true'
     name: Fuzz Smoke (60s per target)
     runs-on: ubuntu-latest
     steps:
@@ -70,6 +91,11 @@ jobs:
 
       - name: Install Rust nightly
         uses: dtolnay/rust-toolchain@nightly
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz -> target
+          key: fuzz
 
       - name: Install cargo-fuzz
         uses: taiki-e/install-action@v2
@@ -94,6 +120,8 @@ jobs:
           ' fuzz
 
   docker:
+    needs: scope
+    if: needs.scope.outputs.docker == 'true'
     name: Docker Build & Deploy Tests
     runs-on: ubuntu-latest
     steps:
@@ -120,3 +148,26 @@ jobs:
           MTEVIL_TEST_IMAGE: mtevil:ci
           MTEVIL_REQUIRE_ALL_TESTS: "1"
         run: python3 deploy/run_tests.py
+
+  required:
+    name: CI result
+    needs: [scope, check, security, fuzz, docker]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all selected jobs passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          jobs = json.loads(os.environ["NEEDS"])
+          if jobs["scope"]["result"] != "success":
+              raise SystemExit("CI scope failed")
+          for job in ("check", "docker", "security", "fuzz"):
+              key = "rust" if job == "check" else job
+              selected = jobs["scope"]["outputs"].get(key)
+              expected = {"true": "success", "false": "skipped"}.get(selected)
+              if jobs[job]["result"] != expected:
+                  raise SystemExit(f"{job} did not finish as expected")
+          PY
