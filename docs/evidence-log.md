@@ -1333,3 +1333,40 @@ wire-точность. Перебор высоких портов сгорает
 - На путях ME/MTV4 детальные `media_*` отсутствуют по дизайну; отчёт показывает это явно. Четыре состояния на этих путях различимы по общим счётчикам/ошибкам и проверены тестами, но не по `media_read_gap_ms`/`media_slow_write_ms`.
 - Пороги 2 с и 64 КиБ не изменялись; для их пересмотра нужен отдельный замер на стенде (`docs/media-check.md`).
 - Откат: изменения PR 2 независимы от новых необязательных полей отчёта. Старый `deploy/setup.py` игнорирует `media_completed_*`, `media.aggregate` и `me` в JSON (белый список полей), а новый код читает старый JSON без этих полей; откат Rust и Python можно выполнить одним revert PR 2 без миграции данных/конфигурации.
+
+
+## 2026-12-19 · PR 3: одинаковый класс таймаута ACK на новом и прогретом WebSocket
+
+Метод: локальный Rust workspace (`rustc`/`cargo` 1.100.0), локальный mock WS-egress на loopback (`WsStream` + HTTP Upgrade), реальное локальное время для коротких дедлайнов; сеть, Docker и реальный Telegram не использовались. База: свежий `main` после PR 2 (`a3b11fd`), ветка `fix/ws-ack-timeout-classification`.
+
+### Воспроизведение до исправления
+- `inv10_f23_ws_ack_timeout_after_preface_is_dc_level_for_empty_and_filled_pool`: FAILED на заполненном WS-пуле: `filled=true: ACK timeout after preface must be DcAckTimeout, got Node`. В `connect.rs::dial_egress_candidate` прогретая ветка выставляла `preface_written` и `upstream_tx_bytes` только после успешного `read_exact` ACK; при таймауте после успешного `write_all` флаг оставался `false`, ошибка становилась `EgressAttemptErr::Node` (`egress_connect_timeout`). Для пустого пула свежая ветка уже давала `DcAckTimeout`.
+- `inv10_f23_ws_warm_ack_timeouts_escalate_on_two_distinct_dcs`: FAILED на первом же DC: `DC 2: expected DcAckTimeout`. Из-за класса `Node` первый же таймаут прогретого сокета переводил весь узел в cooldown вместо DC-уровневого окна и эскалации после двух разных DC.
+- `inv10_f23_ws_stale_warm_socket_resets_stage_and_keeps_single_budget`: FAILED: `left: 0, right: 88` — успешная отправка preface в прогретый сокет не учитывалась в `upstream_tx_bytes` до получения ACK, хотя байты уже были записаны в сокет.
+- `inv10_f23_ws_stale_warm_retry_does_not_duplicate_client_data`: FAILED: `left: 88, right: 176` — тот же пропуск счётчика отправки на устаревшем прогретом сокете перед повторным подключением.
+- Существовавшие `inv10_f23_ack_timeout_after_preface_is_dc_level_while_connect_timeout_is_node_level`, `inv10_f23_hung_egress_ack_timeout_escalation_and_isolated_dc_isolation` и `ws_egress_e2e_path_guard_warm_pool_stale_retry_and_failover` проходили до и после исправления, но не покрывали таймаут ACK на прогретом WS-сокете.
+
+### Изменения
+- В `connect.rs::dial_egress_candidate` прогретая WS-ветка теперь сразу после успешного `write_all(&preface)` отмечает `preface_written=true` и увеличивает `upstream_tx_bytes` — до чтения ACK, как и свежая ветка. `upstream_rx_bytes` по-прежнему учитывается только после фактически прочитанного байта ACK.
+- При ошибке устаревшего прогретого сокета перед переходом к свежему подключению сбрасывается `preface_written=false`; это не позволяет ошибке/зависанию нового соединения до записи preface унаследовать класс `DcAckTimeout`. Внешний `timeout(per_try, ...)` остался один на обе попытки, таймер не перезапускается.
+- `egress_health.rs`, пороги эскалации (2 разных DC / 3 подряд за 10 с без успеха), `cooldown`, hedge и число попыток не менялись. После фиксации маршрута клиентские данные не повторяются: повторяется только handshake-preface при переходе со старого сокета.
+- Добавлен только `#[cfg(test)]` helper `WsWarmPool::push_warm_for_test` в `ws_egress.rs` для детерминированного заполнения пула в тестах.
+
+### Новые тесты (F-23/F-33, INV-03/05; `dial_egress_candidate` / `egress_health.rs`)
+- `inv10_f23_ws_ack_timeout_after_preface_is_dc_level_for_empty_and_filled_pool`: один WS-узел, DC 2 принимает preface и задерживает ACK дольше дедлайна, DC 4 отвечает `ACK_OK`; проверены пустой и заполненный (2 прогретых сокета) пул. Оба дают `EgressAttemptErr::DcAckTimeout`, `upstream_tx_bytes=88`, `upstream_rx_bytes=0`, cooldown только `(узел 0, DC 2)`, `node_down` не сигналится, в окне эскалации 1 запись; затем DC 4 успешно подключается через тот же узел и получает ACK.
+- `inv10_f23_ws_warm_ack_timeouts_escalate_on_two_distinct_dcs`: два разных DC на прогретых сокетах дают `DcAckTimeout`; после второго срабатывает действующая эскалация `failures=1`, узел в cooldown, `node_down` сигналится.
+- `inv10_f23_ws_stale_warm_socket_resets_stage_and_keeps_single_budget`: устаревший сокет пишет preface, через 250 мс закрывается, новое WS-подключение зависает до ответа на Upgrade при `per_try=500 мс`; итог — `Node` (отказ до записи нового preface), общий бюджет ~500 мс, а не 750 мс, `upstream_tx_bytes=88`, `upstream_rx_bytes=0`, узел в cooldown и `node_down`.
+- `inv10_f23_ws_stale_warm_then_fresh_ack_hang_is_dc_ack_timeout`: после устаревшего сокета новый пишет preface и зависает на ACK — класс `DcAckTimeout`, `upstream_tx_bytes=176` (оба успешных `write_all`), `upstream_rx_bytes=0`, 2 preface, только DC-уровневый cooldown.
+- `inv10_f23_ws_ack_errors_and_mtv4_rejection_match_warm_and_fresh`: для прогретого и свежего сокета — отрицательный ACK (`EGRESS_ACK_ERR`) даёт `Dc` и cooldown только DC; неверный байт `0x7f` — `Node` и cooldown узла; отказ MTV4 (`ACK_ERR`) — `Mtv4Unsupported`, только `mtv4_cooldown`, `EgressHealth` не меняется; закрытие до ответа на Upgrade — `Node`, `upstream_tx_bytes=0`, `upstream_rx_bytes=0`.
+- `inv10_f23_ws_stale_warm_retry_does_not_duplicate_client_data`: после устаревшего сокета свежее соединение получает ACK, клиентский payload записывается один раз и фиксируется mock-сервером ровно один раз; повторяется только preface.
+
+### Проверки
+- `cargo fmt --all -- --check`: ok; `cargo clippy --workspace --all-targets --locked -- -D warnings`: 0 предупреждений; `git diff --check`: ok.
+- `cargo test --workspace --locked`: 211 passed, 0 failed, 4 ignored (main 159/161 + chaos 5 + egress 1 + guard 4 + harness 11 + me-pool 12/13 + proto 19/20).
+- Целевые приёмочные тесты: все три (`inv10_f23_ack_timeout_after_preface_is_dc_level_while_connect_timeout_is_node_level`, `inv10_f23_hung_egress_ack_timeout_escalation_and_isolated_dc_isolation`, `ws_egress_e2e_path_guard_warm_pool_stale_retry_and_failover`) и все 6 новых `inv10_f23_ws_*` — passed.
+- `python3 scripts/check_repo_hygiene.py`: 0 нарушений; `python3 -m unittest discover -s scripts -p 'test_ci_scope.py'`: 2 OK.
+
+### Ограничения и откат
+- Проверка локальная (loopback WS mock); реальный TLS/WSS, внешняя сеть, Docker и реальный Telegram не запускались. Изменение общее для `ws://` и `wss://` (обе проходят через `dial_ws_endpoint`/`WsStream`), но TLS-путь отдельно на стенде не измерялся.
+- Масштаб влияния на живом трафике неизвестен; прототип не меняет таймауты, hedge, cooldown и правила эскалации.
+- Откат: один revert PR 3; изменения только в выборе класса ошибки/счётчиках прогретого handshake и тестах, конфигурация и протокол не меняются.

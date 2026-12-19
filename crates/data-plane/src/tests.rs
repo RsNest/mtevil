@@ -4646,6 +4646,637 @@ async fn inv10_f23_signaled_down_does_not_cascade_failures_or_inflate_cooldown()
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MockWsPreface {
+    magic: [u8; 4],
+    dc: i16,
+    len: usize,
+}
+
+#[derive(Clone)]
+enum MockWsBehavior {
+    Ack(u8),
+    DelayClose(Duration),
+    HoldNoAck,
+    HangUpgrade(Duration),
+    CloseUpgrade,
+    AckAndCapture(Arc<std::sync::Mutex<Vec<Vec<u8>>>>),
+}
+
+struct MockWsServer {
+    addr: SocketAddr,
+    prefaces: Arc<std::sync::Mutex<Vec<MockWsPreface>>>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for MockWsServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn spawn_mock_ws_server(behaviors: Vec<MockWsBehavior>) -> Result<MockWsServer> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let prefaces = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+        behaviors,
+    )));
+    let p_srv = prefaces.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let behavior = queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+                .unwrap_or(MockWsBehavior::HoldNoAck);
+            let p_conn = p_srv.clone();
+            tokio::spawn(async move {
+                if let MockWsBehavior::HangUpgrade(delay) = &behavior {
+                    tokio::time::sleep(*delay).await;
+                    return;
+                }
+                if matches!(behavior, MockWsBehavior::CloseUpgrade) {
+                    return;
+                }
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 1024];
+                let parsed = loop {
+                    match wire::parse_ws_upgrade_request(&raw, true) {
+                        Ok(Some(parsed)) => break parsed,
+                        Ok(None) => {}
+                        Err(_) => return,
+                    }
+                    if raw.len() > 16 * 1024 {
+                        return;
+                    }
+                    match tcp.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    }
+                };
+                let Some(key) = parsed.ws_key else {
+                    return;
+                };
+                let accept = crate::ws_egress::compute_ws_accept(&key);
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                if tcp.write_all(resp.as_bytes()).await.is_err() || tcp.flush().await.is_err() {
+                    return;
+                }
+                let trailing = raw[parsed.hdr_end..].to_vec();
+                let mut ws = crate::ws_egress::WsStream::new(tcp, false, trailing);
+                let mut magic = [0u8; 4];
+                if ws.read_exact(&mut magic).await.is_err() {
+                    return;
+                }
+                let total_len = if magic == wire::EGRESS_MAGIC_V2 {
+                    wire::EGRESS_PREFACE_V2_LEN
+                } else if magic == wire::EGRESS_MAGIC_V3 {
+                    wire::EGRESS_PREFACE_V3_LEN
+                } else if magic == wire::EGRESS_MAGIC_V4 {
+                    wire::EGRESS_PREFACE_V4_LEN
+                } else {
+                    return;
+                };
+                let mut rest = vec![0u8; total_len - 4];
+                if ws.read_exact(&mut rest).await.is_err() {
+                    return;
+                }
+                let dc = if magic == wire::EGRESS_MAGIC_V4 {
+                    i16::from_be_bytes([rest[0], rest[1]])
+                } else {
+                    i16::from_le_bytes([rest[0], rest[1]])
+                };
+                p_conn
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(MockWsPreface {
+                        magic,
+                        dc,
+                        len: total_len,
+                    });
+                match behavior {
+                    MockWsBehavior::Ack(byte) => {
+                        if ws.write_all(&[byte]).await.is_err() {
+                            return;
+                        }
+                        let _ = ws.flush().await;
+                        let mut tmp = [0u8; 1];
+                        let _ = timeout(Duration::from_millis(100), ws.read(&mut tmp)).await;
+                    }
+                    MockWsBehavior::DelayClose(delay) => {
+                        tokio::time::sleep(delay).await;
+                    }
+                    MockWsBehavior::HoldNoAck => {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    MockWsBehavior::AckAndCapture(captured) => {
+                        if ws.write_all(&[EGRESS_ACK_OK]).await.is_err() {
+                            return;
+                        }
+                        let _ = ws.flush().await;
+                        let mut buf = [0u8; 1024];
+                        if let Ok(Ok(n)) =
+                            timeout(Duration::from_millis(500), ws.read(&mut buf)).await
+                        {
+                            if n > 0 {
+                                captured
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push(buf[..n].to_vec());
+                            }
+                        }
+                    }
+                    MockWsBehavior::HangUpgrade(_) | MockWsBehavior::CloseUpgrade => {}
+                }
+            });
+        }
+    });
+    Ok(MockWsServer {
+        addr,
+        prefaces,
+        task,
+    })
+}
+
+async fn mock_ws_state(server: &MockWsServer, warm_count: usize) -> Result<Arc<State>> {
+    let endpoint: EgressEndpoint = format!("ws://{}/ws/check", server.addr).parse()?;
+    let EgressEndpoint::Ws(ws_endpoint) = &endpoint else {
+        bail!("expected WS endpoint");
+    };
+    let pool = Arc::new(crate::ws_egress::WsWarmPool::new(
+        std::slice::from_ref(&endpoint),
+        0,
+        None,
+    )?);
+    for _ in 0..warm_count {
+        let warm = crate::ws_egress::dial_ws_endpoint(ws_endpoint, None).await?;
+        if !pool.push_warm_for_test(0, warm) {
+            bail!("failed to inject warm WS stream");
+        }
+    }
+    let mut state = state("127.0.0.1:1".parse()?, "127.0.0.1:1".parse()?);
+    let sm = Arc::get_mut(&mut state).context("unique state")?;
+    sm.egress_upstreams = vec![endpoint];
+    sm.ws_pool = Some(pool);
+    sm.egress_strategy = EgressStrategy::Ordered;
+    sm.egress_health = std::sync::Mutex::new(EgressHealth::new(1));
+    sm.egress_cooldown = Duration::from_secs(10);
+    sm.egress_cooldown_max = Duration::from_secs(60);
+    sm.egress_use_mtv3 = false;
+    sm.egress_hedge_ms = 0;
+    sm.mtv4_cooldown = std::sync::Mutex::new(vec![None]);
+    Ok(state)
+}
+
+#[tokio::test]
+async fn inv10_f23_ws_ack_timeout_after_preface_is_dc_level_for_empty_and_filled_pool() -> Result<()>
+{
+    use std::sync::atomic::Ordering::Relaxed;
+    for filled in [false, true] {
+        let server = spawn_mock_ws_server(vec![
+            MockWsBehavior::HoldNoAck,
+            MockWsBehavior::Ack(EGRESS_ACK_OK),
+        ])
+        .await?;
+        let warm_count = usize::from(filled) * 2;
+        let st = mock_ws_state(&server, warm_count).await?;
+        let notifier = EgressHealth::node_down_notifier(&st.egress_health, 0);
+        let node_down = notifier.notified();
+        tokio::pin!(node_down);
+        node_down.as_mut().enable();
+        let per_try = Duration::from_millis(150);
+        let claim =
+            EgressHealth::try_claim(&st.egress_health, 0, 2, Instant::now()).context("claim")?;
+        let started = Instant::now();
+        let Err(err) = dial_egress_candidate(
+            &st,
+            0,
+            2,
+            2,
+            connect::EgressDialMode::DirectStream(&[0x11; 64]),
+            per_try,
+        )
+        .await
+        else {
+            bail!("filled={filled}: DC 2 must time out waiting for ACK");
+        };
+        assert!(
+            matches!(err, EgressAttemptErr::DcAckTimeout(_)),
+            "filled={filled}: ACK timeout after preface must be DcAckTimeout, got {}",
+            match &err {
+                EgressAttemptErr::Node(_) => "Node",
+                EgressAttemptErr::Dc(_) => "Dc",
+                EgressAttemptErr::DcAckTimeout(_) => "DcAckTimeout",
+                EgressAttemptErr::SignaledDown(_) => "SignaledDown",
+                EgressAttemptErr::Mtv4Unsupported(_) => "Mtv4Unsupported",
+            }
+        );
+        let elapsed = started.elapsed();
+        assert!(elapsed >= per_try, "filled={filled}: elapsed={elapsed:?}");
+        assert!(
+            elapsed < per_try + Duration::from_millis(400),
+            "filled={filled}: elapsed={elapsed:?}"
+        );
+        assert_eq!(st.counters.upstream_tx_bytes.load(Relaxed), 88);
+        assert_eq!(st.counters.upstream_rx_bytes.load(Relaxed), 0);
+        let _ = finalize_egress_error(&st, 0, claim, err);
+        {
+            let h = st.egress_health.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                h.nodes[0].until.is_none(),
+                "filled={filled}: single ACK timeout must not cool whole node"
+            );
+            assert!(
+                h.dc_slots.get(&(0, 2)).and_then(|s| s.until).is_some(),
+                "filled={filled}: (node 0, DC 2) must be in cooldown"
+            );
+            assert_eq!(h.node_ack_timeouts[0].entries.len(), 1);
+        }
+        assert!(
+            timeout(Duration::from_millis(30), &mut node_down)
+                .await
+                .is_err(),
+            "filled={filled}: node_down must not be signaled on single DC timeout"
+        );
+
+        let (stream, route) = connect_upstream(&st, 4, &[0x22; 64])
+            .await
+            .with_context(|| format!("filled={filled}: DC 4 must answer on same node"))?;
+        assert_eq!(route, "egress");
+        drop(stream);
+        assert_eq!(st.counters.upstream_tx_bytes.load(Relaxed), 176);
+        assert_eq!(st.counters.upstream_rx_bytes.load(Relaxed), 1);
+        let prefaces = server.prefaces.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(prefaces.len(), 2, "filled={filled}");
+        assert_eq!(prefaces[0].dc, 2, "filled={filled}");
+        assert_eq!(prefaces[1].dc, 4, "filled={filled}");
+        for preface in prefaces.iter() {
+            assert_eq!(preface.magic, wire::EGRESS_MAGIC_V2, "filled={filled}");
+            assert_eq!(preface.len, wire::EGRESS_PREFACE_V2_LEN, "filled={filled}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inv10_f23_ws_stale_warm_socket_resets_stage_and_keeps_single_budget() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let server = spawn_mock_ws_server(vec![
+        MockWsBehavior::DelayClose(Duration::from_millis(250)),
+        MockWsBehavior::HangUpgrade(Duration::from_secs(2)),
+    ])
+    .await?;
+    let st = mock_ws_state(&server, 1).await?;
+    let notifier = EgressHealth::node_down_notifier(&st.egress_health, 0);
+    let node_down = notifier.notified();
+    tokio::pin!(node_down);
+    node_down.as_mut().enable();
+    let per_try = Duration::from_millis(500);
+    let claim =
+        EgressHealth::try_claim(&st.egress_health, 0, 2, Instant::now()).context("claim")?;
+    let started = Instant::now();
+    let Err(err) = dial_egress_candidate(
+        &st,
+        0,
+        2,
+        2,
+        connect::EgressDialMode::DirectStream(&[0x33; 64]),
+        per_try,
+    )
+    .await
+    else {
+        bail!("stale warm fallback with hung upgrade must time out");
+    };
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(err, EgressAttemptErr::Node(_)),
+        "fresh connection that hangs before preface write must be Node-level, got {}",
+        match &err {
+            EgressAttemptErr::Node(_) => "Node",
+            EgressAttemptErr::Dc(_) => "Dc",
+            EgressAttemptErr::DcAckTimeout(_) => "DcAckTimeout",
+            EgressAttemptErr::SignaledDown(_) => "SignaledDown",
+            EgressAttemptErr::Mtv4Unsupported(_) => "Mtv4Unsupported",
+        }
+    );
+    assert!(
+        elapsed >= per_try - Duration::from_millis(40),
+        "elapsed={elapsed:?}"
+    );
+    assert!(
+        elapsed < per_try + Duration::from_millis(180),
+        "warm attempt and fresh connection must share one budget, elapsed={elapsed:?}"
+    );
+    assert_eq!(st.counters.upstream_tx_bytes.load(Relaxed), 88);
+    assert_eq!(st.counters.upstream_rx_bytes.load(Relaxed), 0);
+    assert_eq!(
+        server
+            .prefaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len(),
+        1,
+        "hung fresh upgrade must not write a preface"
+    );
+    let _ = finalize_egress_error(&st, 0, claim, err);
+    {
+        let h = st.egress_health.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(h.nodes[0].until.is_some());
+    }
+    timeout(Duration::from_millis(50), &mut node_down)
+        .await
+        .context("node_down must be signaled on pre-write failure")?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn inv10_f23_ws_stale_warm_then_fresh_ack_hang_is_dc_ack_timeout() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let server = spawn_mock_ws_server(vec![
+        MockWsBehavior::DelayClose(Duration::from_millis(30)),
+        MockWsBehavior::HoldNoAck,
+    ])
+    .await?;
+    let st = mock_ws_state(&server, 1).await?;
+    let claim =
+        EgressHealth::try_claim(&st.egress_health, 0, 2, Instant::now()).context("claim")?;
+    let per_try = Duration::from_millis(500);
+    let started = Instant::now();
+    let Err(err) = dial_egress_candidate(
+        &st,
+        0,
+        2,
+        2,
+        connect::EgressDialMode::DirectStream(&[0x99; 64]),
+        per_try,
+    )
+    .await
+    else {
+        bail!("fresh connection after stale warm socket must time out waiting for ACK");
+    };
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(err, EgressAttemptErr::DcAckTimeout(_)),
+        "fresh ACK hang after stale warm socket must be DcAckTimeout"
+    );
+    assert!(
+        elapsed >= per_try - Duration::from_millis(40),
+        "elapsed={elapsed:?}"
+    );
+    assert!(
+        elapsed < per_try + Duration::from_millis(180),
+        "stale warm attempt and fresh ACK wait must share one budget, elapsed={elapsed:?}"
+    );
+    assert_eq!(st.counters.upstream_tx_bytes.load(Relaxed), 176);
+    assert_eq!(st.counters.upstream_rx_bytes.load(Relaxed), 0);
+    assert_eq!(
+        server
+            .prefaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len(),
+        2
+    );
+    let _ = finalize_egress_error(&st, 0, claim, err);
+    let h = st.egress_health.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(h.nodes[0].until.is_none());
+    assert!(h.dc_slots.get(&(0, 2)).and_then(|s| s.until).is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn inv10_f23_ws_ack_errors_and_mtv4_rejection_match_warm_and_fresh() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    for warm in [false, true] {
+        let warm_count = usize::from(warm);
+        // Negative ACK -> DC-level for MTV2, both warm and fresh.
+        let server = spawn_mock_ws_server(vec![MockWsBehavior::Ack(EGRESS_ACK_ERR)]).await?;
+        let st = mock_ws_state(&server, warm_count).await?;
+        let claim =
+            EgressHealth::try_claim(&st.egress_health, 0, 2, Instant::now()).context("claim")?;
+        let Err(err) = dial_egress_candidate(
+            &st,
+            0,
+            2,
+            2,
+            connect::EgressDialMode::DirectStream(&[0x44; 64]),
+            Duration::from_secs(1),
+        )
+        .await
+        else {
+            bail!("warm={warm}: negative ACK must fail");
+        };
+        assert!(
+            matches!(err, EgressAttemptErr::Dc(_)),
+            "warm={warm}: negative ACK must be Dc-level"
+        );
+        assert_eq!(st.counters.upstream_tx_bytes.load(Relaxed), 88);
+        assert_eq!(st.counters.upstream_rx_bytes.load(Relaxed), 1);
+        let _ = finalize_egress_error(&st, 0, claim, err);
+        {
+            let h = st.egress_health.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(h.nodes[0].until.is_none(), "warm={warm}");
+            assert!(h.dc_slots.get(&(0, 2)).and_then(|s| s.until).is_some());
+        }
+
+        // Invalid ACK byte -> Node-level, both warm and fresh.
+        let server = spawn_mock_ws_server(vec![MockWsBehavior::Ack(0x7f)]).await?;
+        let st = mock_ws_state(&server, warm_count).await?;
+        let claim =
+            EgressHealth::try_claim(&st.egress_health, 0, 2, Instant::now()).context("claim")?;
+        let Err(err) = dial_egress_candidate(
+            &st,
+            0,
+            2,
+            2,
+            connect::EgressDialMode::DirectStream(&[0x55; 64]),
+            Duration::from_secs(1),
+        )
+        .await
+        else {
+            bail!("warm={warm}: invalid ACK must fail");
+        };
+        assert!(
+            matches!(err, EgressAttemptErr::Node(_)),
+            "warm={warm}: invalid ACK byte must be Node-level"
+        );
+        assert_eq!(st.counters.upstream_tx_bytes.load(Relaxed), 88);
+        assert_eq!(st.counters.upstream_rx_bytes.load(Relaxed), 1);
+        let _ = finalize_egress_error(&st, 0, claim, err);
+        {
+            let h = st.egress_health.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(h.nodes[0].until.is_some(), "warm={warm}");
+        }
+
+        // MTV4 rejection (negative ACK) -> separate protocol cooldown only.
+        let server = spawn_mock_ws_server(vec![MockWsBehavior::Ack(EGRESS_ACK_ERR)]).await?;
+        let st = mock_ws_state(&server, warm_count).await?;
+        let claim =
+            EgressHealth::try_claim(&st.egress_health, 0, 2, Instant::now()).context("claim")?;
+        let Err(err) = dial_egress_candidate(
+            &st,
+            0,
+            2,
+            2,
+            connect::EgressDialMode::FramedMe {
+                proto: wire::ClientProtoKind::Intermediate,
+                client_addr: None,
+            },
+            Duration::from_secs(1),
+        )
+        .await
+        else {
+            bail!("warm={warm}: MTV4 rejection must fail");
+        };
+        assert!(
+            matches!(err, EgressAttemptErr::Mtv4Unsupported(_)),
+            "warm={warm}: MTV4 negative ACK must be Mtv4Unsupported"
+        );
+        assert_eq!(st.counters.upstream_tx_bytes.load(Relaxed), 70);
+        assert_eq!(st.counters.upstream_rx_bytes.load(Relaxed), 1);
+        let _ = finalize_egress_error(&st, 0, claim, err);
+        {
+            let h = st.egress_health.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(h.nodes[0].until.is_none(), "warm={warm}");
+            assert!(h.nodes[0].failures == 0, "warm={warm}");
+            assert!(h.dc_slots.is_empty(), "warm={warm}");
+            assert!(!h.node_failed[0], "warm={warm}");
+        }
+        {
+            let cooldown = st.mtv4_cooldown.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                cooldown[0].is_some(),
+                "warm={warm}: mtv4_cooldown must be set"
+            );
+        }
+
+        // Failure before preface write (upgrade closed) -> Node-level, no TX/RX counters.
+        let server = spawn_mock_ws_server(vec![MockWsBehavior::CloseUpgrade]).await?;
+        let st = mock_ws_state(&server, 0).await?;
+        let claim =
+            EgressHealth::try_claim(&st.egress_health, 0, 2, Instant::now()).context("claim")?;
+        let Err(err) = dial_egress_candidate(
+            &st,
+            0,
+            2,
+            2,
+            connect::EgressDialMode::DirectStream(&[0x66; 64]),
+            Duration::from_secs(1),
+        )
+        .await
+        else {
+            bail!("warm={warm}: closed upgrade must fail");
+        };
+        assert!(
+            matches!(err, EgressAttemptErr::Node(_)),
+            "warm={warm}: failure before preface write must be Node-level"
+        );
+        assert_eq!(st.counters.upstream_tx_bytes.load(Relaxed), 0);
+        assert_eq!(st.counters.upstream_rx_bytes.load(Relaxed), 0);
+        let _ = finalize_egress_error(&st, 0, claim, err);
+        {
+            let h = st.egress_health.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(h.nodes[0].until.is_some(), "warm={warm}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inv10_f23_ws_warm_ack_timeouts_escalate_on_two_distinct_dcs() -> Result<()> {
+    let server =
+        spawn_mock_ws_server(vec![MockWsBehavior::HoldNoAck, MockWsBehavior::HoldNoAck]).await?;
+    let st = mock_ws_state(&server, 2).await?;
+    let notifier = EgressHealth::node_down_notifier(&st.egress_health, 0);
+    let node_down = notifier.notified();
+    tokio::pin!(node_down);
+    node_down.as_mut().enable();
+    for dc in [2i16, 4i16] {
+        let claim =
+            EgressHealth::try_claim(&st.egress_health, 0, dc, Instant::now()).context("claim")?;
+        let Err(err) = dial_egress_candidate(
+            &st,
+            0,
+            dc,
+            dc,
+            connect::EgressDialMode::DirectStream(&[0x77; 64]),
+            Duration::from_millis(100),
+        )
+        .await
+        else {
+            bail!("DC {dc} must time out waiting for ACK");
+        };
+        assert!(
+            matches!(err, EgressAttemptErr::DcAckTimeout(_)),
+            "DC {dc}: expected DcAckTimeout"
+        );
+        let _ = finalize_egress_error(&st, 0, claim, err);
+    }
+    {
+        let h = st.egress_health.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            h.nodes[0].failures, 1,
+            "two distinct DC ACK timeouts escalate the node once"
+        );
+        assert!(h.nodes[0].until.is_some());
+    }
+    timeout(Duration::from_millis(50), &mut node_down)
+        .await
+        .context("node_down must be signaled on escalation")?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn inv10_f23_ws_stale_warm_retry_does_not_duplicate_client_data() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let server = spawn_mock_ws_server(vec![
+        MockWsBehavior::DelayClose(Duration::from_millis(20)),
+        MockWsBehavior::AckAndCapture(captured.clone()),
+    ])
+    .await?;
+    let st = mock_ws_state(&server, 1).await?;
+    let (mut stream, route) = connect_upstream(&st, 2, &[0x88; 64]).await?;
+    assert_eq!(route, "egress");
+    let payload = b"single-client-request".to_vec();
+    stream.write_all(&payload).await?;
+    stream.shutdown().await?;
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if !captured
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("fresh WS connection did not receive client payload")?;
+    let chunks = captured.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(chunks.concat(), payload);
+    assert_eq!(
+        server
+            .prefaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len(),
+        2,
+        "only handshake preface is retried after stale warm socket"
+    );
+    assert_eq!(st.counters.upstream_tx_bytes.load(Relaxed), 176);
+    assert_eq!(st.counters.upstream_rx_bytes.load(Relaxed), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn inv10_f23_ack_timeout_after_preface_is_dc_level_while_connect_timeout_is_node_level(
 ) -> Result<()> {

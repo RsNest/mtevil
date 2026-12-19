@@ -976,6 +976,18 @@ impl WsWarmPool {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn push_warm_for_test(&self, idx: usize, stream: WsStream<MaybeTlsStream>) -> bool {
+        let Some(slot) = self.slots.get(&idx) else {
+            return false;
+        };
+        slot.idle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back((stream, Instant::now()));
+        true
+    }
+
     pub(crate) fn spawn_replenishers(
         self: &Arc<Self>,
         state: Arc<State>,
