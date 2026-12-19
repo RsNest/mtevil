@@ -873,7 +873,7 @@ pub(crate) async fn relay_egress_mtv4_me<E: AsyncRead + AsyncWrite + Unpin>(
         ..RelayStats::default()
     };
 
-    relay_until_end(
+    let result = relay_until_end(
         &relay,
         idle,
         async {
@@ -917,7 +917,6 @@ pub(crate) async fn relay_egress_mtv4_me<E: AsyncRead + AsyncWrite + Unpin>(
                     wire::Mtv4Frame::Eof => break,
                 }
             }
-            me_tx.close();
             Ok::<_, anyhow::Error>(())
         },
         async {
@@ -933,18 +932,23 @@ pub(crate) async fn relay_egress_mtv4_me<E: AsyncRead + AsyncWrite + Unpin>(
                         wire::encode_mtv4_frame(&wire::Mtv4Frame::QuickAck(confirm_key))?
                     }
                 };
-                timeout(RELAY_WRITE_TIMEOUT, ew.write_all(&wire_frame))
-                    .await
-                    .context("egress_mtv4_edge_write_timeout")?
-                    .context("egress_mtv4_edge_write_failed")?;
-                relay
-                    .downloaded
-                    .fetch_add(wire_frame.len() as u64, Ordering::Relaxed);
-                relay.note_client_write(wire_frame.len());
-                relay.stamp(&relay.first_dn_us, &relay.last_dn_us);
-                counters
-                    .downstream_tx_bytes
-                    .fetch_add(wire_frame.len() as u64, Ordering::Relaxed);
+                write_client_bytes(
+                    &mut ew,
+                    &wire_frame,
+                    wire::MTV4_FRAME_HEADER_LEN,
+                    RELAY_WRITE_TIMEOUT,
+                    &relay,
+                    |_| {},
+                )
+                .await
+                .map_err(|error| {
+                    write_error_context(
+                        error,
+                        "egress_mtv4_edge_write_timeout",
+                        "egress_mtv4_edge_write_failed",
+                    )
+                })?;
+                relay.client_writes.fetch_add(1, Ordering::Relaxed);
             }
             if let Ok(eof_frame) = wire::encode_mtv4_frame(&wire::Mtv4Frame::Eof) {
                 let _ = timeout(RELAY_WRITE_TIMEOUT, ew.write_all(&eof_frame)).await;
@@ -953,7 +957,12 @@ pub(crate) async fn relay_egress_mtv4_me<E: AsyncRead + AsyncWrite + Unpin>(
             Ok::<_, anyhow::Error>(())
         },
     )
-    .await
+    .await;
+    // Keep the ME sender registered until the relay finishes so replies that
+    // arrive after edge FIN are delivered. Explicit close covers success and
+    // errors; cancellation drops the local sender, whose Drop closes it.
+    me_tx.close();
+    result
 }
 
 /// Relay one authenticated client session over a multiplexed `MeSession`.
@@ -1076,7 +1085,6 @@ pub(crate) async fn relay_me_session(
                         }
                     }
                 }
-                me_tx_sess.close();
                 Ok::<_, anyhow::Error>(())
             },
             async {
@@ -1127,6 +1135,10 @@ pub(crate) async fn relay_me_session(
         )
         .await
     };
+    // Hold the sender outside the upload future until the relay completes:
+    // closing on client FIN would remove the session before a pending reply
+    // arrives. Cancellation drops the sender and its Drop closes the session.
+    me_tx_sess.close();
 
     let mut summary = relay.summary();
     summary["relay_start_us"] = json!(relay_start_us);
@@ -1179,6 +1191,18 @@ impl MeSessionSend {
     }
 }
 
+fn write_error_context(
+    error: anyhow::Error,
+    timeout_tag: &'static str,
+    failed_tag: &'static str,
+) -> anyhow::Error {
+    if error.is::<tokio::time::error::Elapsed>() {
+        error.context(timeout_tag)
+    } else {
+        error.context(failed_tag)
+    }
+}
+
 async fn write_client_encrypted<W: tokio::io::AsyncWrite + Unpin>(
     cw: &mut W,
     data: &[u8],
@@ -1187,38 +1211,30 @@ async fn write_client_encrypted<W: tokio::io::AsyncWrite + Unpin>(
     relay: &RelayStats,
 ) -> Result<()> {
     if !framed {
-        timeout(write_timeout, cw.write_all(data))
+        write_client_bytes(cw, data, 0, write_timeout, relay, |_| {})
             .await
-            .context("me_download_write_timeout")?
-            .context("me_download_write_failed")?;
-        relay
-            .downloaded
-            .fetch_add(data.len() as u64, Ordering::Relaxed);
-        relay.note_client_write(data.len());
+            .map_err(|error| {
+                write_error_context(
+                    error,
+                    "me_download_write_timeout",
+                    "me_download_write_failed",
+                )
+            })?;
         relay.client_writes.fetch_add(1, Ordering::Relaxed);
-        relay.stamp(&relay.first_dn_us, &relay.last_dn_us);
-        if let Some(c) = &relay.counters {
-            c.downstream_tx_bytes
-                .fetch_add(data.len() as u64, Ordering::Relaxed);
-        }
         return Ok(());
     }
     for chunk in data.chunks(wire::MAX_RECORD) {
         let rec = wire::record(0x17, chunk)?;
-        timeout(write_timeout, cw.write_all(&rec))
+        write_client_bytes(cw, &rec, 5, write_timeout, relay, |_| {})
             .await
-            .context("me_download_tls_write_timeout")?
-            .context("me_download_tls_write_failed")?;
-        relay
-            .downloaded
-            .fetch_add(rec.len() as u64, Ordering::Relaxed);
-        relay.note_client_write(rec.len());
+            .map_err(|error| {
+                write_error_context(
+                    error,
+                    "me_download_tls_write_timeout",
+                    "me_download_tls_write_failed",
+                )
+            })?;
         relay.client_writes.fetch_add(1, Ordering::Relaxed);
-        relay.stamp(&relay.first_dn_us, &relay.last_dn_us);
-        if let Some(c) = &relay.counters {
-            c.downstream_tx_bytes
-                .fetch_add(rec.len() as u64, Ordering::Relaxed);
-        }
     }
     Ok(())
 }
@@ -1251,6 +1267,7 @@ mod tests {
         observed: Arc<Mutex<Vec<TestMeObserved>>>,
         send_quick_ack: Arc<AtomicBool>,
         drop_after_first_req: Arc<AtomicBool>,
+        reply_delay_ms: Arc<std::sync::atomic::AtomicU64>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -1268,9 +1285,11 @@ mod tests {
         let observed = Arc::new(Mutex::new(Vec::new()));
         let send_quick_ack = Arc::new(AtomicBool::new(false));
         let drop_after_first_req = Arc::new(AtomicBool::new(false));
+        let reply_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let obs_c = observed.clone();
         let qa_c = send_quick_ack.clone();
         let dr_c = drop_after_first_req.clone();
+        let rd_c = reply_delay_ms.clone();
 
         let task = tokio::spawn(async move {
             loop {
@@ -1284,6 +1303,7 @@ mod tests {
                 let obs = obs_c.clone();
                 let qa = qa_c.clone();
                 let dr = dr_c.clone();
+                let rd = rd_c.clone();
                 tokio::spawn(async move {
                     let mut pbuf = Vec::new();
                     let mut tmp = [0u8; 256];
@@ -1419,6 +1439,10 @@ mod tests {
                             if dr.load(Ordering::Relaxed) {
                                 return; // Simulate sudden ME disconnect mid-session
                             }
+                            let delay = rd.load(Ordering::Relaxed);
+                            if delay > 0 {
+                                tokio::time::sleep(Duration::from_millis(delay)).await;
+                            }
                             if qa.load(Ordering::Relaxed) {
                                 let mut ack = Vec::with_capacity(16);
                                 ack.extend_from_slice(&TEST_RPC_SIMPLE_ACK.to_le_bytes());
@@ -1459,6 +1483,7 @@ mod tests {
             observed,
             send_quick_ack,
             drop_after_first_req,
+            reply_delay_ms,
             task,
         })
     }
@@ -3133,6 +3158,630 @@ mod tests {
         me_rt.shutdown();
         http_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    async fn start_me_review_runtime(
+        label: &str,
+        reply_delay_ms: u64,
+    ) -> Result<(
+        Arc<MeRuntime>,
+        TestMockMe,
+        tokio::task::JoinHandle<()>,
+        PathBuf,
+        Arc<telemetry::Counters>,
+    )> {
+        let dir = make_temp_dir(label);
+        let me_secret = vec![0x74; 128];
+        let mock_me = spawn_test_mock_me(me_secret.clone()).await?;
+        mock_me
+            .reply_delay_ms
+            .store(reply_delay_ms, Ordering::Relaxed);
+        let conf_text = format!("default 2;\nproxy_for 2 {};\n", mock_me.addr);
+        let (http_addr, http_task) = spawn_test_http_cfg(
+            Arc::new(Mutex::new(me_secret.clone())),
+            Arc::new(Mutex::new(conf_text.into_bytes())),
+        )
+        .await?;
+        let counters = Arc::new(telemetry::Counters::default());
+        let me_cfg = config::MeConfig {
+            enabled: true,
+            fallback_to_direct: false,
+            send_client_ip: false,
+            public_ipv4: None,
+            pool_size: 1,
+            refresh_interval_secs: 3600,
+            drain_timeout_secs: 5,
+            ad_tag_file: None,
+            cache_dir: Some(dir.join("cache")),
+            proxy_secret_url: format!("http://{http_addr}/secret"),
+            proxy_config_url: format!("http://{http_addr}/conf"),
+        };
+        let me_rt = MeRuntime::start(me_cfg, dir.join("cache"), counters.clone()).await;
+        for _ in 0..50 {
+            if !me_rt.telemetry_snapshot().degraded {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        ensure!(!me_rt.telemetry_snapshot().degraded);
+        Ok((me_rt, mock_me, http_task, dir, counters))
+    }
+
+    fn me_fin_test_state(
+        client_secret: [u8; 16],
+        me_rt: Arc<MeRuntime>,
+        counters: Arc<telemetry::Counters>,
+    ) -> Arc<State> {
+        let mut dcs = HashMap::new();
+        dcs.insert(2, SocketAddr::from(([127, 0, 0, 1], 1)));
+        Arc::new(State {
+            secrets: std::sync::RwLock::new(Arc::new(vec![NamedSecret {
+                name: "default".into(),
+                key: Zeroizing::new(client_secret),
+            }])),
+            sni: "example.com".into(),
+            allowed_snis: std::sync::RwLock::new(Arc::new("example.com".into())),
+            cover_resolver: Arc::new(CoverResolver::new(
+                "127.0.0.1:1".into(),
+                Duration::from_secs(60),
+            )),
+            enable_dd: false,
+            proxy_protocol: false,
+            proxy_protocol_allow_from: Vec::new(),
+            cover_permits: Semaphore::new(4),
+            dcs,
+            dc_media_overrides: HashMap::new(),
+            egress_upstreams: Vec::new(),
+            ws_pool: None,
+            egress_strategy: EgressStrategy::RoundRobin,
+            egress_token: [0; 16],
+            egress_rr: std::sync::atomic::AtomicUsize::new(0),
+            egress_health: std::sync::Mutex::new(EgressHealth::new(0)),
+            mtv4_cooldown: std::sync::Mutex::new(Vec::new()),
+            egress_probe_notify: Arc::new(tokio::sync::Notify::new()),
+            egress_cooldown: Duration::from_secs(1),
+            egress_cooldown_max: Duration::from_secs(5),
+            egress_probe_interval: Duration::from_secs(30),
+            egress_probe_degraded_interval: Duration::from_secs(5),
+            egress_hedge_ms: 0,
+            egress_use_mtv3: true,
+            client_hello: Duration::from_secs(2),
+            handshake: Duration::from_secs(2),
+            idle: Duration::from_secs(5),
+            drain: Duration::from_secs(1),
+            flight: wire::ServerFlightProfile::default(),
+            flight_cert_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(
+                wire::DEFAULT_CERT_BYTES,
+            )),
+            flight_shaping: false,
+            client_mss_bulk: None,
+            replay: tokio::sync::Mutex::new(ReplayCache::new(1024, Duration::from_secs(300))),
+            counters,
+            alert_webhook_url: None,
+            alerts_file: None,
+            diagnostics: false,
+            me: Some(me_rt),
+            edge_me: None,
+        })
+    }
+
+    async fn cancel_relay_task(
+        task: tokio::task::JoinHandle<Result<()>>,
+        label: &str,
+    ) -> Result<()> {
+        ensure!(
+            !task.is_finished(),
+            "{label} finished before explicit cancellation"
+        );
+        task.abort();
+        match task.await {
+            Err(error) if error.is_cancelled() => Ok(()),
+            Ok(result) => bail!("{label} completed instead of being cancelled: {result:?}"),
+            Err(error) => bail!("{label} task join failed: {error}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mtv4_egress_slow_edge_reader_keeps_progress_and_counts_payload() -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (me_rt, _mock_me, http_task, dir, counters) =
+            start_me_review_runtime("mtv4-fin", 0).await?;
+        let me_session = me_rt.open_session(2, None, wire::ClientProtoKind::Intermediate)?;
+        let payload = vec![0x5a; 8192];
+        let request = wire::encode_mtv4_frame(&wire::Mtv4Frame::Payload(payload))?;
+        let expected = request.clone();
+        let expected_len = request.len();
+        let eof_frame = wire::encode_mtv4_frame(&wire::Mtv4Frame::Eof)?;
+        let (mut edge, mut peer) = tokio::io::duplex(1024);
+        let relay_counters = counters.clone();
+        let mut relay_task = tokio::spawn(async move {
+            relay_egress_mtv4_me(
+                &mut edge,
+                me_session,
+                Duration::from_secs(60),
+                relay_counters,
+            )
+            .await
+        });
+        let peer_task = async move {
+            peer.write_all(&request).await?;
+            let mut got = vec![0u8; expected_len];
+            let mut buf = [0u8; 1024];
+            // Wait for the echoed reply to start before finishing the edge
+            // upload, so the FIN drain timer overlaps the slow reply write.
+            let n = peer.read(&mut buf).await?;
+            let take = n.min(got.len());
+            got[..take].copy_from_slice(&buf[..take]);
+            let mut offset = take;
+            peer.write_all(&eof_frame).await?;
+            while offset < got.len() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let n = peer.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                let take = n.min(got.len() - offset);
+                got[offset..offset + take].copy_from_slice(&buf[..take]);
+                offset += take;
+            }
+            ensure!(
+                offset == got.len(),
+                "short MTV4 reply {offset}/{}",
+                got.len()
+            );
+            Ok::<_, anyhow::Error>(got)
+        };
+        // Relay may finish successfully while unread bytes are still in the
+        // duplex buffer; keep draining the peer side before checking completion.
+        let received = timeout(Duration::from_secs(30), peer_task).await??;
+        ensure!(received == expected, "MTV4 echo mismatch");
+        assert_eq!(
+            counters.downstream_tx_bytes.load(Relaxed),
+            expected_len as u64
+        );
+        let joined = timeout(Duration::from_secs(30), &mut relay_task)
+            .await
+            .context("MTV4 slow relay did not finish naturally")?;
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) if error.is::<tokio::time::error::Elapsed>() => {}
+            Ok(Err(error)) => bail!("unexpected MTV4 slow relay error: {error:#}"),
+            Err(error) => bail!("MTV4 slow relay join failed: {error}"),
+        }
+        assert_eq!(counters.me_active_sessions.load(Relaxed), 0);
+        me_rt.shutdown();
+        http_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// F-10, INV-04/05. Edge FIN immediately after the request must not drop a
+    /// reply that has not reached the edge yet.
+    #[tokio::test]
+    async fn mtv4_egress_immediate_eof_preserves_pending_reply() -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (me_rt, _mock_me, http_task, dir, counters) =
+            start_me_review_runtime("mtv4-fin-eof", 40).await?;
+        let me_session = me_rt.open_session(2, None, wire::ClientProtoKind::Intermediate)?;
+        let request = wire::encode_mtv4_frame(&wire::Mtv4Frame::Payload(vec![0x3c; 256]))?;
+        let expected = request.clone();
+        let expected_len = request.len();
+        let eof_frame = wire::encode_mtv4_frame(&wire::Mtv4Frame::Eof)?;
+        let (mut edge, mut peer) = tokio::io::duplex(4096);
+        let relay_counters = counters.clone();
+        let relay_task = tokio::spawn(async move {
+            relay_egress_mtv4_me(
+                &mut edge,
+                me_session,
+                Duration::from_secs(60),
+                relay_counters,
+            )
+            .await
+        });
+        peer.write_all(&request).await?;
+        peer.write_all(&eof_frame).await?;
+        let mut got = vec![0u8; expected_len];
+        timeout(Duration::from_secs(2), peer.read_exact(&mut got))
+            .await
+            .context("pending reply lost after immediate edge EOF")??;
+        ensure!(got == expected, "MTV4 echo mismatch");
+        assert_eq!(
+            counters.downstream_tx_bytes.load(Relaxed),
+            expected_len as u64
+        );
+        cancel_relay_task(relay_task, "MTV4 immediate EOF relay").await?;
+        assert_eq!(counters.me_active_sessions.load(Relaxed), 0);
+        me_rt.shutdown();
+        http_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// F-10, INV-04/05. Client FIN immediately after the request must not drop
+    /// a pending ME reply on the direct ME relay path.
+    #[tokio::test]
+    async fn me_session_immediate_client_fin_preserves_pending_reply() -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (me_rt, _mock_me, http_task, dir, counters) =
+            start_me_review_runtime("me-fin-session", 40).await?;
+        let kind = wire::ClientProtoKind::Intermediate;
+        let client_secret = [0x12; 16];
+        let (header, mut enc, mut dec) =
+            wire::build_client_init_with_kind(&client_secret, 2, kind)?;
+        let transport = wire::client_transport(&header, &client_secret)?;
+        let me_session = me_rt.open_session(2, None, kind)?;
+        let state = me_fin_test_state(client_secret, me_rt.clone(), counters.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            relay_me_session(
+                &mut socket,
+                &state,
+                1,
+                Instant::now(),
+                "review".into(),
+                transport,
+                None,
+                0,
+                None,
+                HelloDiag::default(),
+                me_session,
+                false,
+                inactive_drain_rx(),
+            )
+            .await
+        });
+        let mut client = TcpStream::connect(addr).await?;
+        let payload = vec![0x42u8; 64];
+        let mut frame = wire::encode_client_frame(kind, &payload, &[])?;
+        wire::crypt(&mut enc, &mut frame);
+        client.write_all(&frame).await?;
+        client.shutdown().await?;
+        let mut plain = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let reply = timeout(Duration::from_secs(2), async {
+            loop {
+                let n = client.read(&mut tmp).await?;
+                ensure!(n > 0, "EOF before ME reply after immediate client FIN");
+                let mut chunk = tmp[..n].to_vec();
+                wire::crypt(&mut dec, &mut chunk);
+                plain.extend_from_slice(&chunk);
+                if let Some(frame) = wire::decode_client_frame(kind, &mut plain)? {
+                    return Ok::<_, anyhow::Error>(frame.payload);
+                }
+            }
+        })
+        .await
+        .context("ME reply timeout after immediate client FIN")??;
+        assert_eq!(reply, payload);
+        cancel_relay_task(server_task, "ME direct relay").await?;
+        assert_eq!(counters.me_active_sessions.load(Relaxed), 0);
+        me_rt.shutdown();
+        http_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}
+
+/// F-09/F-10, INV-04/05. Review reproduction: slow reader on framed ME reply
+/// must keep the FIN drain window alive and count only payload bytes.
+#[tokio::test(start_paused = true)]
+async fn review_me_fin_progress() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use tokio::io::AsyncReadExt;
+    let stats = RelayStats::default();
+    let (writer, mut peer) = tokio::io::duplex(1024);
+    let data = vec![1u8; 8192];
+    let relay =
+        crate::relay::relay_until_end(&stats, Duration::from_secs(60), async { Ok(()) }, async {
+            let mut writer = writer;
+            write_client_encrypted(&mut writer, &data, true, RELAY_WRITE_TIMEOUT, &stats).await
+        });
+    let reader = async {
+        let mut total = 0;
+        let mut chunk = [0; 1024];
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let n = peer.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        Ok::<_, std::io::Error>(total)
+    };
+    let (result, total) = tokio::join!(relay, reader);
+    let total = total?;
+    anyhow::ensure!(
+        result.is_ok() && total == 8197,
+        "relay={result:?}, received={total}/8197"
+    );
+    assert_eq!(stats.downloaded.load(Relaxed), 8192);
+    assert_eq!(stats.client_writes.load(Relaxed), 1);
+    assert_eq!(stats.client_write_progress.load(Relaxed), 8197);
+    let first_dn = stats.first_dn_us.load(Relaxed);
+    let last_dn = stats.last_dn_us.load(Relaxed);
+    assert_ne!(first_dn, NONE_US);
+    assert!(last_dn > first_dn);
+    Ok(())
+}
+
+#[cfg(test)]
+mod me_fin_review_tests {
+    use super::*;
+
+    /// F-09/F-10, INV-04/05. Both ME reply modes keep partial-write progress alive
+    /// across FIN windows and count payload without the FakeTLS header.
+    #[tokio::test(start_paused = true)]
+    async fn me_write_client_encrypted_both_modes_slow_reader() -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        use tokio::io::AsyncReadExt;
+        let data: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+        for framed in [false, true] {
+            let counters = Arc::new(telemetry::Counters::default());
+            let stats = RelayStats {
+                counters: Some(counters.clone()),
+                ..RelayStats::default()
+            };
+            let (writer, mut peer) = tokio::io::duplex(1024);
+            let expected_data = data.clone();
+            let relay = crate::relay::relay_until_end(
+                &stats,
+                Duration::from_secs(60),
+                async { Ok(()) },
+                async {
+                    let mut writer = writer;
+                    write_client_encrypted(&mut writer, &data, framed, RELAY_WRITE_TIMEOUT, &stats)
+                        .await
+                },
+            );
+            let reader = async {
+                let mut received = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let n = peer.read(&mut chunk).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    received.extend_from_slice(&chunk[..n]);
+                }
+                Ok::<_, std::io::Error>(received)
+            };
+            let (result, received) = tokio::join!(relay, reader);
+            result?;
+            let received = received?;
+            let expected_len = expected_data.len() + if framed { 5 } else { 0 };
+            assert_eq!(received.len(), expected_len, "framed={framed}");
+            if framed {
+                assert_eq!(&received[..5], &[0x17, 3, 3, 0x20, 0x00]);
+                assert_eq!(&received[5..], expected_data.as_slice());
+            } else {
+                assert_eq!(received, expected_data);
+            }
+            assert_eq!(stats.downloaded.load(Relaxed), 8192, "framed={framed}");
+            assert_eq!(stats.client_writes.load(Relaxed), 1, "framed={framed}");
+            assert_eq!(
+                stats.client_write_progress.load(Relaxed),
+                expected_len as u64,
+                "framed={framed}"
+            );
+            assert_eq!(
+                counters.downstream_tx_bytes.load(Relaxed),
+                expected_len as u64,
+                "framed={framed}"
+            );
+            let first_dn = stats.first_dn_us.load(Relaxed);
+            let last_dn = stats.last_dn_us.load(Relaxed);
+            assert_ne!(first_dn, NONE_US, "framed={framed}");
+            assert!(last_dn > first_dn, "framed={framed}");
+        }
+        Ok(())
+    }
+
+    /// F-09/F-11, INV-05. Partial failure and zero writes on both ME reply modes
+    /// report only accepted payload bytes and preserve the error context.
+    #[tokio::test]
+    async fn me_write_client_encrypted_partial_failure_and_zero_write() -> Result<()> {
+        use crate::tests::{ResetAfterWriter, ZeroAfterWriter};
+        use std::sync::atomic::Ordering::Relaxed;
+        for framed in [false, true] {
+            let counters = Arc::new(telemetry::Counters::default());
+            let stats = RelayStats {
+                counters: Some(counters.clone()),
+                ..RelayStats::default()
+            };
+            let mut writer = ResetAfterWriter {
+                out: Vec::new(),
+                reset_after: 6,
+            };
+            let error = write_client_encrypted(
+                &mut writer,
+                b"abcdefgh",
+                framed,
+                Duration::from_secs(5),
+                &stats,
+            )
+            .await
+            .err()
+            .context("expected reset error")?;
+            let expected_tag = if framed {
+                "me_download_tls_write_failed"
+            } else {
+                "me_download_write_failed"
+            };
+            ensure!(
+                format!("{error:#}").contains(expected_tag),
+                "error={error:#}"
+            );
+            assert_eq!(io_kind(&error), "reset");
+            assert_eq!(writer.out.len(), 6);
+            let payload = if framed { 1 } else { 6 };
+            assert_eq!(stats.downloaded.load(Relaxed), payload);
+            assert_eq!(stats.client_writes.load(Relaxed), 0);
+            assert_eq!(stats.client_write_progress.load(Relaxed), 6);
+            assert_eq!(counters.downstream_tx_bytes.load(Relaxed), 6);
+            assert_ne!(stats.first_dn_us.load(Relaxed), NONE_US);
+            assert_ne!(stats.last_dn_us.load(Relaxed), NONE_US);
+
+            let stats = RelayStats::default();
+            let mut writer = ZeroAfterWriter {
+                out: Vec::new(),
+                zero_after: 2,
+            };
+            let error = write_client_encrypted(
+                &mut writer,
+                b"abcde",
+                framed,
+                Duration::from_secs(1),
+                &stats,
+            )
+            .await
+            .err()
+            .context("expected WriteZero error")?;
+            assert_eq!(io_kind(&error), "write_zero");
+            let payload = if framed { 0 } else { 2 };
+            assert_eq!(stats.downloaded.load(Relaxed), payload);
+            assert_eq!(stats.client_writes.load(Relaxed), 0);
+            assert_eq!(stats.client_write_progress.load(Relaxed), 2);
+            assert_eq!(stats.first_dn_us.load(Relaxed) != NONE_US, !framed);
+        }
+        Ok(())
+    }
+
+    struct InterruptedOnceWriter {
+        out: Vec<u8>,
+        interrupted: bool,
+    }
+
+    impl AsyncWrite for InterruptedOnceWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return std::task::Poll::Ready(Err(std::io::ErrorKind::Interrupted.into()));
+            }
+            self.out.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    struct InterruptedUntilWriter {
+        out: Vec<u8>,
+        until: Instant,
+    }
+
+    impl AsyncWrite for InterruptedUntilWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if Instant::now() < self.until {
+                return std::task::Poll::Ready(Err(std::io::ErrorKind::Interrupted.into()));
+            }
+            self.out.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// F-09, INV-05. An isolated EINTR is retried, while repeated immediate
+    /// Interrupted results never busy-spin past the shared write deadline.
+    #[tokio::test(start_paused = true)]
+    async fn me_write_interrupted_retry_and_deadline_regression() -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        for framed in [false, true] {
+            let stats = RelayStats::default();
+            let mut writer = InterruptedOnceWriter {
+                out: Vec::new(),
+                interrupted: false,
+            };
+            write_client_encrypted(
+                &mut writer,
+                b"hello",
+                framed,
+                Duration::from_millis(5),
+                &stats,
+            )
+            .await?;
+            let mut expected = Vec::new();
+            if framed {
+                expected.extend_from_slice(&[0x17, 3, 3, 0, 5]);
+            }
+            expected.extend_from_slice(b"hello");
+            assert_eq!(writer.out, expected);
+            assert_eq!(stats.downloaded.load(Relaxed), 5);
+            assert_eq!(stats.client_writes.load(Relaxed), 1);
+        }
+
+        let stats = RelayStats::default();
+        let started = Instant::now();
+        let mut writer = InterruptedUntilWriter {
+            out: Vec::new(),
+            until: started + Duration::from_secs(60),
+        };
+        let result =
+            write_client_encrypted(&mut writer, b"ok", false, Duration::from_millis(5), &stats)
+                .await;
+        let error = result.err().context("expected deadline error")?;
+        assert!(error.is::<tokio::time::error::Elapsed>());
+        assert_eq!(started.elapsed(), Duration::from_millis(5));
+        assert!(writer.out.is_empty());
+        assert_eq!(stats.downloaded.load(Relaxed), 0);
+        assert_eq!(stats.client_writes.load(Relaxed), 0);
+        Ok(())
+    }
+
+    /// F-09, INV-05. Real-time variant of the review case: immediate Interrupted
+    /// for 50 ms must fail at a 5 ms deadline and accept no bytes.
+    #[tokio::test]
+    async fn me_write_immediate_interrupted_stops_at_real_deadline() -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let stats = RelayStats::default();
+        let mut writer = InterruptedUntilWriter {
+            out: Vec::new(),
+            until: Instant::now() + Duration::from_millis(50),
+        };
+        let result =
+            write_client_encrypted(&mut writer, b"ok", false, Duration::from_millis(5), &stats)
+                .await;
+        let error = result.err().context("accepted bytes after deadline")?;
+        assert!(error.is::<tokio::time::error::Elapsed>());
+        assert!(writer.out.is_empty());
+        assert_eq!(stats.downloaded.load(Relaxed), 0);
         Ok(())
     }
 }

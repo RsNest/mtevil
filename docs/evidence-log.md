@@ -1241,3 +1241,32 @@ wire-точность. Перебор высоких портов сгорает
 - Подтверждён только локальный дефект `relay.rs::download` в виртуальном времени; связь со всеми зависаниями Telegram на реальных устройствах не установлена.
 - Остальные пути (ME, upload, WS и т. п.) не переводились на общий обработчик записи; их поведение — предмет PR 2. Принятие данных локальным сокетом не доказывает просмотр на устройстве.
 - Docker, полный `deploy/run_tests.py`, реальный стенд и сравнение `doctor --compare` не запускались.
+
+
+## 2026-12-19 · PR 1, доработка по повторному ревью: общий helper, ME/MTV4 и EINTR
+
+Метод: локальный Rust workspace (`rustc`/`cargo` 1.100.0), виртуальное время Tokio и локальные mock-ME/duplex-тесты; сеть, Docker и реальные устройства не использовались. Ветка `fix/fin-progress`, предыдущий коммит `e85b4c5`.
+
+### Воспроизведение замечаний
+- `review-me-fin.patch` (тест `review_me_fin_progress`) на `e85b4c5`: FAILED, `relay=Err(deadline has elapsed), received=6144/8197` — `write_client_encrypted` обновлял счётчики только после завершения всего TLS-кадра.
+- Независимый ME-тест `work/independent-me.rs`: при `AsyncWrite`, немедленно возвращающем `Ready(Err(Interrupted))` в течение 50 мс, и `write_timeout=5 мс`, `write_client_encrypted` ошибочно возвращал успех и принимал байты после срока; `continue` без уступки не давал `timeout` проверить дедлайн.
+- Сценарий EOF сразу после запроса до первого байта ответа: в `relay_egress_mtv4_me` (`me_tx.close()`) и `relay_me_session` (`me_tx_sess.close()`) вызов при FIN удалял обработчик из `sessions` через `send_close_once` в `me-pool/src/conn.rs` и терял ещё не пришедший ответ; перенос sender в upload-future также закрывал его через `Drop` при завершении upload.
+
+### Изменения
+- `relay.rs::write_all_counted` — общий цикл частичной записи с одним дедлайном `write_timeout`, `WriteZero` на нулевой записи непустого остатка, повтором одиночного `Interrupted` через `yield_now` и асинхронной экспоненциальной задержкой (1..16 мс) для серии `Interrupted`; общий `timeout` ограничивает повторы и работает при `start_paused`.
+- `relay.rs::write_client_bytes` — единый учёт: `client_write_progress` по всем принятым байтам, `downstream_tx_bytes` по принятым байтам, `downloaded` только по payload без заголовка, `first_dn_us`/`last_dn_us` на принятом payload; используется в `download`, `write_client_encrypted` (оба режима), `relay_egress_mtv4_me` и `counted_copy` (последний через `write_all_counted`).
+- `MediaProgress`: `media_delivered_bytes`, `last_write` и `burst_bytes` обновляются по мере принятых payload-байтов; `finished` отвечает только за slow/failure и не добавляет байты повторно; `media_write_failures` фиксирует сбой кадра один раз.
+- `me.rs::write_client_encrypted`: оба режима (без заголовка и с TLS-записью) переведены на общий helper; `downloaded` больше не включает 5-байтовый TLS-заголовок.
+- `me.rs::relay_egress_mtv4_me` и `me.rs::relay_me_session`: `me_tx`/`me_tx_sess` остаются снаружи futures до завершения relay; явный `close()` после результата (успех/ошибка/drain), при отмене срабатывает `Drop`; таймауты не увеличены.
+- Тесты: таблица коротких записей с разными входными и выходными ключами/IV AES-CTR; частичный payload при сбое/таймауте и `media_delivered_bytes` без двойного учёта; оба режима `write_client_encrypted` на медленном чтении, частичном сбое и `WriteZero`; EINTR-регрессия в реальном и виртуальном времени; MTV4 egress — медленное чтение после первого байта с ожиданием штатного завершения (успешный EOF или предусмотренный FIN drain timeout) без abort, EOF сразу после запроса до первого байта ответа и полное содержимое ответа, явная отмена для остальных проверок; `relay_me_session` — немедленный FIN клиента до первого байта ответа; проверка `me_active_sessions == 0` после завершения/отмены.
+
+### Проверки
+- `cargo test --locked -p mtevil-data-plane fin_progress_`: 11 passed.
+- `cargo test --locked -p mtevil-data-plane me_write_`: 4 passed; отдельно прошли `review_me_fin_progress`, `mtv4_egress_slow_edge_reader_keeps_progress_and_counts_payload`, `mtv4_egress_immediate_eof_preserves_pending_reply`, `me_session_immediate_client_fin_preserves_pending_reply`.
+- `cargo test --workspace --locked`: 180 passed, 0 failed, 4 ignored (main 128/130 + chaos 5 + egress 1 + guard 4 + harness 11 + me-pool 12/13 + proto 19/20).
+- `cargo fmt --all -- --check`: ok; `cargo clippy --workspace --all-targets --locked -- -D warnings`: 0 предупреждений; `git diff --check`: ok.
+- `python3 scripts/check_repo_hygiene.py`: 0 нарушений; `python3 -m unittest discover -s scripts -p 'test_ci_scope.py'`: 2 OK.
+
+### Ограничения
+- Проверки локальные (mock ME, duplex, виртуальное время); реальный клиент Telegram, Docker и сравнение `doctor --compare` не запускались.
+- Изменения ограничены PR 1 и веткой `fix/fin-progress`; push, merge и release не выполнялись.

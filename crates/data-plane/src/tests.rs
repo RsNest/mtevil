@@ -5429,9 +5429,9 @@ async fn media_download_counts_resumed_gap_and_blocked_write_separately() -> Res
     Ok(())
 }
 
-struct ShortWriter {
-    out: Vec<u8>,
-    max_write: usize,
+pub(crate) struct ShortWriter {
+    pub(crate) out: Vec<u8>,
+    pub(crate) max_write: usize,
 }
 
 impl AsyncWrite for ShortWriter {
@@ -5463,9 +5463,9 @@ impl AsyncWrite for ShortWriter {
     }
 }
 
-struct ZeroAfterWriter {
-    out: Vec<u8>,
-    zero_after: usize,
+pub(crate) struct ZeroAfterWriter {
+    pub(crate) out: Vec<u8>,
+    pub(crate) zero_after: usize,
 }
 
 impl AsyncWrite for ZeroAfterWriter {
@@ -5497,9 +5497,9 @@ impl AsyncWrite for ZeroAfterWriter {
     }
 }
 
-struct ResetAfterWriter {
-    out: Vec<u8>,
-    reset_after: usize,
+pub(crate) struct ResetAfterWriter {
+    pub(crate) out: Vec<u8>,
+    pub(crate) reset_after: usize,
 }
 
 impl AsyncWrite for ResetAfterWriter {
@@ -5515,6 +5515,40 @@ impl AsyncWrite for ResetAfterWriter {
             )));
         }
         let n = (self.reset_after - self.out.len()).min(buf.len());
+        self.out.extend_from_slice(&buf[..n]);
+        std::task::Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+struct PrefixThenPendingWriter {
+    out: Vec<u8>,
+    accept: usize,
+}
+
+impl AsyncWrite for PrefixThenPendingWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.out.len() >= self.accept {
+            return std::task::Poll::Pending;
+        }
+        let n = (self.accept - self.out.len()).min(buf.len());
         self.out.extend_from_slice(&buf[..n]);
         std::task::Poll::Ready(Ok(n))
     }
@@ -5873,6 +5907,7 @@ async fn fin_progress_reset_after_partial_record_propagates_reset() -> Result<()
         let counters = Arc::new(telemetry::Counters::default());
         let stats = RelayStats {
             counters: Some(counters.clone()),
+            media_dc: true,
             ..RelayStats::default()
         };
         let mut writer = ResetAfterWriter {
@@ -5898,11 +5933,17 @@ async fn fin_progress_reset_after_partial_record_propagates_reset() -> Result<()
         assert_eq!(io_kind(&error), "reset");
         assert_eq!(writer.out.len(), 6);
         let summary = stats.summary();
-        assert_eq!(summary["downloaded_bytes"], if framed { 1 } else { 6 });
+        let payload = if framed { 1 } else { 6 };
+        assert_eq!(summary["downloaded_bytes"], payload);
         assert_eq!(summary["client_writes"], 0);
         assert_eq!(summary["initiator"], "client_write_error");
         assert_eq!(summary["initiator_detail"], "reset");
         assert_eq!(counters.downstream_tx_bytes.load(Relaxed), 6);
+        assert_eq!(counters.media_delivered_bytes.load(Relaxed), payload);
+        assert_eq!(counters.media_write_failures.load(Relaxed), 1);
+        assert_eq!(counters.media_slow_writes.load(Relaxed), 0);
+        assert!(!summary["first_dn_us"].is_null());
+        assert!(!summary["last_dn_us"].is_null());
     }
     Ok(())
 }
@@ -6004,5 +6045,179 @@ async fn fin_progress_trickle_beyond_frame_deadline_times_out() -> Result<()> {
     assert_eq!(stats.downloaded.load(Relaxed), 0);
     assert_eq!(stats.client_writes.load(Relaxed), 0);
     assert_eq!(counters.downstream_tx_bytes.load(Relaxed), 3);
+    Ok(())
+}
+
+/// F-09/F-10, INV-05. Different input (DC decrypt) and output (client encrypt)
+/// cipher parameters must be applied once and match a single-pass reference at
+/// every short-write boundary, with headers excluded from payload counters.
+#[tokio::test]
+async fn fin_progress_distinct_decrypt_and_encrypt_ciphers_with_short_writes() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let payload: Vec<u8> = (0..61u8)
+        .map(|i| i.wrapping_mul(13).wrapping_add(0x5a))
+        .collect();
+    let decrypt_key = [0x11u8; 32];
+    let decrypt_iv = [0x22u8; 16];
+    let encrypt_key = [0x33u8; 32];
+    let encrypt_iv = [0x44u8; 16];
+    let make = |key: &[u8; 32], iv: &[u8; 16]| AesCtr::new_from_slices(key, iv);
+    for framed in [false, true] {
+        let wire_len = payload.len() + if framed { 5 } else { 0 };
+        for cut in [1usize, 4, 5, 6, wire_len - 1] {
+            let counters = Arc::new(telemetry::Counters::default());
+            let stats = RelayStats {
+                counters: Some(counters.clone()),
+                media_dc: true,
+                ..RelayStats::default()
+            };
+            let mut writer = ShortWriter {
+                out: Vec::new(),
+                max_write: cut,
+            };
+            download(
+                payload.as_slice(),
+                &mut writer,
+                make(&decrypt_key, &decrypt_iv)?,
+                make(&encrypt_key, &encrypt_iv)?,
+                framed,
+                Duration::from_secs(1),
+                &stats,
+            )
+            .await?;
+            let mut expected_payload = payload.clone();
+            let mut dec = make(&decrypt_key, &decrypt_iv)?;
+            let mut enc = make(&encrypt_key, &encrypt_iv)?;
+            wire::crypt(&mut dec, &mut expected_payload);
+            wire::crypt(&mut enc, &mut expected_payload);
+            let mut expected = Vec::new();
+            if framed {
+                expected.extend_from_slice(&[0x17, 3, 3]);
+                expected.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            }
+            expected.extend_from_slice(&expected_payload);
+            assert_eq!(writer.out, expected, "framed={framed} cut={cut}");
+            let summary = stats.summary();
+            assert_eq!(
+                summary["downloaded_bytes"],
+                payload.len() as u64,
+                "framed={framed} cut={cut}"
+            );
+            assert_eq!(summary["client_writes"], 1, "framed={framed} cut={cut}");
+            assert_eq!(summary["dc_reads"], 1, "framed={framed} cut={cut}");
+            assert_eq!(counters.downstream_tx_bytes.load(Relaxed), wire_len as u64);
+            assert_eq!(
+                counters.media_delivered_bytes.load(Relaxed),
+                payload.len() as u64
+            );
+            assert_eq!(counters.media_write_failures.load(Relaxed), 0);
+            assert_eq!(stats.client_write_progress.load(Relaxed), wire_len as u64);
+            assert!(!summary["first_dn_us"].is_null());
+            assert!(!summary["last_dn_us"].is_null());
+        }
+    }
+    Ok(())
+}
+
+/// F-09/F-13, INV-03/05. After partial payload acceptance the timeout error
+/// and delivery metrics agree on exactly the payload bytes handed to the
+/// socket, and slow-write accounting stays once per frame.
+#[tokio::test(start_paused = true)]
+async fn fin_progress_partial_payload_timeout_aligns_timestamps_and_media() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let decrypt_key = [0x51u8; 32];
+    let decrypt_iv = [0x62u8; 16];
+    let encrypt_key = [0x73u8; 32];
+    let encrypt_iv = [0x84u8; 16];
+    let make = |key: &[u8; 32], iv: &[u8; 16]| AesCtr::new_from_slices(key, iv);
+    let payload = b"abcdefgh";
+    let counters = Arc::new(telemetry::Counters::default());
+    let stats = RelayStats {
+        counters: Some(counters.clone()),
+        media_dc: true,
+        ..RelayStats::default()
+    };
+    let mut writer = PrefixThenPendingWriter {
+        out: Vec::new(),
+        accept: 8,
+    };
+    let started = Instant::now();
+    let write_timeout = Duration::from_millis(2500);
+    let result = download(
+        &payload[..],
+        &mut writer,
+        make(&decrypt_key, &decrypt_iv)?,
+        make(&encrypt_key, &encrypt_iv)?,
+        true,
+        write_timeout,
+        &stats,
+    )
+    .await;
+    let error = result.err().context("expected timeout error")?;
+    assert!(error.is::<tokio::time::error::Elapsed>());
+    assert_eq!(started.elapsed(), write_timeout);
+    let mut expected_payload = payload.to_vec();
+    let mut dec = make(&decrypt_key, &decrypt_iv)?;
+    let mut enc = make(&encrypt_key, &encrypt_iv)?;
+    wire::crypt(&mut dec, &mut expected_payload);
+    wire::crypt(&mut enc, &mut expected_payload);
+    let mut expected = vec![0x17, 3, 3, 0, payload.len() as u8];
+    expected.extend_from_slice(&expected_payload[..3]);
+    assert_eq!(writer.out, expected);
+    let summary = stats.summary();
+    assert_eq!(summary["downloaded_bytes"], 3);
+    assert_eq!(summary["client_writes"], 0);
+    assert_eq!(summary["initiator"], "client_write_idle");
+    assert_eq!(summary["initiator_detail"], "timed_out");
+    assert!(!summary["first_dn_us"].is_null());
+    assert!(!summary["last_dn_us"].is_null());
+    assert_eq!(stats.client_write_progress.load(Relaxed), 8);
+    assert_eq!(counters.downstream_tx_bytes.load(Relaxed), 8);
+    assert_eq!(counters.media_delivered_bytes.load(Relaxed), 3);
+    assert_eq!(counters.media_write_failures.load(Relaxed), 1);
+    assert_eq!(counters.media_slow_writes.load(Relaxed), 1);
+    assert_eq!(counters.media_slow_write_ms.load(Relaxed), 2500);
+    Ok(())
+}
+
+/// F-09/F-13, INV-03/05. The egress counted_copy path uses the same partial
+/// write helper, so media delivery and TX counters track accepted bytes.
+#[tokio::test(start_paused = true)]
+async fn egress_counted_copy_partial_timeout_aligns_media_and_tx_counter() -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let counters = telemetry::Counters::default();
+    let mut writer = PrefixThenPendingWriter {
+        out: Vec::new(),
+        accept: 3,
+    };
+    let last_activity_ms = AtomicU64::new(0);
+    let rx_counter = AtomicU64::new(0);
+    let tx_counter = AtomicU64::new(0);
+    let retrans_counter = AtomicU64::new(0);
+    let started = Instant::now();
+    let idle = Duration::from_millis(2500);
+    let result = counted_copy(
+        b"abcde".as_slice(),
+        &mut writer,
+        idle,
+        started,
+        &last_activity_ms,
+        &rx_counter,
+        &tx_counter,
+        None,
+        &retrans_counter,
+        Some(&counters),
+    )
+    .await;
+    let error = result.err().context("expected timeout error")?;
+    assert!(error.is::<tokio::time::error::Elapsed>());
+    assert_eq!(started.elapsed(), idle);
+    assert_eq!(writer.out, b"abc");
+    assert_eq!(rx_counter.load(Relaxed), 5);
+    assert_eq!(tx_counter.load(Relaxed), 3);
+    assert_eq!(counters.media_delivered_bytes.load(Relaxed), 3);
+    assert_eq!(counters.media_write_failures.load(Relaxed), 1);
+    assert_eq!(counters.media_slow_writes.load(Relaxed), 1);
+    assert_eq!(counters.media_slow_write_ms.load(Relaxed), 2500);
     Ok(())
 }
