@@ -25,7 +25,10 @@ COPY tests/vectors/prototype ./tests/vectors/prototype
 COPY tests/inv ./tests/inv
 ARG MTEVIL_VERSION=0.1.0-dev
 ENV MTEVIL_BUILD_VERSION=${MTEVIL_VERSION}
-RUN cargo build --release --locked -p mtevil-data-plane --bin mtevil
+# COPY may preserve older source mtimes than the dependency-layer artifacts;
+# touch real sources so Cargo rebuilds workspace crates/binary, not dependencies.
+RUN find crates -name '*.rs' -exec touch {} + \
+    && cargo build --release --locked -p mtevil-data-plane --bin mtevil
 
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
 ARG MTEVIL_VERSION=0.1.0-dev
