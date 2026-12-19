@@ -1479,3 +1479,37 @@ wire-точность. Перебор высоких портов сгорает
 | Байтовый бюджет очередей ME | Не измерялся локально; текущая очередь ограничена 64 сообщениями на сессию и сбрасывает медленного клиента, но размер сообщения переменный | Нужен стенд с медленным и быстрым клиентом и замером RSS/отказов; код не менялся |
 
 Проверки: новый измерительный тест проходит; `cargo fmt --check`/clippy/workspace-тесты будут подтверждены в CI. Ограничение: один локальный прогон, без p50/p95/p99 и без реального ME-стенда; PR 7 (разделение модулей) в этот PR не входит.
+## 2026-12-19 · Оптимизация GitHub Actions CI (`perf/ci-optimization`)
+
+Метод: локальные Python-тесты и три реальных запуска GitHub Actions (полный CI, сокращённый data-plane PR, docs-only PR). Docker-сборки и deploy-тесты выполнялись на `ubuntu-latest` в GitHub Actions; в локальном окружении Docker отсутствует.
+
+### Исходные показатели (CI #50521495001)
+- Общее время: 8m40s по журналу (created→updated 8m51s); Rust/Clippy/Tests ~56s; Docker build ~83s; deploy suite ~390s (79 тестов последовательно).
+- Крупнейшие deploy-тесты: v0.4.0 update matrix 131.5s, v0.4.1 update matrix 64.2s, WebProxy/tproxy 54.6s, token rotation Edge/Egress 48.3s, two-image rollback 31.3s, WSS/shared-443 29.5s.
+- Runner-minutes по job'ам (округление вверх): scope 1 + check 1 + Docker Build & Deploy 9 + CI result 1 = **12**.
+
+### Изменения и результаты
+- `scripts/ci_scope.py`: категории путей и наборы проверок (docs → hygiene; data-plane/tests → rust+docker+deploy smoke; proto/me-pool/egress → rust+docker+deploy smoke+fuzz; guard → rust+docker+deploy smoke; deploy/ и Dockerfile → docker+полный deploy suite; Cargo.toml/Cargo.lock, workflow, release-файлы и неизвестные пути → полный CI); объединение нескольких категорий; тесты в `scripts/test_ci_scope.py` проверяют правила и распределение всех 79 deploy-тестов по группам без потерь и дублей.
+- `deploy/run_tests.py`: режимы `--suite unit|smoke|integration|upgrade|full` и `--jobs N`; без аргументов — прежний `full`. Группы: unit 70, smoke 4 (старт контейнера, Direct, Edge/Egress + probe-telegram, проверка конфигурации/cover, корректная остановка), integration 2 (WebProxy/tproxy, WSS/shared-443), upgrade 3 (v0.4.0→HEAD, v0.4.1→HEAD, two-image rollback). Параллельные workers получают disjoint-диапазоны портов и уникальные compose-проекты/образы/тома.
+- `ci.yml`: Docker-образ собирается один раз; при smoke-only scope выполняется inline в Docker job, при полном deploy — параллельная matrix `smoke`/`integration`/`upgrade` с передачей образа через artifact; unit выполняется в scope job. `CI result` строго проверяет выбранные job'ы и matrix. Добавлены `workflow_call`, `workflow_dispatch`, ночной `schedule`; Docker GHA cache пишется на main/scheduled/manual запусках и читается в PR.
+- `release.yml`: перед публикацией добавлен обязательный `preflight` с вызовом полного `ci.yml`; при ошибке CI job публикации блокируется.
+- `Dockerfile`: отдельный слой сторонних Rust-зависимостей по манифестам и dummy-исходникам; изменения исходников пересобирают только workspace-крейты и бинарник; `--locked`, digest'ы и версия Rust сохранены.
+
+### Замеры после
+
+| Сценарий | Время | Runner-minutes | Результат |
+|---|---:|---:|---|
+| Полный CI (PR #14, critical files, все jobs) | 3m55s (235s) | 16 | success |
+| Полный CI (повтор с concurrent probe, худший случай) | 3m46s (227s) | 18 | success |
+| Обычный Rust/data-plane PR (временный PR, smoke inline) | 2m34s (154s) | 6 | success |
+| Docs-only PR (временный PR) | 23s | 2 | success |
+
+- Декомпозиция полного CI: Docker build step 6s при прогретом GHA cache (холодный data-plane build step 52s), smoke 46-58s, integration 60-65s, upgrade 136-144s, fuzz 145-153s при 6 параллельных workers (11 целей, 60s каждая), security 182-198s, Rust/Clippy 49-57s, unit 10-11s.
+- Цели достигнуты: обычный Rust PR ≤3 мин (2m34s), docs ≤30s (23s), полный CI ≤5 мин (3m46-3m55s). Увеличение runner-minutes в полном CI относительно #50521495001 связано с тем, что baseline PR #13 не запускал security/fuzz (они skipped); после включения полного набора jobs и параллелизации matrix суммарная billed-оценка 16-18 минут.
+- Временные PR для проверки scope (#15 docs, #16/#17 data-plane) закрыты без merge, ветки удалены; merge/release PR #14 не выполнялись.
+
+### Ограничения
+- GitHub-hosted runner timings включают очередь и вариативность; при одновременном запуске двух workflow полный CI занял 3m46s против 3m55s в одиночном прогретом прогоне.
+- Первый холодный Docker build после смены Dockerfile/исходников дольше (data-plane probe: build step 52s); ускорение слоя зависимостей зависит от доступности GHA cache на основной ветке.
+- Кэш Docker на PR только читается; запись выполняется на main/schedule/dispatch, поэтому первый PR после смены Dockerfile может быть холодным.
+- `workflow_dispatch`, `schedule` и `workflow_call` проверены статически/юнит-тестами scope; отдельный tag-release запуск не выполнялся (release запрещён условиями задачи).
