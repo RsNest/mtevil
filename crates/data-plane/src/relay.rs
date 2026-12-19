@@ -260,6 +260,7 @@ pub(crate) async fn relay_client(
     let relay = RelayStats {
         counters: Some(state.counters.clone()),
         client_fd,
+        media_dc: transport.dc < 0,
         upstream_fd,
         diagnostics: state.diagnostics,
         ..RelayStats::default()
@@ -439,6 +440,7 @@ pub(crate) struct RelayStats {
     pub(crate) first_up_frame_len: std::sync::atomic::AtomicU64,
     pub(crate) first_dn_frame_len: std::sync::atomic::AtomicU64,
     pub(crate) counters: Option<Arc<telemetry::Counters>>,
+    pub(crate) media_dc: bool,
     pub(crate) client_fd: Option<i32>,
     pub(crate) upstream_fd: Option<i32>,
     pub(crate) diagnostics: bool,
@@ -468,6 +470,7 @@ impl Default for RelayStats {
             first_up_frame_len: AtomicU64::new(0),
             first_dn_frame_len: AtomicU64::new(0),
             counters: None,
+            media_dc: false,
             client_fd: None,
             upstream_fd: None,
             diagnostics: false,
@@ -857,6 +860,65 @@ pub(crate) async fn upload<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         stats.stamp(&stats.first_up_us, &stats.last_up_us);
     }
 }
+/// Observe only transfers routed to a media DC. Do not retain client identifiers
+/// or payload. A read gap ends on the next nonempty read, never on EOF.
+struct MediaProgress<'a> {
+    counters: &'a telemetry::Counters,
+    last_write: Option<Instant>,
+    burst_bytes: usize,
+}
+
+impl<'a> MediaProgress<'a> {
+    const PAUSE: Duration = Duration::from_secs(2);
+    const BULK: usize = 64 * 1024;
+
+    fn new(counters: &'a telemetry::Counters) -> Self {
+        Self {
+            counters,
+            last_write: None,
+            burst_bytes: 0,
+        }
+    }
+
+    fn received(&mut self, now: Instant) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(last) = self.last_write {
+            let gap = now.saturating_duration_since(last);
+            if gap >= Self::PAUSE {
+                if self.burst_bytes >= Self::BULK {
+                    self.counters.media_read_gaps.fetch_add(1, Relaxed);
+                    self.counters
+                        .media_read_gap_ms
+                        .fetch_add(gap.as_millis() as u64, Relaxed);
+                }
+                self.burst_bytes = 0;
+            }
+        }
+    }
+
+    fn written(&mut self, started: Instant, bytes: usize, success: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(started);
+        if elapsed >= Self::PAUSE {
+            self.counters.media_slow_writes.fetch_add(1, Relaxed);
+            self.counters
+                .media_slow_write_ms
+                .fetch_add(elapsed.as_millis() as u64, Relaxed);
+            self.burst_bytes = 0;
+        }
+        if success {
+            self.last_write = Some(now);
+            self.burst_bytes = self.burst_bytes.saturating_add(bytes);
+            self.counters
+                .media_delivered_bytes
+                .fetch_add(bytes as u64, Relaxed);
+        } else {
+            self.counters.media_write_failures.fetch_add(1, Relaxed);
+        }
+    }
+}
+
 pub(crate) async fn download<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     mut r: R,
     mut w: W,
@@ -868,6 +930,11 @@ pub(crate) async fn download<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 ) -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
     const RETRANS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+    let mut media = stats
+        .counters
+        .as_deref()
+        .filter(|_| stats.media_dc)
+        .map(MediaProgress::new);
     let mut frame_buf = vec![0u8; 5 + wire::MAX_RECORD];
     frame_buf[0] = 0x17;
     frame_buf[1] = 3;
@@ -901,6 +968,9 @@ pub(crate) async fn download<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         }
         if let Some(counters) = &stats.counters {
             counters.upstream_rx_bytes.fetch_add(n as u64, Relaxed);
+        }
+        if let Some(progress) = &mut media {
+            progress.received(Instant::now());
         }
         stats.dc_reads.fetch_add(1, Relaxed);
         stats.record_activity();
@@ -937,7 +1007,12 @@ pub(crate) async fn download<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         } else {
             &frame_buf[5..5 + n]
         };
-        match timeout(write_timeout, w.write_all(bytes)).await {
+        let started = media.as_ref().map(|_| Instant::now());
+        let write = timeout(write_timeout, w.write_all(bytes)).await;
+        if let (Some(progress), Some(start)) = (&mut media, started) {
+            progress.written(start, n, matches!(&write, Ok(Ok(()))));
+        }
+        match write {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 if let Some(counters) = &stats.counters {
@@ -1007,7 +1082,9 @@ pub(crate) async fn counted_copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     tx_counter: &std::sync::atomic::AtomicU64,
     write_fd: Option<i32>,
     retrans_counter: &std::sync::atomic::AtomicU64,
+    media_counters: Option<&telemetry::Counters>,
 ) -> Result<()> {
+    let mut media = media_counters.map(MediaProgress::new);
     use std::sync::atomic::Ordering::Relaxed;
     const RETRANS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
     let mut buf = [0; wire::MAX_RECORD];
@@ -1043,7 +1120,15 @@ pub(crate) async fn counted_copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             return Ok(());
         }
         rx_counter.fetch_add(n as u64, Relaxed);
+        let started = media.as_mut().map(|progress| {
+            let now = Instant::now();
+            progress.received(now);
+            now
+        });
         let res = timeout(idle, w.write_all(&buf[..n])).await;
+        if let (Some(progress), Some(start)) = (&mut media, started) {
+            progress.written(start, n, matches!(&res, Ok(Ok(()))));
+        }
         if res.is_err()
             || res.as_ref().is_ok_and(|r| r.is_err())
             || last_retrans_sample.elapsed() >= RETRANS_SAMPLE_INTERVAL
@@ -1058,5 +1143,40 @@ pub(crate) async fn counted_copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             .min(u128::from(u64::MAX)) as u64;
         last_activity_ms.store(done_ms, Relaxed);
         tx_counter.fetch_add(n as u64, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod media_progress_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn gaps_require_bulk_and_resume_and_exclude_slow_writes() {
+        let c = telemetry::Counters::default();
+        let mut p = MediaProgress::new(&c);
+        let pause = MediaProgress::PAUSE;
+        tokio::time::advance(pause).await;
+        p.received(Instant::now());
+        p.written(Instant::now(), 128, true);
+        tokio::time::advance(pause).await;
+        p.received(Instant::now());
+        for _ in 0..4 {
+            p.written(Instant::now(), 16384, true);
+        }
+        tokio::time::advance(pause).await;
+        assert_eq!(c.snapshot_json("direct")["media_read_gaps"], 0);
+        p.received(Instant::now());
+        let start = Instant::now();
+        tokio::time::advance(pause).await;
+        p.written(start, 1024, true);
+        p.received(Instant::now());
+        p.written(Instant::now(), 88, false);
+        let snap = c.snapshot_json("direct");
+        assert_eq!(snap["media_read_gaps"], 1);
+        assert_eq!(snap["media_read_gap_ms"], 2000);
+        assert_eq!(snap["media_slow_writes"], 1);
+        assert_eq!(snap["media_slow_write_ms"], 2000);
+        assert_eq!(snap["media_write_failures"], 1);
+        assert_eq!(snap["media_delivered_bytes"], 66688);
     }
 }

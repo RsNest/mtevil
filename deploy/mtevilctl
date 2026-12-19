@@ -33,6 +33,7 @@ print_help() {
 Управление установкой mtevil (mtevilctl)
 
 Команды:
+  mtevilctl doctor --compare a.json b.json   Сравнить два сохранённых замера без Docker
   mtevilctl doctor --media 30  Измерить трафик всех подключений за 30 секунд
   mtevilctl doctor --all-dcs   Проверить Telegram DC 1–5 и время ответа
   mtevilctl doctor [--json]   Проверить HTTPS, Telegram DC 2 и счётчики соединений

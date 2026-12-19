@@ -119,3 +119,97 @@ class MediaDoctorTests(unittest.TestCase):
         for raw in ("", "[]", '{"status":"ok","dc":1}', '{"status":"error","dc":2}'):
             with patch.object(setup, "run_telegram_probe", return_value=Mock(returncode=0, stdout=raw)):
                 self.assertEqual(setup.probe_dc([], "svc", 2), {"ok": False, "rtt_ms": None})
+
+
+class QualityTests(unittest.TestCase):
+    @staticmethod
+    def report(seconds=30, **fields):
+        delta = dict.fromkeys(setup.MEDIA_FIELDS, 0)
+        delta.update(downstream_tx_bytes=10 * 1024**2, upstream_rx_bytes=10 * 1024**2,
+                     media_delivered_bytes=9 * 1024**2, downstream_retrans_segs=15,
+                     failed_sessions=1, completed_sessions=3, media_read_gaps=2)
+        delta.update(fields)
+        return {"role": "edge", "media": {"elapsed_ms": seconds * 1000, "delta": delta},
+                "dcs": {"2": {"ok": True, "rtt_ms": 150}}}
+
+    def test_comparison_normalizes_duration_and_volume(self):
+        a = self.report()
+        b = self.report(60, media_slow_writes=2, media_slow_write_ms=5000)
+        b["dcs"]["2"] = {"ok": False, "rtt_ms": None}
+        result = setup.compare_measurements(a, b)
+        self.assertEqual(result["metrics"]["read_gaps_per_min"], {"before": 4, "after": 2, "change": -2})
+        self.assertEqual(result["metrics"]["media_bytes_per_sec"]["change"], -157286.4)
+        self.assertEqual(result["metrics"]["downstream_retrans_per_mib"]["after"], 1.5)
+        self.assertEqual(result["metrics"]["failed_percent"]["after"], 25)
+        advice = " ".join(result["recommendations"])
+        for text in ("Edge → Egress", "прокси → клиент", "DC 2", "скорость медиа ниже"):
+            self.assertIn(text, advice)
+
+    def test_legacy_and_no_activity(self):
+        idle = self.report(media_delivered_bytes=0, media_read_gaps=0, downstream_tx_bytes=0,
+                           completed_sessions=0, failed_sessions=0)
+        old = self.report()
+        for key in setup.MEDIA_FIELDS:
+            del old["media"]["delta"][key]
+        result = setup.compare_measurements(idle, old)
+        for key in ("read_gaps_per_min", "media_bytes_per_sec", "failed_percent", "downstream_retrans_per_mib"):
+            self.assertNotIn(key, result["metrics"])
+        self.assertIn("Нет детальных", " ".join(result["recommendations"]))
+        self.assertIn("не видно", " ".join(setup.recommendations(idle)))
+
+    def test_quiet_tail_requires_previous_progress(self):
+        sample = dict(started_unix_ms=1000, ts_unix_ms=2000, downstream_tx_bytes=0,
+                      upstream_rx_bytes=0, media_delivered_bytes=0)
+        mid = dict(sample, ts_unix_ms=5000, media_delivered_bytes=65536)
+        end = dict(mid, ts_unix_ms=8000)
+        self.assertEqual(setup.observed_window(sample, mid, end)["quiet_tail_ms"], 3000)
+        for other in (None, dict(mid, started_unix_ms=3000), dict(mid, ts_unix_ms=7000),
+                      dict(mid, media_delivered_bytes=0)):
+            self.assertNotIn("quiet_tail_ms", setup.observed_window(sample, other, end))
+        self.assertNotIn("quiet_tail_ms", setup.observed_window(sample, mid, dict(end, media_delivered_bytes=65537)))
+
+    def test_cli_offline_and_private(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(setup, "run", side_effect=AssertionError):
+            a, b = Path(d) / "wifi.json", Path(d) / "lte.json"
+            first, second = self.report(), self.report(45)
+            first["dcs"]["2"]["details"] = "private"
+            second["recommendations"] = ["private"]
+            second["media"]["delta"]["private"] = 42
+            a.write_text(json.dumps(first))
+            b.write_text(json.dumps(second))
+            cmd = ["doctor", "--compare", str(a), str(b)]
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(setup.main(cmd + ["--json"]), 0)
+                self.assertNotIn("private", out.getvalue())
+                self.assertEqual(json.loads(out.getvalue())["elapsed_ms"], [30000, 45000])
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(setup.main(cmd), 0)
+                self.assertIn("DC 2", out.getvalue())
+                self.assertIn("Скорость медиа", out.getvalue())
+            for content, code in ((dict(second, role="egress"), "different_roles"),
+                                  (self.report(failed_sessions=-1), "invalid_measurement"),
+                                  (self.report(media_read_gaps=True), "invalid_measurement"),
+                                  ({"role": "direct", "media": {"error": "counter_reset"}}, "invalid_measurement"),
+                                  ([], "invalid_measurement")):
+                b.write_text(json.dumps(content))
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(setup.main(cmd + ["--json"]), 1)
+                    self.assertEqual(json.loads(out.getvalue()), {"error": code})
+
+    def test_synthetic_counter_deltas(self):
+        first = dict.fromkeys(setup.MEDIA_FIELDS, 100)
+        first.update(downstream_tx_bytes=10, upstream_rx_bytes=12, started_unix_ms=2000, ts_unix_ms=3000)
+        last = dict(first, media_read_gaps=101, media_read_gap_ms=2150, media_delivered_bytes=200000, ts_unix_ms=8000)
+        result = setup.media_interval(first, last)
+        self.assertEqual(result["delta"]["media_read_gaps"], 1)
+        self.assertEqual(result["delta"]["media_read_gap_ms"], 2050)
+        self.assertIn("2050", " ".join(setup.media_lines("direct", result)))
+
+    def test_only_shared_dc_results_compared(self):
+        a, b = self.report(), self.report()
+        b["dcs"]["2"]["rtt_ms"] = 210
+        a["dcs"]["1"] = {"ok": True, "rtt_ms": 120}
+        result = setup.compare_measurements(a, b)
+        self.assertEqual(list(result["dcs"]), ["2"])
+        self.assertEqual(result["dcs"]["2"]["change_ms"], 60)
+        self.assertIn("Списки DC различаются", " ".join(result["recommendations"]))

@@ -99,6 +99,12 @@ pub struct Counters {
     pub replay_flush_failed: AtomicU64,
     pub forced_close: AtomicU64,
     dc_rotation: [std::sync::atomic::AtomicUsize; 5],
+    pub media_delivered_bytes: AtomicU64,
+    pub media_read_gaps: AtomicU64,
+    pub media_read_gap_ms: AtomicU64,
+    pub media_slow_writes: AtomicU64,
+    pub media_slow_write_ms: AtomicU64,
+    pub media_write_failures: AtomicU64,
     pub dc_backup_started: AtomicU64,
     pub dc_backup_won: AtomicU64,
     pub dc_self_check_ok: AtomicU64,
@@ -215,7 +221,7 @@ impl Counters {
                 "mode": "disabled",
             }),
         };
-        json!({
+        let mut snapshot = json!({
             "role": role,
             "started_unix_ms": started_unix_ms,
             "ts_unix_ms": now_unix_ms,
@@ -280,7 +286,22 @@ impl Counters {
                 })
                 .unwrap_or(Value::Null),
             "me": me_json,
-        })
+        });
+        for (key, counter) in self.media_metrics() {
+            snapshot[key] = Value::from(counter.load(Ordering::Relaxed));
+        }
+        snapshot
+    }
+
+    fn media_metrics(&self) -> [(&'static str, &AtomicU64); 6] {
+        [
+            ("media_delivered_bytes", &self.media_delivered_bytes),
+            ("media_read_gaps", &self.media_read_gaps),
+            ("media_read_gap_ms", &self.media_read_gap_ms),
+            ("media_slow_writes", &self.media_slow_writes),
+            ("media_slow_write_ms", &self.media_slow_write_ms),
+            ("media_write_failures", &self.media_write_failures),
+        ]
     }
 
     pub fn render_prometheus_with_me(
@@ -349,7 +370,10 @@ impl Counters {
         for (name, value) in [
             ("dc_backup_started", &self.dc_backup_started),
             ("dc_backup_won", &self.dc_backup_won),
-        ] {
+        ]
+        .into_iter()
+        .chain(self.media_metrics())
+        {
             let _ = writeln!(out, "# TYPE mtevil_{name}_total counter");
             let _ = writeln!(out, "mtevil_{name}_total {}", value.load(Ordering::Relaxed));
         }

@@ -657,6 +657,7 @@ async fn egress_connection_after_magic<E: AsyncRead + AsyncWrite + Unpin>(
             &counters.upstream_tx_bytes,
             dc_fd,
             &counters.upstream_retrans_segs,
+            None,
         ),
         counted_copy(
             dr,
@@ -668,6 +669,7 @@ async fn egress_connection_after_magic<E: AsyncRead + AsyncWrite + Unpin>(
             &counters.downstream_tx_bytes,
             edge_fd,
             &counters.downstream_retrans_segs,
+            (raw_dc_id < 0).then_some(&*counters),
         ),
     )?;
     Ok(())
