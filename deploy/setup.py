@@ -3938,27 +3938,26 @@ def compare_measurements(first: dict, second: dict) -> dict:
             pairs[key] = {"before": a[key], "after": b[key], "change": round(b[key] - a[key], 2)}
     common = {dc: {"before": result, "after": second["dcs"][dc]}
               for dc, result in first["dcs"].items() if dc in second["dcs"]}
-    advice = recommendations(second)
-    slower = []
-    for dc, pair in common.items():
+    for key, field in (("read_gaps_per_min", "media_read_gaps"),
+                       ("slow_writes_per_min", "media_slow_writes"),
+                       ("write_failures_per_min", "media_write_failures")):
+        if key in pairs:
+            pairs[key]["counts"] = [item["media"]["delta"][field] for item in (first, second)]
+    for pair in common.values():
         old, new = pair["before"]["rtt_ms"], pair["after"]["rtt_ms"]
         if old is not None and new is not None:
             pair["change_ms"] = new - old
-            if new > old:
-                slower.append(dc)
-    if slower:
-        advice.append(f"Вторая проба заняла больше времени для DC {', '.join(slower)}. Повторите --all-dcs несколько раз с одного сервера, чтобы проверить устойчивость разницы.")
-    if not a.get("media_bytes_per_sec") or not b.get("media_bytes_per_sec"):
-        advice.insert(0, "Для сравнения медиа нужны две активные загрузки. Общий трафик включает других пользователей.")
-    elif b["media_bytes_per_sec"] < a["media_bytes_per_sec"]:
-        advice.insert(0, "Во втором замере скорость медиа ниже. Повторите серию с файлами близкого размера при одинаковой нагрузке.")
-    for key, name in (("read_gaps_per_min", "пауз чтения"), ("slow_writes_per_min", "долгих записей")):
-        if pairs.get(key, {}).get("change", 0) > 0:
-            advice.insert(0, f"Во втором замере больше {name} в минуту. Проверьте, повторяется ли разница при одинаковой длительности загрузки.")
+    advice = []
+    if not first["media"].get("quiet_tail_ms") and not second["media"].get("quiet_tail_ms"):
+        if not a.get("media_bytes_per_sec") and b.get("media_bytes_per_sec"):
+            advice.append("В первом замере нет данных о передаче медиа. Повторите его с новым файлом.")
+        elif b.get("media_bytes_per_sec") and b["media_bytes_per_sec"] < a.get("media_bytes_per_sec", 0):
+            advice.append("Скорость медиа снизилась. Повторите серию с файлами близкого размера при одинаковой нагрузке.")
+    elif not second["media"].get("quiet_tail_ms"):
+        advice.append("Первый замер закончился без передачи медиа. Выберите файл, который будет скачиваться весь интервал.")
     if first["dcs"].keys() != second["dcs"].keys():
         advice.append("Списки DC различаются. Для полного сравнения повторите оба замера с --all-dcs.")
-    if first["media"].get("quiet_tail_ms") or second["media"].get("quiet_tail_ms"):
-        advice.insert(0, "Один из замеров закончился без передачи медиа. Для сравнения скорости используйте файл, который будет скачиваться весь интервал.")
+    advice.extend(recommendations(second))
     return {"role": first["role"], "elapsed_ms": [first["media"]["elapsed_ms"], second["media"]["elapsed_ms"]],
             "metrics": pairs, "dcs": common, "recommendations": advice}
 
@@ -3978,14 +3977,23 @@ def run_comparison(paths: list[Path], as_json: bool) -> int:
         print(heading(f"Первый → второй замер ({result['role']}, {first/1000:g} → {second/1000:g} с)"))
         for key, pair in result["metrics"].items():
             fmt = format_rate_ru if key.endswith("_per_sec") else str
-            print(f"  {QUALITY_LABELS[key]} — {fmt(pair['before'])} → {fmt(pair['after'])}")
+            note = ""
+            if "counts" in pair:
+                left, right = pair["counts"]
+                note = f" (за замер {left} → {right})"
+            elif key.endswith("_per_sec") and pair["before"] > 0:
+                note = f" ({100 * pair['change'] / pair['before']:+.1f}%)"
+            print(f"  {QUALITY_LABELS[key]} — {fmt(pair['before'])} → {fmt(pair['after'])}{note}")
         def describe(item):
             if not item["ok"]:
                 return "ошибка"
             return "OK" if item["rtt_ms"] is None else f"{item['rtt_ms']} мс"
 
         for dc, pair in result["dcs"].items():
-            print(f"  DC {dc} — {describe(pair['before'])} → {describe(pair['after'])}")
+            change = f" ({pair['change_ms']:+d} мс)" if "change_ms" in pair else ""
+            print(f"  DC {dc} — {describe(pair['before'])} → {describe(pair['after'])}{change}")
+        if result["recommendations"]:
+            print(heading("Что проверить"))
         for advice in result["recommendations"]:
             print(f"  • {advice}")
     return int("error" in result)

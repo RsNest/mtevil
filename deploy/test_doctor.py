@@ -137,12 +137,12 @@ class QualityTests(unittest.TestCase):
         b = self.report(60, media_slow_writes=2, media_slow_write_ms=5000)
         b["dcs"]["2"] = {"ok": False, "rtt_ms": None}
         result = setup.compare_measurements(a, b)
-        self.assertEqual(result["metrics"]["read_gaps_per_min"], {"before": 4, "after": 2, "change": -2})
+        self.assertEqual(result["metrics"]["read_gaps_per_min"], {"before": 4, "after": 2, "change": -2, "counts": [2, 2]})
         self.assertEqual(result["metrics"]["media_bytes_per_sec"]["change"], -157286.4)
         self.assertEqual(result["metrics"]["downstream_retrans_per_mib"]["after"], 1.5)
         self.assertEqual(result["metrics"]["failed_percent"]["after"], 25)
         advice = " ".join(result["recommendations"])
-        for text in ("Edge → Egress", "прокси → клиент", "DC 2", "скорость медиа ниже"):
+        for text in ("Edge → Egress", "прокси → клиент", "DC 2", "Скорость медиа снизилась"):
             self.assertIn(text, advice)
 
     def test_legacy_and_no_activity(self):
@@ -186,6 +186,8 @@ class QualityTests(unittest.TestCase):
                 self.assertEqual(setup.main(cmd), 0)
                 self.assertIn("DC 2", out.getvalue())
                 self.assertIn("Скорость медиа", out.getvalue())
+                self.assertIn("за замер 2 → 2", out.getvalue())
+                self.assertIn("-33.3%", out.getvalue())
             for content, code in ((dict(second, role="egress"), "different_roles"),
                                   (self.report(failed_sessions=-1), "invalid_measurement"),
                                   (self.report(media_read_gaps=True), "invalid_measurement"),
