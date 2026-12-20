@@ -1479,3 +1479,11 @@ wire-точность. Перебор высоких портов сгорает
 | Байтовый бюджет очередей ME | Не измерялся локально; текущая очередь ограничена 64 сообщениями на сессию и сбрасывает медленного клиента, но размер сообщения переменный | Нужен стенд с медленным и быстрым клиентом и замером RSS/отказов; код не менялся |
 
 Проверки: новый измерительный тест проходит; `cargo fmt --check`/clippy/workspace-тесты будут подтверждены в CI. Ограничение: один локальный прогон, без p50/p95/p99 и без реального ME-стенда; PR 7 (разделение модулей) в этот PR не входит.
+
+## 2026-12-20 · Stage 4 / PR 7 (шаг 5): разделение тестов и логики me.rs
+
+- `crates/data-plane/src/me.rs` сокращён с 4 676 до 1 262 строк: рабочая логика ME-рантайма/relay осталась в `me.rs`, тесты вынесены в подмодули:
+  - `crates/data-plane/src/me/tests.rs` (2 877 строк) — бывший встроенный `mod tests` (имя пути тестов `me::tests::*` сохранено);
+  - `crates/data-plane/src/me/me_fin_review_tests.rs` (516 строк) — `me_fin_review_tests` и тест `review_me_fin_progress` (его путь стал `me::me_fin_review_tests::review_me_fin_progress`; фильтров CI на старое имя не было).
+- В `me.rs` остались только `#[cfg(test)] mod tests;` и `#[cfg(test)] mod me_fin_review_tests;`. Код тестов не менялся (кроме форматирования), mock ME/HTTP и все проверки сохранены.
+- Проверки: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (data-plane 172 passed/2 ignored + chaos 5 + egress 1 + guard 4 + harness 11 + me-pool 12/1 + proto 19/1; `me::me_fin_review_tests::review_me_fin_progress` passed), `git diff --check`. Протокол/CLI/конфигурация/таймауты не менялись.
