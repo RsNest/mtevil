@@ -187,7 +187,15 @@ impl MeSession {
             shared: self.shared.clone(),
             closed: false,
         };
-        (MeSessionReceiver { rx, queued_bytes }, sender)
+        (
+            MeSessionReceiver {
+                conn_id: self.conn_id,
+                shared: self.shared.clone(),
+                rx,
+                queued_bytes,
+            },
+            sender,
+        )
     }
 
     fn send_close_once(&mut self) {
@@ -195,26 +203,7 @@ impl MeSession {
             return;
         }
         self.closed = true;
-        let removed = {
-            let mut map = self
-                .shared
-                .sessions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            map.remove(&self.conn_id).is_some()
-        };
-        if removed && self.shared.alive.load(Ordering::Relaxed) {
-            if let Err(mpsc::error::TrySendError::Full(_)) = self
-                .shared
-                .out_tx
-                .try_send(encode_close_ext(self.conn_id).to_vec())
-            {
-                self.shared
-                    .counters
-                    .dropped_close_ext
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        finish_local_session(&self.shared, self.conn_id);
     }
 }
 
@@ -226,8 +215,16 @@ impl Drop for MeSession {
 
 /// Receive half of a split `MeSession`.
 pub struct MeSessionReceiver {
+    conn_id: u64,
+    shared: Arc<ConnShared>,
     rx: mpsc::Receiver<MeInboundEvent>,
     queued_bytes: Arc<AtomicUsize>,
+}
+
+impl Drop for MeSessionReceiver {
+    fn drop(&mut self) {
+        finish_local_session(&self.shared, self.conn_id);
+    }
 }
 
 impl MeSessionReceiver {
@@ -295,26 +292,7 @@ impl MeSessionSender {
             return;
         }
         self.closed = true;
-        let removed = {
-            let mut map = self
-                .shared
-                .sessions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            map.remove(&self.conn_id).is_some()
-        };
-        if removed && self.shared.alive.load(Ordering::Relaxed) {
-            if let Err(mpsc::error::TrySendError::Full(_)) = self
-                .shared
-                .out_tx
-                .try_send(encode_close_ext(self.conn_id).to_vec())
-            {
-                self.shared
-                    .counters
-                    .dropped_close_ext
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        finish_local_session(&self.shared, self.conn_id);
     }
 }
 
@@ -555,8 +533,7 @@ impl MeConnection {
                         );
                     }
                     RpcMessage::CloseExt { conn_id } => {
-                        let mut map = shared_r.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                        map.remove(&conn_id);
+                        finish_remote_session(&shared_r, conn_id);
                     }
                     RpcMessage::Ping { ping_id } => {
                         let _ = out_tx_r.try_send(encode_pong(ping_id).to_vec());
@@ -721,24 +698,55 @@ impl MeConnection {
     }
 }
 
+fn remove_session(shared: &Arc<ConnShared>, conn_id: u64) -> Option<SessionEntry> {
+    shared
+        .sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&conn_id)
+}
+
+fn send_close_ext(shared: &Arc<ConnShared>, out_tx: &mpsc::Sender<Vec<u8>>, conn_id: u64) {
+    if !shared.alive.load(Ordering::Relaxed) {
+        return;
+    }
+    // INV-03: never block the shared ME reader/writer; count queue overflow.
+    match out_tx.try_send(encode_close_ext(conn_id).to_vec()) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            shared
+                .counters
+                .dropped_close_ext
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+    }
+}
+
+/// Local termination (session/sender close or receiver drop): the handle that
+/// removes the session from the table owns the single RPC_CLOSE_EXT attempt.
+fn finish_local_session(shared: &Arc<ConnShared>, conn_id: u64) {
+    if remove_session(shared, conn_id).is_some() {
+        send_close_ext(shared, &shared.out_tx, conn_id);
+    }
+}
+
+/// Remote RPC_CLOSE_EXT: remove without echoing a CLOSE back (INV-05).
+fn finish_remote_session(shared: &Arc<ConnShared>, conn_id: u64) {
+    let _ = remove_session(shared, conn_id);
+}
+
 fn drop_slow_session(shared: &Arc<ConnShared>, out_tx: &mpsc::Sender<Vec<u8>>, conn_id: u64) {
-    // INV-03: slow client must never stall the shared ME reader loop.
+    // Only the participant that atomically removes the session counts it as a
+    // new backpressure victim and sends the single CLOSE_EXT (INV-01/02/04).
+    if remove_session(shared, conn_id).is_none() {
+        return;
+    }
     shared
         .counters
         .backpressure_drops
         .fetch_add(1, Ordering::Relaxed);
-    {
-        let mut map = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&conn_id);
-    }
-    if let Err(mpsc::error::TrySendError::Full(_)) =
-        out_tx.try_send(encode_close_ext(conn_id).to_vec())
-    {
-        shared
-            .counters
-            .dropped_close_ext
-            .fetch_add(1, Ordering::Relaxed);
-    }
+    send_close_ext(shared, out_tx, conn_id);
 }
 
 fn deliver_session_event(
@@ -773,13 +781,18 @@ fn deliver_session_event(
     match tx.try_send(event) {
         Ok(()) => {}
         Err(mpsc::error::TrySendError::Full(_)) => {
-            queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            if bytes > 0 {
+                queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            }
             drop_slow_session(shared, out_tx, conn_id);
         }
         Err(mpsc::error::TrySendError::Closed(_)) => {
-            queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
-            let mut map = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            map.remove(&conn_id);
+            if bytes > 0 {
+                queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            }
+            // Receiver disappeared: this is local termination; idempotent if
+            // MeSessionReceiver::drop already won the table removal.
+            finish_local_session(shared, conn_id);
         }
     }
 }
@@ -792,9 +805,11 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
 }
 
 fn shutdown_shared(shared: &Arc<ConnShared>) {
-    shared.alive.store(false, Ordering::Relaxed);
     {
         let mut map = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        // Transition connection state and clear the table atomically so no
+        // session can be registered after shutdown (INV-02/05 lifecycle).
+        shared.alive.store(false, Ordering::Relaxed);
         map.clear();
     }
     let _ = shared.shutdown_tx.send(true);
@@ -958,8 +973,15 @@ mod queue_budget_tests {
             "closed receiver must return reserved bytes"
         );
         ensure!(conn.active_sessions() == 0);
+        // The session was active locally when its receiver disappeared; the
+        // single owner that removed it must emit exactly one RPC_CLOSE_EXT.
+        let close2 = out_rx.try_recv().context("close_ext on closed receiver")?;
+        ensure!(!close2.is_empty());
         sender2.close();
-        ensure!(out_rx.try_recv().is_err());
+        ensure!(
+            out_rx.try_recv().is_err(),
+            "sender close must not emit a duplicate after receiver close"
+        );
         Ok(())
     }
 
