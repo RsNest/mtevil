@@ -1559,3 +1559,12 @@ wire-точность. Перебор высоких портов сгорает
 - Добавлен `docs/adr/007-module-boundaries.md`: карта полей `State` по группам (доступ, покрытие, маршрутизация, лимиты, replay/счётчики, ME, телеметрия), зависимости `serve`/`relay`/`connect`/`me`/фоновых задач и план поэтапного механического разделения без изменения протокола/CLI/конфигурации/отчётов.
 - Зафиксировано решение по `deploy/setup.py`: оставить единым файлом, пока не будет воспроизводимой проверки состава релизных ассетов, `SHA256SUMS`, установки, обновления и отката на чистой системе; в релизе публикуется отдельный `setup.py` и self-update скачивает его целиком.
 - Проверки: `python3 scripts/check_repo_hygiene.py`, `git diff --check` (docs-only). Код, тесты, таймауты и протокол не менялись; следующие шаги — `background.rs`, `access.rs`, явные импорты и разнесение тестов отдельными PR.
+
+
+## 2026-12-20 · Stage 4 / PR 7 (шаг 5): разделение тестов и логики me.rs
+
+- `crates/data-plane/src/me.rs` сокращён с 4 676 до 1 262 строк: рабочая логика ME-рантайма/relay осталась в `me.rs`, тесты вынесены в подмодули:
+  - `crates/data-plane/src/me/tests.rs` (2 877 строк) — бывший встроенный `mod tests` (имя пути тестов `me::tests::*` сохранено);
+  - `crates/data-plane/src/me/me_fin_review_tests.rs` (516 строк) — `me_fin_review_tests` и тест `review_me_fin_progress` (его путь стал `me::me_fin_review_tests::review_me_fin_progress`; фильтров CI на старое имя не было).
+- В `me.rs` остались только `#[cfg(test)] mod tests;` и `#[cfg(test)] mod me_fin_review_tests;`. Код тестов не менялся (кроме форматирования), mock ME/HTTP и все проверки сохранены.
+- Проверки: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (data-plane 172 passed/2 ignored + chaos 5 + egress 1 + guard 4 + harness 11 + me-pool 12/1 + proto 19/1; `me::me_fin_review_tests::review_me_fin_progress` passed), `git diff --check`. Протокол/CLI/конфигурация/таймауты не менялись.
