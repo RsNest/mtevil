@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 FULL_DEPLOY = {"docker", *DEPLOY_FLAGS}
 DATA_PLANE = {"rust", "docker", "deploy_smoke"}
 CORE = {"rust", "docker", "deploy_smoke", "fuzz"}
+SENSITIVE_DEPLOY = {"rust", *FULL_DEPLOY}
 
 
 def _load_deploy_runner():
@@ -26,6 +27,8 @@ class ScopeTests(unittest.TestCase):
             "README.md",
             "docs/media-check.md",
             "docs/failure-matrix.md",
+            "docs/releases/v0.5.0.md",
+            "docs/adr/007-module-boundaries.md",
             "task.md",
             "deploy/README.md",
             ".gitignore",
@@ -36,7 +39,11 @@ class ScopeTests(unittest.TestCase):
 
     def test_rust_crate_categories(self):
         for path, expected in {
-            "crates/data-plane/src/main.rs": DATA_PLANE,
+            "crates/data-plane/src/main.rs": SENSITIVE_DEPLOY,
+            "crates/data-plane/src/config.rs": SENSITIVE_DEPLOY,
+            "crates/data-plane/src/access.rs": SENSITIVE_DEPLOY,
+            "crates/data-plane/src/background.rs": SENSITIVE_DEPLOY,
+            "crates/data-plane/src/config/runtime.rs": SENSITIVE_DEPLOY,
             "crates/data-plane/src/relay.rs": DATA_PLANE,
             "tests/inv/chaos_egress.rs": DATA_PLANE,
             "crates/proto/src/wire.rs": CORE,
@@ -74,7 +81,6 @@ class ScopeTests(unittest.TestCase):
             ".github/workflows/ci.yml",
             ".github/workflows/release.yml",
             ".github/announce_release.py",
-            "docs/releases/v0.5.0.md",
             "scripts/ci_scope.py",
             "unknown",
         ):
@@ -87,6 +93,10 @@ class ScopeTests(unittest.TestCase):
             DATA_PLANE | {"fuzz"},
         )
         self.assertEqual(
+            select(["crates/data-plane/src/main.rs", "crates/proto/src/wire.rs"]),
+            SENSITIVE_DEPLOY | {"fuzz"},
+        )
+        self.assertEqual(
             select(["deploy/setup.py", "deny.toml"]),
             FULL_DEPLOY | {"security"},
         )
@@ -96,8 +106,13 @@ class ScopeTests(unittest.TestCase):
         )
         self.assertEqual(
             select(["README.md", "crates/data-plane/src/main.rs"]),
-            DATA_PLANE,
+            SENSITIVE_DEPLOY,
         )
+        self.assertEqual(
+            select(["docs/releases/v0.5.0.md", "crates/data-plane/src/main.rs", "README.md"]),
+            SENSITIVE_DEPLOY,
+        )
+        self.assertEqual(select(["docs/releases/v0.5.0.md", "deploy/setup.py"]), FULL_DEPLOY)
         self.assertEqual(
             select(["crates/data-plane/src/main.rs", "unknown"]),
             set(ALL),
@@ -112,6 +127,51 @@ class ScopeTests(unittest.TestCase):
             ["smoke", "integration", "upgrade"],
         )
         self.assertEqual(deploy_matrix(set()), [])
+
+    def test_scope_uses_complete_diff_without_renames(self):
+        calls = []
+
+        def fake_run(argv, stdout=None, check=False):
+            calls.append(argv)
+            class Result:
+                returncode = 0
+                stdout = b"crates/data-plane/src/main.rs\0README.md\0deleted/old\0"
+            return Result()
+
+        with patch("ci_scope.subprocess.run", side_effect=fake_run), patch.dict(
+            "os.environ", GITHUB_EVENT_NAME="pull_request", BASE_SHA="a" * 40
+        ):
+            self.assertEqual(scope(), ALL)
+        argv = calls[0]
+        self.assertIn("--no-renames", argv)
+        self.assertIn("--name-only", argv)
+        self.assertIn("-z", argv)
+        self.assertEqual(argv[-1], "--")
+        self.assertIn("a" * 40, argv)
+        self.assertIn("HEAD", argv)
+
+    def test_deleted_and_renamed_paths_are_classified(self):
+        # --no-renames reports a rename as delete(old)+add(new); both paths must
+        # be considered, so a rename out of a sensitive file still runs deploy tests.
+        self.assertEqual(
+            select(["crates/data-plane/src/relay.rs", "crates/data-plane/src/main.rs"]),
+            SENSITIVE_DEPLOY,
+        )
+        self.assertEqual(
+            select(["docs/releases/v0.5.0.md", "crates/data-plane/src/config.rs"]),
+            SENSITIVE_DEPLOY,
+        )
+        self.assertEqual(select(["docs/old.md", "unknown/new"]), set(ALL))
+
+    def test_mixed_docs_and_code_does_not_suppress_code_jobs(self):
+        self.assertEqual(
+            select(["docs/media-check.md", "crates/data-plane/src/config.rs", "deploy/setup.py"]),
+            SENSITIVE_DEPLOY | FULL_DEPLOY,
+        )
+        self.assertEqual(
+            select(["README.md", "crates/proto/src/wire.rs"]),
+            CORE,
+        )
 
     def test_fallback(self):
         for event, base in (

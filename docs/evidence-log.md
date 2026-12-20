@@ -1523,3 +1523,8 @@ wire-точность. Перебор высоких портов сгорает
 - Сокращённый data-plane PR (временный PR #24, run 50603183650): `08:41:33 → 08:43:58` = **2m25s (145s)**, success; fuzz/security/deploy matrix skipped, smoke inline в Docker job (Docker job 116s).
 - Docs-only PR (временный PR #25, run 50603183972): `08:41:33 → 08:42:01` = **28s**, success; выполнялись только scope и CI result.
 - Временные PR #24/#25 закрыты без merge, ветки удалены. Цели достигнуты: данные/обычный Rust ≤3 мин, docs ≤30 с, полный CI ≤5 мин. PR #14 оставлен открытым для независимого ревью (merge не выполнялся).
+
+### Повторное ревью CI: уточнение scope и защита от ложных пропусков
+- `scripts/ci_scope.py`: изменения `crates/data-plane/src/{config,main,access,background}.rs` (и одноимённых подкаталогов) теперь выбирают полный deploy-набор (`rust+docker+deploy_unit+deploy_smoke+deploy_integration+deploy_upgrade`), а не только smoke; изменения `deploy/**`, `Dockerfile`, `.dockerignore` — полный deploy; `Cargo.toml`/`Cargo.lock`, release-скрипты/workflow и неизвестные пути — полный CI; `docs/**` (включая `docs/releases/`) остаются docs-only.
+- `git diff --no-renames --name-only -z` сохраняет полное множество путей для удалённых/переименованных файлов; смешанные docs+code объединяют выбранные jobs.
+- `scripts/test_ci_scope.py`: 12 тестов — категории, чувствительные файлы запуска, удаление/переименование, смешанные изменения, fallback, распределение deploy-тестов.
