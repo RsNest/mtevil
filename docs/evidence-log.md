@@ -1479,3 +1479,10 @@ wire-точность. Перебор высоких портов сгорает
 | Байтовый бюджет очередей ME | Не измерялся локально; текущая очередь ограничена 64 сообщениями на сессию и сбрасывает медленного клиента, но размер сообщения переменный | Нужен стенд с медленным и быстрым клиентом и замером RSS/отказов; код не менялся |
 
 Проверки: новый измерительный тест проходит; `cargo fmt --check`/clippy/workspace-тесты будут подтверждены в CI. Ограничение: один локальный прогон, без p50/p95/p99 и без реального ME-стенда; PR 7 (разделение модулей) в этот PR не входит.
+
+## 2026-12-20 · Stage 4 / PR 7 (шаг 7): явные импорты в relay/serve/connect/egress_server/ws_egress/me
+
+- Убран `use super::*` из оставшихся рабочих модулей: `relay.rs`, `serve.rs`, `connect.rs`, `egress_server.rs`, `ws_egress.rs`, `me.rs`. Зависимости от других модулей/крейтов перечислены явно (`crate::...`, `mtevil_*`, `tokio::...`, `std::...`); типы `Instant` сохранены как `tokio::time::Instant`, `Mutex` в `egress_server` — `tokio::sync::Mutex`, как было через glob.
+- Импорты, используемые только тестовыми модулями, помечены `#[cfg(test)]` (или перенесены в тестовый модуль), чтобы production-сборка оставалась без неиспользуемых импортов; из `main.rs` удалены дубли `sha2`, тестовые `bail`/`Decision`/`AesCtr` оставлены под `#[cfg(test)]`. `connect.rs` использует `#[cfg(test)] use crate::config;` для тестовых хелперов.
+- В этих шести рабочих модулях `use super::*` убран; в `alerts.rs`/`egress_health.rs`/`cover.rs` он убирается отдельным параллельным PR #31. Внутри тестовых модулей/файлов `use super::*` остаётся для доступа к фикстурам.
+- Проверки: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (data-plane 172 passed/2 ignored + остальные крейты ok), `git diff --check`. Протокол, CLI, конфигурация, таймауты и формат отчётов не менялись; `cover::tests::silent_first_address_leaves_time_for_backup` и остальные paused-time тесты прошли.

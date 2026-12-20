@@ -5,7 +5,46 @@
 //! the warm pool so cross-border packet loss never causes TCP-over-TCP
 //! head-of-line blocking across independent users.
 
-use super::*;
+use crate::serve::configure_tcp_socket;
+use crate::{config, State};
+use anyhow::{bail, ensure, Context, Result};
+use sha2::Digest;
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+    time::{timeout, Instant},
+};
+
+#[cfg(test)]
+use crate::access_lock;
+#[cfg(test)]
+use crate::config::{Config, EgressStrategy, NamedSecret, Role};
+#[cfg(test)]
+use crate::connect::probe_telegram_e2e;
+#[cfg(test)]
+use crate::cover::CoverResolver;
+#[cfg(test)]
+use crate::egress_health::EgressHealth;
+#[cfg(test)]
+use crate::egress_server::{serve_egress_with_security, EgressSecurityConfig};
+#[cfg(test)]
+use crate::serve::{detect_fd_used, serve};
+#[cfg(test)]
+use crate::telemetry;
+#[cfg(test)]
+use crate::wire;
+#[cfg(test)]
+use mtevil_guard::replay::ReplayCache;
+#[cfg(test)]
+use mtevil_proto::AesCtr;
+#[cfg(test)]
+use tokio::net::TcpListener;
+#[cfg(test)]
+use tokio::sync::{Mutex, Semaphore};
+#[cfg(test)]
+use zeroize::Zeroizing;
+
 use rand::RngCore;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
