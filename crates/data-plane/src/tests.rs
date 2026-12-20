@@ -222,3 +222,7 @@ mod routing;
 mod runtime_stats;
 mod telemetry_alerts;
 mod ws_ack;
+
+#[cfg(test)]
+#[path = "bench.rs"]
+mod bench;
