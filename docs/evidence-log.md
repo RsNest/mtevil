@@ -1479,3 +1479,9 @@ wire-точность. Перебор высоких портов сгорает
 | Байтовый бюджет очередей ME | Не измерялся локально; текущая очередь ограничена 64 сообщениями на сессию и сбрасывает медленного клиента, но размер сообщения переменный | Нужен стенд с медленным и быстрым клиентом и замером RSS/отказов; код не менялся |
 
 Проверки: новый измерительный тест проходит; `cargo fmt --check`/clippy/workspace-тесты будут подтверждены в CI. Ограничение: один локальный прогон, без p50/p95/p99 и без реального ME-стенда; PR 7 (разделение модулей) в этот PR не входит.
+
+## 2026-12-20 · Stage 4 / PR 7 (шаг 4): явные импорты в alerts/egress_health/cover
+
+- Убран `use super::*` в `alerts.rs`, `egress_health.rs`, `cover.rs`; зависимости перечислены явно (`crate::...`, `std::...`, `tokio::...`, `serde_json::json`, `mtevil_egress::compute_egress_cooldown`). В `cover.rs` тестовые `inactive_drain_rx`/`TcpListener` импортируются только под `cfg(test)`/в тестовом модуле.
+- В `main.rs` удалён ставший неиспользуемым root-импорт `compute_egress_cooldown`; `tests.rs` импортирует его явно. В `egress_health.rs` и `cover.rs` сохранён тип `tokio::time::Instant`, как было через `use super::*` (важно для paused-time тестов и сигнатур).
+- Проверки: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (data-plane 172 passed/2 ignored + остальные крейты ok), `git diff --check`. Поведение, протокол, CLI и таймауты не менялись.
