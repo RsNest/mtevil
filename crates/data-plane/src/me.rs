@@ -777,13 +777,12 @@ pub(crate) async fn relay_edge_mtv4_session(
                         "edge MTV4 decode buffer exceeded bound"
                     );
                     dec_buf.extend_from_slice(chunk);
-                    while let Some(frame) = wire::decode_client_frame(kind, &mut dec_buf)? {
-                        let mtv4_frame = if frame.quick_ack {
-                            wire::Mtv4Frame::PayloadQuickAck(frame.payload)
-                        } else {
-                            wire::Mtv4Frame::Payload(frame.payload)
-                        };
-                        let wire_frame = wire::encode_mtv4_frame(&mtv4_frame)?;
+                    while let Some(view) = wire::decode_client_frame_view(kind, &dec_buf)? {
+                        let wire_frame = wire::encode_mtv4_payload_frame(
+                            view.payload(&dec_buf),
+                            view.quick_ack,
+                        )?;
+                        dec_buf.drain(..view.total_len);
                         write_all_counted(
                             &mut uw,
                             &wire_frame,
@@ -1123,14 +1122,16 @@ pub(crate) async fn relay_me_session(
                         "client ME decode buffer exceeded bound"
                     );
                     dec_buf.extend_from_slice(chunk);
-                    while let Some(frame) = wire::decode_client_frame(kind, &mut dec_buf)? {
-                        let payload_len = frame.payload.len();
+                    while let Some(view) = wire::decode_client_frame_view(kind, &dec_buf)? {
+                        let payload_len = view.payload_len;
                         timeout(
                             RELAY_WRITE_TIMEOUT,
-                            me_tx_sess.send_frame_with_flags(&frame.payload, frame.quick_ack),
+                            me_tx_sess
+                                .send_frame_with_flags(view.payload(&dec_buf), view.quick_ack),
                         )
                         .await
                         .context("me_upload_send_timeout")??;
+                        dec_buf.drain(..view.total_len);
                         relay.dc_writes.fetch_add(1, Ordering::Relaxed);
                         relay.stamp(&relay.first_up_us, &relay.last_up_us);
                         if let Some(c) = &relay.counters {
