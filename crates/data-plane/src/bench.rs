@@ -193,7 +193,7 @@ fn emit(prefix: &str, value: &Value) -> Result<()> {
     Ok(())
 }
 
-fn read_proc_cpu_ticks(pid: u32) -> u64 {
+pub(super) fn read_proc_cpu_ticks(pid: u32) -> u64 {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return 0;
     };
@@ -212,7 +212,7 @@ fn read_proc_cpu_ticks(pid: u32) -> u64 {
     utime.saturating_add(stime)
 }
 
-fn read_proc_rss_kb(pid: u32) -> u64 {
+pub(super) fn read_proc_rss_kb(pid: u32) -> u64 {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
     status
         .lines()
@@ -222,13 +222,13 @@ fn read_proc_rss_kb(pid: u32) -> u64 {
         .unwrap_or(0)
 }
 
-fn read_proc_fds(pid: u32) -> usize {
+pub(super) fn read_proc_fds(pid: u32) -> usize {
     std::fs::read_dir(format!("/proc/{pid}/fd"))
         .map(|d| d.count())
         .unwrap_or(0)
 }
 
-fn detect_clock_tick_hz() -> (f64, &'static str) {
+pub(super) fn detect_clock_tick_hz() -> (f64, &'static str) {
     let parsed = std::process::Command::new("getconf")
         .arg("CLK_TCK")
         .output()
@@ -243,7 +243,7 @@ fn detect_clock_tick_hz() -> (f64, &'static str) {
     }
 }
 
-fn bind_mock_listener(addr: SocketAddr) -> Result<TcpListener> {
+pub(super) fn bind_mock_listener(addr: SocketAddr) -> Result<TcpListener> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(addr),
         socket2::Type::STREAM,
@@ -471,9 +471,18 @@ async fn bench_proxy_child() -> Result<()> {
             "replay seed insert failed"
         );
     }
+    let idle_secs = std::env::var("MTEVIL_BENCH_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(30);
+    let drain_ms = std::env::var("MTEVIL_BENCH_DRAIN_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(20);
     {
         let sm = Arc::get_mut(&mut st).context("unique bench state")?;
-        sm.idle = Duration::from_secs(30);
+        sm.idle = Duration::from_secs(idle_secs);
+        sm.drain = Duration::from_millis(drain_ms);
         sm.handshake = Duration::from_secs(10);
         sm.client_hello = Duration::from_secs(10);
         sm.replay = tokio::sync::Mutex::new(cache);
@@ -584,12 +593,12 @@ async fn bench_proxy_child() -> Result<()> {
     serve_result
 }
 
-struct ProxyChild {
+pub(super) struct ProxyChild {
     child: Child,
     stdin: ChildStdin,
     events: mpsc::UnboundedReceiver<String>,
-    pid: u32,
-    addr: SocketAddr,
+    pub(super) pid: u32,
+    pub(super) addr: SocketAddr,
     _stdout_task: JoinHandle<()>,
     _stderr_task: JoinHandle<()>,
 }
@@ -612,7 +621,7 @@ async fn wait_event(events: &mut mpsc::UnboundedReceiver<String>, prefix: &str) 
 }
 
 impl ProxyChild {
-    async fn spawn(dc_addr: SocketAddr, replay_entries: usize) -> Result<Self> {
+    pub(super) async fn spawn(dc_addr: SocketAddr, replay_entries: usize) -> Result<Self> {
         let exe = std::env::current_exe().context("current bench test executable")?;
         let mut command = TokioCommand::new(exe);
         command
@@ -682,7 +691,7 @@ impl ProxyChild {
         })
     }
 
-    async fn command(&mut self, cmd: &str, prefix: &str) -> Result<Value> {
+    pub(super) async fn command(&mut self, cmd: &str, prefix: &str) -> Result<Value> {
         self.stdin.write_all(cmd.as_bytes()).await?;
         self.stdin.write_all(b"\n").await?;
         self.stdin.flush().await?;
@@ -692,7 +701,7 @@ impl ProxyChild {
         }
     }
 
-    async fn shutdown(mut self) -> Result<(Value, f64)> {
+    pub(super) async fn shutdown(mut self) -> Result<(Value, f64)> {
         let started = Instant::now();
         self.stdin.write_all(b"stop\n").await?;
         self.stdin.flush().await?;

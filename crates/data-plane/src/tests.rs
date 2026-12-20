@@ -228,3 +228,6 @@ mod ws_ack;
 #[cfg(test)]
 #[path = "bench.rs"]
 mod bench;
+#[cfg(test)]
+#[path = "media_bench.rs"]
+mod media_bench;
