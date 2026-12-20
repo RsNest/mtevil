@@ -1568,3 +1568,11 @@ wire-точность. Перебор высоких портов сгорает
   - `crates/data-plane/src/me/me_fin_review_tests.rs` (516 строк) — `me_fin_review_tests` и тест `review_me_fin_progress` (его путь стал `me::me_fin_review_tests::review_me_fin_progress`; фильтров CI на старое имя не было).
 - В `me.rs` остались только `#[cfg(test)] mod tests;` и `#[cfg(test)] mod me_fin_review_tests;`. Код тестов не менялся (кроме форматирования), mock ME/HTTP и все проверки сохранены.
 - Проверки: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (data-plane 172 passed/2 ignored + chaos 5 + egress 1 + guard 4 + harness 11 + me-pool 12/1 + proto 19/1; `me::me_fin_review_tests::review_me_fin_progress` passed), `git diff --check`. Протокол/CLI/конфигурация/таймауты не менялись.
+
+
+## 2026-12-20 · Stage 4 / PR 7 (шаг 6): разнесение tests.rs по тематическим модулям
+
+- `crates/data-plane/src/tests.rs` (8 365 строк) оставлен корнем с общими локальными стендами (`fixture`, `secret`, `hello`, `fragmented`, `state`, `proxy`, `cover_mock`, `closed_port`, `read_record`, `flight`, `roundtrip`) и 13 тематическими подмодулями в `crates/data-plane/src/tests/`:
+  `handshake.rs`, `direct.rs`, `edge.rs`, `reload.rs`, `runtime_stats.rs`, `telemetry_alerts.rs`, `routing.rs`, `egress_health.rs`, `perf.rs`, `platform.rs`, `hedge_egress.rs`, `ws_ack.rs`, `fin_media.rs`.
+- Сверка набора тестов до/после: 125 тестов до и 125 после, пропавших/добавленных нет; пути тестов изменились на `tests::<topic>::<name>` (в CI и скриптах фильтров по старым именам нет). Общие тестовые хелперы `ShortWriter`/`ZeroAfterWriter`/`ResetAfterWriter`/`media_zero`/`prometheus_metric_value` доступны через `crate::tests` re-export, чтобы `me.rs`-тесты не меняли импорт.
+- Проверки: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (data-plane 172 passed/2 ignored + остальные крейты ok), `git diff --check`. Код тестов не менялся (кроме форматирования), ни один тест не отключён; протокол/CLI/конфигурация/таймауты не менялись.
