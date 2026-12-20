@@ -369,6 +369,25 @@ impl MePool {
         proto: MeClientProto,
         ad_tag: Option<[u8; 16]>,
     ) -> Result<MeSession> {
+        self.open_session_with_budget(
+            dc_id,
+            remote_addr,
+            proto,
+            ad_tag,
+            crate::conn::SESSION_INBOUND_QUEUE_BYTES,
+        )
+    }
+
+    /// Test/benchmark hook: same as `open_session` with an explicit inbound
+    /// payload byte budget (not exposed via configuration).
+    pub fn open_session_with_budget(
+        &self,
+        dc_id: i16,
+        remote_addr: Option<SocketAddrV4>,
+        proto: MeClientProto,
+        ad_tag: Option<[u8; 16]>,
+        budget_bytes: usize,
+    ) -> Result<MeSession> {
         let mut candidates: Vec<MeConnection> = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let key = if guard.slots.contains_key(&dc_id) {
@@ -410,12 +429,13 @@ impl MePool {
                 .unwrap_or(0);
             candidates.swap(0, best);
         }
-        let mut result = candidates[0].open_session(remote_addr, proto, ad_tag);
+        let mut result =
+            candidates[0].open_session_with_budget(remote_addr, proto, ad_tag, budget_bytes);
         for conn in &candidates[1..] {
             if result.is_ok() {
                 break;
             }
-            result = conn.open_session(remote_addr, proto, ad_tag);
+            result = conn.open_session_with_budget(remote_addr, proto, ad_tag, budget_bytes);
         }
         result
     }
