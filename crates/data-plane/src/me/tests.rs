@@ -3044,3 +3044,432 @@ async fn pr6_me_queue_memory_measurement() -> Result<()> {
     eprintln!("PERF_BENCH_ME_WROTE {}", out.display());
     Ok(())
 }
+
+async fn run_me_budget_child() -> Result<()> {
+    let scenario = std::env::var("MTEVIL_ME_BUDGET_SCENARIO").unwrap_or_else(|_| "pause".into());
+    let payload_bytes: usize = std::env::var("MTEVIL_ME_BUDGET_PAYLOAD")
+        .unwrap_or_else(|_| (64 * 1024).to_string())
+        .parse()
+        .context("parse MTEVIL_ME_BUDGET_PAYLOAD")?;
+    let frames: usize = std::env::var("MTEVIL_ME_BUDGET_FRAMES")
+        .unwrap_or_else(|_| "64".into())
+        .parse()
+        .context("parse MTEVIL_ME_BUDGET_FRAMES")?;
+    let budget = match std::env::var("MTEVIL_ME_BUDGET_BYTES") {
+        Ok(v) if v == "unlimited" => usize::MAX,
+        Ok(v) => v.parse::<usize>().context("parse MTEVIL_ME_BUDGET_BYTES")?,
+        Err(_) => mtevil_me_pool::conn::SESSION_INBOUND_QUEUE_BYTES,
+    };
+    ensure!(frames <= 64, "frames must not exceed ME queue frame cap");
+    let pause_ms: u64 = std::env::var("MTEVIL_ME_BUDGET_PAUSE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    let (me_rt, _mock_me, http_task, dir, counters) =
+        start_me_review_runtime("me-budget-matrix", 0).await?;
+    let pool = {
+        let guard = me_rt.pool.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clone().context("ME pool not initialized")?
+    };
+    let mut session = pool.open_session_with_budget(
+        2,
+        None,
+        to_me_proto(wire::ClientProtoKind::Intermediate),
+        me_rt.current_ad_tag(),
+        budget,
+    )?;
+    let payload = vec![0x5au8; payload_bytes];
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let rss_before = bench_rss_kb();
+    crate::alloc_profile::reset_and_enable();
+    let send_started = Instant::now();
+    for _ in 0..frames {
+        session.send_frame(&payload).await?;
+    }
+    let send_ms = send_started.elapsed().as_secs_f64() * 1000.0;
+    let queued_target = frames.saturating_mul(payload_bytes);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut disconnected = false;
+    let mut fill_timeout = false;
+    loop {
+        if me_rt.telemetry_snapshot().backpressure_drops > 0 {
+            disconnected = true;
+            break;
+        }
+        if session.queued_bytes() >= queued_target {
+            break;
+        }
+        if Instant::now() >= deadline {
+            fill_timeout = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let fill_ms = send_started.elapsed().as_secs_f64() * 1000.0;
+    let accepted_bytes = session.queued_bytes();
+    let rss_queued = bench_rss_kb();
+    if scenario == "pause" {
+        tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+    }
+    let resume_started = Instant::now();
+    let mut read_frames = 0usize;
+    let mut read_bytes = 0usize;
+    let mut integrity_ok = true;
+    let drain_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if read_frames >= frames {
+            break;
+        }
+        let remaining = drain_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match timeout(remaining, session.recv_event()).await {
+            Ok(Some(MeInboundEvent::Payload(data))) => {
+                if data.len() != payload_bytes || data.iter().any(|&b| b != 0x5a) {
+                    integrity_ok = false;
+                }
+                read_bytes += data.len();
+                read_frames += 1;
+            }
+            Ok(Some(MeInboundEvent::QuickAck(_))) => {}
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    let resume_ms = resume_started.elapsed().as_secs_f64() * 1000.0;
+    let rss_after_read = bench_rss_kb();
+    let alloc_profile = crate::alloc_profile::snapshot();
+    let snap = me_rt.telemetry_snapshot();
+    let val = json!({
+        "scenario": scenario,
+        "budget_bytes": if budget == usize::MAX { Value::Null } else { json!(budget) },
+        "payload_bytes": payload_bytes,
+        "frames": frames,
+        "burst_bytes": frames.saturating_mul(payload_bytes),
+        "pause_ms": pause_ms,
+        "send_ms": send_ms,
+        "fill_ms": fill_ms,
+        "resume_ms": resume_ms,
+        "accepted_bytes": accepted_bytes,
+        "read_frames": read_frames,
+        "read_bytes": read_bytes,
+        "disconnected": disconnected,
+        "fill_timeout": fill_timeout,
+        "integrity_ok": integrity_ok,
+        "rss_before_kb": rss_before,
+        "rss_queued_kb": rss_queued,
+        "rss_delta_queued_kb": rss_queued.saturating_sub(rss_before),
+        "rss_after_read_kb": rss_after_read,
+        "backpressure_drops": snap.backpressure_drops,
+        "dropped_close_ext": snap.dropped_close_ext,
+        "active_sessions": counters.me_active_sessions.load(std::sync::atomic::Ordering::Relaxed),
+        "queued_bytes_after": session.queued_bytes(),
+        "alloc_profile": alloc_profile,
+    });
+    println!("ME_BUDGET_CHILD {}", serde_json::to_string(&val)?);
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    me_rt.shutdown();
+    http_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+async fn run_me_budget_child_process(
+    exe: &std::path::Path,
+    scenario: &str,
+    budget: usize,
+    payload_bytes: usize,
+    frames: usize,
+    pause_ms: u64,
+) -> Result<Value> {
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "me::tests::me_queue_budget_matrix",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("MTEVIL_ME_BUDGET_CHILD", "1")
+        .env("MTEVIL_ME_BUDGET_SCENARIO", scenario)
+        .env(
+            "MTEVIL_ME_BUDGET_BYTES",
+            if budget == usize::MAX {
+                "unlimited".to_string()
+            } else {
+                budget.to_string()
+            },
+        )
+        .env("MTEVIL_ME_BUDGET_PAYLOAD", payload_bytes.to_string())
+        .env("MTEVIL_ME_BUDGET_FRAMES", frames.to_string())
+        .env("MTEVIL_ME_BUDGET_PAUSE_MS", pause_ms.to_string())
+        .output()
+        .context("spawn ME budget child")?;
+    ensure!(
+        output.status.success(),
+        "ME budget child failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout
+        .lines()
+        .find_map(|l| l.find("ME_BUDGET_CHILD ").map(|pos| &l[pos..]))
+        .context("ME budget child produced no result (zero tests?)")?;
+    let val: Value = serde_json::from_str(line.trim_start_matches("ME_BUDGET_CHILD ").trim())?;
+    Ok(val)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual ME queue budget matrix benchmark"]
+async fn me_queue_budget_matrix() -> Result<()> {
+    if std::env::var_os("MTEVIL_ME_BUDGET_CHILD").is_some() {
+        return run_me_budget_child().await;
+    }
+    let exe = std::env::current_exe().context("current bench test executable")?;
+    let budgets: [usize; 5] = [
+        usize::MAX,
+        1024 * 1024,
+        2 * 1024 * 1024,
+        4 * 1024 * 1024,
+        8 * 1024 * 1024,
+    ];
+    let runs = 3usize;
+    let mut scenarios = Vec::new();
+    let configs = [
+        ("memory_64k", "fill", 64 * 1024usize, 64usize, 0u64),
+        ("memory_256k", "fill", 256 * 1024usize, 64usize, 0u64),
+        (
+            "video_pause_4mib_burst",
+            "pause",
+            64 * 1024usize,
+            64usize,
+            300u64,
+        ),
+    ];
+    for (label, scenario, payload_bytes, frames, pause_ms) in configs {
+        for budget in budgets {
+            let _ = run_me_budget_child_process(
+                &exe,
+                scenario,
+                budget,
+                payload_bytes,
+                frames,
+                pause_ms,
+            )
+            .await?;
+            let mut raw_runs = Vec::new();
+            let mut deltas = Vec::new();
+            let mut resume = Vec::new();
+            let mut accepted = Vec::new();
+            let mut disconnects = 0u64;
+            for _ in 0..runs {
+                let val = run_me_budget_child_process(
+                    &exe,
+                    scenario,
+                    budget,
+                    payload_bytes,
+                    frames,
+                    pause_ms,
+                )
+                .await?;
+                let delta = val
+                    .get("rss_delta_queued_kb")
+                    .and_then(Value::as_u64)
+                    .context("rss_delta_queued_kb")? as f64;
+                let accepted_bytes = val
+                    .get("accepted_bytes")
+                    .and_then(Value::as_u64)
+                    .context("accepted_bytes")? as f64;
+                let resume_ms = val
+                    .get("resume_ms")
+                    .and_then(Value::as_f64)
+                    .context("resume_ms")?;
+                if val
+                    .get("disconnected")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    disconnects += 1;
+                }
+                deltas.push(delta);
+                resume.push(resume_ms);
+                accepted.push(accepted_bytes);
+                raw_runs.push(val);
+            }
+            deltas.sort_by(f64::total_cmp);
+            resume.sort_by(f64::total_cmp);
+            accepted.sort_by(f64::total_cmp);
+            let q = |v: &[f64], p: usize| bench_quantile(v, p);
+            let sc = json!({
+                "scenario": label,
+                "budget_label": if budget == usize::MAX { "main_unlimited".to_string() } else { format!("{}mib", budget / (1024 * 1024)) },
+                "budget_bytes": if budget == usize::MAX { Value::Null } else { json!(budget) },
+                "payload_bytes": payload_bytes,
+                "frames": frames,
+                "burst_bytes": frames.saturating_mul(payload_bytes),
+                "pause_ms": pause_ms,
+                "runs": runs,
+                "warmup": true,
+                "disconnect_count": disconnects,
+                "samples": runs,
+                "rss_delta_queued_kb": {
+                    "p50": q(&deltas, 50), "p95": q(&deltas, 95), "p99": q(&deltas, 99),
+                    "min": deltas.first().copied().unwrap_or(0.0),
+                    "max": deltas.last().copied().unwrap_or(0.0),
+                },
+                "accepted_bytes": {
+                    "p50": q(&accepted, 50), "p95": q(&accepted, 95), "p99": q(&accepted, 99),
+                },
+                "resume_ms": {
+                    "p50": q(&resume, 50), "p95": q(&resume, 95), "p99": q(&resume, 99),
+                },
+                "raw_runs": raw_runs,
+            });
+            eprintln!("ME_BUDGET_SCENARIO {}", serde_json::to_string(&sc)?);
+            scenarios.push(sc);
+        }
+    }
+    let out = std::path::PathBuf::from(
+        std::env::var_os("MTEVIL_ME_BUDGET_OUT")
+            .unwrap_or_else(|| "/tmp/opencode/me-queue-budget-matrix.json".into()),
+    );
+    if let Some(parent) = out.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let result = json!({
+        "environment": {
+            "benchmark": "ME queue budget matrix (fresh child process per run)",
+            "budgets": ["main_unlimited", "1mib", "2mib", "4mib", "8mib"],
+            "runs": runs,
+            "warmup": true,
+            "note": "RSS delta measured in a fresh process containing ME runtime, mock ME and test harness; accepted_bytes measured before draining",
+        },
+        "scenarios": scenarios,
+    });
+    std::fs::write(&out, serde_json::to_string_pretty(&result)? + "\n")?;
+    eprintln!("ME_BUDGET_MATRIX_WROTE {}", out.display());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual ME relay loopback throughput/allocation benchmark"]
+async fn me_relay_loopback_throughput() -> Result<()> {
+    let frames: usize = std::env::var("MTEVIL_ME_BENCH_FRAMES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256usize);
+    let payload_bytes: usize = std::env::var("MTEVIL_ME_BENCH_PAYLOAD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64 * 1024usize);
+    ensure!(
+        payload_bytes.is_multiple_of(4)
+            && (4..=wire::MAX_MTPROTO_FRAME_LEN).contains(&payload_bytes),
+        "invalid ME bench payload size"
+    );
+    let (me_rt, _mock_me, http_task, dir, counters) =
+        start_me_review_runtime("me-relay-bench", 0).await?;
+    let kind = wire::ClientProtoKind::Intermediate;
+    let client_secret = [0x27; 16];
+    let (header, enc, dec) = wire::build_client_init_with_kind(&client_secret, 2, kind)?;
+    let transport = wire::client_transport(&header, &client_secret)?;
+    let me_session = me_rt.open_session(2, None, kind)?;
+    let state = me_fin_test_state(client_secret, me_rt.clone(), counters.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        relay_me_session(
+            &mut socket,
+            &state,
+            1,
+            Instant::now(),
+            "bench".into(),
+            transport,
+            None,
+            0,
+            None,
+            HelloDiag::default(),
+            me_session,
+            false,
+            inactive_drain_rx(),
+        )
+        .await
+    });
+    let client = TcpStream::connect(addr).await?;
+    client.set_nodelay(true)?;
+    let (mut reader, mut writer) = client.into_split();
+    crate::alloc_profile::reset_and_enable();
+    let started = Instant::now();
+    let writer_task = tokio::spawn(async move {
+        let mut enc = enc;
+        for index in 0..frames {
+            let payload = vec![(index % 251) as u8; payload_bytes];
+            let mut frame = wire::encode_client_frame(kind, &payload, &[])?;
+            wire::crypt(&mut enc, &mut frame);
+            writer.write_all(&frame).await?;
+        }
+        let _ = writer.shutdown().await;
+        Ok::<_, anyhow::Error>(())
+    });
+    let reader_task = tokio::spawn(async move {
+        let mut dec = dec;
+        let mut plain = Vec::new();
+        let mut buf = [0u8; 16 * 1024];
+        let mut received = 0usize;
+        let mut integrity_ok = true;
+        while received < frames {
+            let n = reader.read(&mut buf).await?;
+            ensure!(n > 0, "EOF after {received}/{frames} ME replies");
+            let mut chunk = buf[..n].to_vec();
+            wire::crypt(&mut dec, &mut chunk);
+            plain.extend_from_slice(&chunk);
+            while let Some(frame) = wire::decode_client_frame(kind, &mut plain)? {
+                let expected = (received % 251) as u8;
+                if frame.payload.len() != payload_bytes
+                    || frame.payload.iter().any(|&b| b != expected)
+                {
+                    integrity_ok = false;
+                }
+                received += 1;
+            }
+        }
+        Ok::<_, anyhow::Error>((received, integrity_ok))
+    });
+    let writer_joined = timeout(Duration::from_secs(60), writer_task)
+        .await
+        .context("ME bench writer timeout")?;
+    writer_joined.context("ME bench writer join")??;
+    let reader_joined = timeout(Duration::from_secs(60), reader_task)
+        .await
+        .context("ME bench reader timeout")?;
+    let (received, integrity_ok) = reader_joined.context("ME bench reader join")??;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let alloc = crate::alloc_profile::snapshot();
+    ensure!(received == frames, "ME bench received {received}/{frames}");
+    ensure!(integrity_ok, "ME bench integrity mismatch");
+    let bytes = frames * payload_bytes;
+    let throughput_mib_s = (bytes as f64 / (1024.0 * 1024.0)) / (elapsed_ms / 1000.0);
+    server_task.abort();
+    let _ = server_task.await;
+    let val = json!({
+        "frames": frames,
+        "payload_bytes": payload_bytes,
+        "bytes": bytes,
+        "elapsed_ms": elapsed_ms,
+        "throughput_mib_s": throughput_mib_s,
+        "alloc_profile": alloc,
+    });
+    eprintln!("ME_RELAY_BENCH {}", serde_json::to_string(&val)?);
+    if let Ok(path) = std::env::var("MTEVIL_ME_RELAY_OUT") {
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(path, serde_json::to_string_pretty(&val)? + "\n")?;
+    }
+    me_rt.shutdown();
+    http_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

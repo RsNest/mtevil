@@ -544,6 +544,14 @@ async fn bench_proxy_child() -> Result<()> {
                     &json!({"tasks_now": now_tasks, "tasks_peak": peak}),
                 )?;
             }
+            Some("alloc_reset") => {
+                crate::alloc_profile::reset_and_enable();
+                emit("BENCH_OK", &json!({"command": "alloc_reset"}))?;
+            }
+            Some("alloc_report") => {
+                let profile = crate::alloc_profile::snapshot();
+                emit("BENCH_ALLOC", &profile)?;
+            }
             Some("snapshot-on") => {
                 ensure!(snapshot.is_none(), "snapshot session already active");
                 snapshot = Some(SnapshotSession::start(st.clone()));

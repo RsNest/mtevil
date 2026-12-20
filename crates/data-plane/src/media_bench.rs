@@ -787,6 +787,7 @@ where
     let rss_before = read_proc_rss_kb(pid);
     let fds_before = read_proc_fds(pid);
     let cpu_before = read_proc_cpu_ticks(pid);
+    let _ = proxy.command("alloc_reset", "BENCH_OK ").await?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_sampler = stop.clone();
     let sampler = tokio::spawn(async move {
@@ -808,6 +809,7 @@ where
     let fds_after = read_proc_fds(pid);
     stop.store(true, Ordering::Relaxed);
     let (peak_rss, peak_fds) = sampler.await.context("media metrics sampler join")?;
+    let alloc_profile = proxy.command("alloc_report", "BENCH_ALLOC ").await?;
     let report = proxy.command("report_reset", "BENCH_REPORT ").await?;
     let tasks_after = report.get("tasks_now").and_then(Value::as_u64).unwrap_or(0);
     let tasks_peak = report
@@ -836,6 +838,7 @@ where
             "tasks_peak": tasks_peak,
             "serve_shutdown_ms": summary.get("serve_shutdown_ms").and_then(Value::as_f64).unwrap_or(0.0),
             "child_exit_ms": exit_ms,
+            "alloc_profile": alloc_profile,
         }),
     );
     Ok((client_value, metrics))

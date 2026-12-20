@@ -31,6 +31,8 @@ use serde_json::json;
 
 mod access;
 mod alerts;
+#[cfg(test)]
+mod alloc_profile;
 mod background;
 mod connect;
 mod cover;
