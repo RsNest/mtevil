@@ -1513,3 +1513,7 @@ wire-точность. Перебор высоких портов сгорает
 - Первый холодный Docker build после смены Dockerfile/исходников дольше (data-plane probe: build step 52s); ускорение слоя зависимостей зависит от доступности GHA cache на основной ветке.
 - Кэш Docker на PR только читается; запись выполняется на main/schedule/dispatch, поэтому первый PR после смены Dockerfile может быть холодным.
 - `workflow_dispatch`, `schedule` и `workflow_call` проверены статически/юнит-тестами scope; отдельный tag-release запуск не выполнялся (release запрещён условиями задачи).
+
+### Обновление после PR #18–23 (rebase на main `e68081f`)
+- Ветка `perf/ci-optimization` перебазирована на свежий `main`; конфликт в `docs/evidence-log.md` разрешён сохранением обеих историй (PR 2–6 и записей CI-оптимизации).
+- Проверена совместимость scope: новые изменения/тесты в `crates/data-plane/**`, `crates/me-pool/**`, `deploy/setup.py`, `deploy/test_doctor.py` попадают в `rust+docker+deploy_smoke` или полный deploy как положено; `docs/adr/006-*.md` — docs-only группа. `test_ci_scope.py`: 9 OK; `deploy/run_tests.py --suite unit`: 81 passed (все 90 deploy-тестов распределены: 4 smoke, 2 integration, 3 upgrade, 81 unit).
