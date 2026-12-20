@@ -1523,3 +1523,10 @@ wire-точность. Перебор высоких портов сгорает
 - Сокращённый data-plane PR (временный PR #24, run 50603183650): `08:41:33 → 08:43:58` = **2m25s (145s)**, success; fuzz/security/deploy matrix skipped, smoke inline в Docker job (Docker job 116s).
 - Docs-only PR (временный PR #25, run 50603183972): `08:41:33 → 08:42:01` = **28s**, success; выполнялись только scope и CI result.
 - Временные PR #24/#25 закрыты без merge, ветки удалены. Цели достигнуты: данные/обычный Rust ≤3 мин, docs ≤30 с, полный CI ≤5 мин. PR #14 оставлен открытым для независимого ревью (merge не выполнялся).
+
+
+## 2026-12-20 · Stage 4 / PR 7 (шаг 2): вынос фоновых задач в background.rs
+
+- Новый `crates/data-plane/src/background.rs` содержит `spawn_users_reloader`, `spawn_stats_writer`, `spawn_stats_writer_with_io`, типы/константы runtime-stats (`RuntimeStatsIo`, `RuntimeStatsOutcome`, `RuntimeStatsLogEvent`, `RuntimeStatsReporter`, `write_runtime_stats_atomic*`, `next_stats_deadline`, пути/периоды) с явными импортами crate-зависимостей вместо `use super::*`.
+- `main.rs` использует явный `use background::{...}`; `tests.rs` импортирует используемые типы/функции из `crate::background` явно. Поведение reload (атомарный `AccessSnapshot`, `spawn_blocking`, `MissedTickBehavior::Skip`) и записи runtime-stats (один writer, пропуск тиков, ограниченная остановка, атомарная замена) не менялось.
+- Проверки: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (data-plane 172 passed/2 ignored + chaos 5 + egress 1 + guard 4 + harness 11 + me-pool 12/1 + proto 19/1), `git diff --check`. Протокол, CLI, конфигурация, таймауты и формат отчётов не менялись.
