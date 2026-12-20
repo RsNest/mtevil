@@ -655,6 +655,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inv03_cancelled_session_task_sends_one_close_and_keeps_fast_session() -> Result<()> {
+        let secret = vec![0x8a; 128];
+        let srv = spawn_mock_me_server(secret.clone()).await?;
+        let conn = MeConnection::connect(
+            srv.addr,
+            &secret,
+            MeConnOptions {
+                handshake_timeout: Duration::from_secs(3),
+                ping_interval: Duration::ZERO,
+                ping_timeout: Duration::from_secs(2),
+                ..MeConnOptions::default()
+            },
+        )
+        .await?;
+        let slow = conn.open_session(None, MeClientProto::PaddedIntermediate, None)?;
+        let slow_id = slow.conn_id();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut slow = slow;
+            slow.send_frame(&[0xaa; 16]).await?;
+            let _ = started_tx.send(());
+            let _reply = timeout(Duration::from_secs(30), slow.recv_frame()).await;
+            std::future::pending::<()>().await;
+            Ok::<(), anyhow::Error>(())
+        });
+        started_rx.await.context("cancelled task did not start")?;
+        task.abort();
+        match task.await {
+            Err(error) if error.is_cancelled() => {}
+            Ok(Ok(())) => anyhow::bail!("cancelled task completed unexpectedly"),
+            Ok(Err(error)) => return Err(error),
+            Err(error) => return Err(error.into()),
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let count = srv
+                .closed_conns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|&&id| id == slow_id)
+                .count();
+            if count >= 1 {
+                assert_eq!(
+                    count, 1,
+                    "cancelled session emitted duplicate RPC_CLOSE_EXT"
+                );
+                break;
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "RPC_CLOSE_EXT for cancelled session not observed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(conn.active_sessions(), 0);
+        assert_eq!(conn.backpressure_drops(), 0);
+        assert_eq!(conn.dropped_close_ext(), 0);
+        assert!(conn.is_alive());
+
+        srv.burst_count.store(1, Ordering::Relaxed);
+        let mut fast = conn.open_session(None, MeClientProto::PaddedIntermediate, None)?;
+        let fast_id = fast.conn_id();
+        fast.send_frame(&[0xbb; 16]).await?;
+        let reply = timeout(Duration::from_secs(2), fast.recv_frame())
+            .await?
+            .context("fast session reply after cancellation")?;
+        assert_eq!(reply, vec![0xbb; 16]);
+        fast.close();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let count = srv
+                .closed_conns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|&&id| id == fast_id)
+                .count();
+            if count >= 1 {
+                assert_eq!(count, 1, "fast session emitted duplicate RPC_CLOSE_EXT");
+                break;
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "RPC_CLOSE_EXT for fast session not observed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(conn.active_sessions(), 0);
+        assert_eq!(conn.dropped_close_ext(), 0);
+        conn.close();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn chaos_me_pool_reconnect_hot_swap_and_ping_timeout() -> Result<()> {
         let secret = vec![0x99; 128];
         let srv1 = spawn_mock_me_server(secret.clone()).await?;
