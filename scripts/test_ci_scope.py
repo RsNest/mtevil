@@ -1,30 +1,182 @@
+import importlib.util
+from pathlib import Path
 import unittest
 from unittest.mock import patch
-from ci_scope import ALL, scope, select
+
+from ci_scope import ALL, DEPLOY_FLAGS, deploy_matrix, scope, select
+
+ROOT = Path(__file__).resolve().parent.parent
+FULL_DEPLOY = {"docker", *DEPLOY_FLAGS}
+DATA_PLANE = {"rust", "docker", "deploy_smoke"}
+CORE = {"rust", "docker", "deploy_smoke", "fuzz"}
+
+
+def _load_deploy_runner():
+    path = ROOT / "deploy" / "run_tests.py"
+    spec = importlib.util.spec_from_file_location("mtevil_deploy_run_tests", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+    return module
 
 
 class ScopeTests(unittest.TestCase):
-    def test_paths(self):
+    def test_documentation_paths_only_need_hygiene(self):
+        for path in (
+            "README.md",
+            "docs/media-check.md",
+            "docs/failure-matrix.md",
+            "task.md",
+            "deploy/README.md",
+            ".gitignore",
+            ".github/ISSUE_TEMPLATE/feedback.yml",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(select([path]), set())
+
+    def test_rust_crate_categories(self):
         for path, expected in {
-            "README.md": set(),
-            "docs/releases/v0.4.3.md": set(),
-            "deploy/setup.py": {"docker"},
-            "crates/data-plane/src/main.rs": {"rust", "docker"},
+            "crates/data-plane/src/main.rs": DATA_PLANE,
+            "crates/data-plane/src/relay.rs": DATA_PLANE,
+            "tests/inv/chaos_egress.rs": DATA_PLANE,
+            "crates/proto/src/wire.rs": CORE,
+            "crates/me-pool/src/conn.rs": CORE,
+            "crates/egress/src/lib.rs": CORE,
+            "crates/guard/src/replay.rs": {"rust", "docker", "deploy_smoke"},
             "crates/harness/src/main.rs": {"rust"},
-            "crates/proto/src/wire.rs": {"rust", "docker", "fuzz"},
-            "crates/egress/src/lib.rs": {"rust", "docker", "fuzz"},
             "fuzz/fuzz_targets/test.rs": {"fuzz"},
             "deny.toml": {"security"},
-            "Cargo.lock": ALL,
-            "crates/guard/Cargo.toml": ALL,
-            ".github/workflows/ci.yml": ALL,
-            "unknown": ALL,
         }.items():
             with self.subTest(path=path):
                 self.assertEqual(select([path]), expected)
-        self.assertEqual(select(["deploy/setup.py", "deny.toml"]), {"docker", "security"})
+
+    def test_deploy_and_docker_changes_require_full_deploy_suite(self):
+        for path in (
+            "deploy/setup.py",
+            "deploy/run_tests.py",
+            "deploy/install.sh",
+            "deploy/mtevilctl",
+            "deploy/compose.yaml",
+            "Dockerfile",
+            ".dockerignore",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(select([path]), FULL_DEPLOY)
+                self.assertTrue({"deploy_integration", "deploy_upgrade"} <= select([path]))
+
+    def test_full_ci_paths(self):
+        for path in (
+            "Cargo.toml",
+            "Cargo.lock",
+            "crates/guard/Cargo.toml",
+            "crates/proto/Cargo.lock",
+            "fuzz/Cargo.toml",
+            ".github/workflows/ci.yml",
+            ".github/workflows/release.yml",
+            ".github/announce_release.py",
+            "docs/releases/v0.5.0.md",
+            "scripts/ci_scope.py",
+            "unknown",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(select([path]), set(ALL))
+
+    def test_multiple_categories_are_unioned(self):
+        self.assertEqual(
+            select(["crates/data-plane/src/relay.rs", "crates/proto/src/wire.rs"]),
+            DATA_PLANE | {"fuzz"},
+        )
+        self.assertEqual(
+            select(["deploy/setup.py", "deny.toml"]),
+            FULL_DEPLOY | {"security"},
+        )
+        self.assertEqual(
+            select(["crates/guard/src/lib.rs", "fuzz/fuzz_targets/test.rs"]),
+            {"rust", "docker", "deploy_smoke", "fuzz"},
+        )
+        self.assertEqual(
+            select(["README.md", "crates/data-plane/src/main.rs"]),
+            DATA_PLANE,
+        )
+        self.assertEqual(
+            select(["crates/data-plane/src/main.rs", "unknown"]),
+            set(ALL),
+        )
+
+    def test_deploy_matrix_selection(self):
+        smoke_only = {"rust", "docker", "deploy_smoke"}
+        self.assertEqual(deploy_matrix(smoke_only), [])
+        self.assertEqual(deploy_matrix(set(ALL)), ["smoke", "integration", "upgrade"])
+        self.assertEqual(
+            deploy_matrix(FULL_DEPLOY),
+            ["smoke", "integration", "upgrade"],
+        )
+        self.assertEqual(deploy_matrix(set()), [])
 
     def test_fallback(self):
-        for event, base in (("workflow_dispatch", "abc"), ("push", "0" * 40), ("pull_request", "")):
+        for event, base in (
+            ("workflow_dispatch", "abc"),
+            ("workflow_call", "abc"),
+            ("schedule", "abc"),
+            ("push", "0" * 40),
+            ("pull_request", ""),
+        ):
             with patch.dict("os.environ", GITHUB_EVENT_NAME=event, BASE_SHA=base):
-                self.assertEqual(scope(), ALL)
+                self.assertEqual(scope(), set(ALL))
+
+
+class DeploySuiteTests(unittest.TestCase):
+    def test_all_deploy_tests_are_distributed_across_suites(self):
+        runner = _load_deploy_runner()
+        all_ids = runner.discover_all_ids()
+        self.assertGreaterEqual(len(all_ids), 79)
+        suites = {
+            suite: runner.suite_test_ids(suite, all_ids)
+            for suite in ("unit", "smoke", "integration", "upgrade")
+        }
+        assigned: list[str] = []
+        for suite, ids in suites.items():
+            self.assertTrue(ids, f"deploy suite {suite} is empty")
+            self.assertEqual(ids, [tid for tid in ids if tid in set(all_ids)], suite)
+            assigned.extend(ids)
+        self.assertEqual(len(assigned), len(set(assigned)), "a deploy test is assigned to multiple suites")
+        self.assertEqual(set(assigned), set(all_ids), "a deploy test is missing from all suites")
+        for suite, expected in {
+            "smoke": 4,
+            "integration": 2,
+            "upgrade": 3,
+            "unit": len(all_ids) - 9,
+        }.items():
+            self.assertEqual(len(suites[suite]), expected, suite)
+        self.assertEqual(set(runner.suite_test_ids("full", all_ids)), set(all_ids))
+        self.assertEqual(
+            {runner.classify(tid) for tid in all_ids},
+            {"unit", "smoke", "integration", "upgrade"},
+        )
+        self.assertTrue(set(runner.SUITE_TESTS["smoke"]) <= set(all_ids))
+        self.assertTrue(set(runner.SUITE_TESTS["integration"]) <= set(all_ids))
+        self.assertTrue(set(runner.SUITE_TESTS["upgrade"]) <= set(all_ids))
+
+    def test_smoke_and_upgrade_cover_required_workflows(self):
+        runner = _load_deploy_runner()
+        all_ids = set(runner.discover_all_ids())
+        smoke = set(runner.suite_test_ids("smoke"))
+        upgrade = set(runner.suite_test_ids("upgrade"))
+        # Container start/config/link/stop + Edge/Egress + connection probe.
+        for suffix in (
+            "test_short_direct_path_defaults_non_tty_no_ansi",
+            "test_busy_443_prompts_new_port_and_starts_container",
+            "test_real_container_token_rotation_rollback_reconnects_edge_to_egress",
+            "test_cover_cert_hostname_mismatch_from_container",
+        ):
+            test_id = f"test_setup.SetupValidationTests.{suffix}"
+            self.assertIn(test_id, all_ids)
+            self.assertIn(test_id, smoke)
+        for suffix in (
+            "test_linux_real_v040_to_head_update_matrix_and_rollback",
+            "test_linux_real_v041_to_head_direct_split_and_rollback",
+            "test_linux_real_two_image_rollback_restores_image_id_and_telegram",
+        ):
+            test_id = f"test_setup.SetupValidationTests.{suffix}"
+            self.assertIn(test_id, all_ids)
+            self.assertIn(test_id, upgrade)

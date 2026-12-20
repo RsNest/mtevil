@@ -1,52 +1,95 @@
-"""Select CI jobs from a complete, NUL-delimited Git diff. Unknown inputs run all jobs."""
+"""Select CI jobs from a complete, NUL-delimited Git diff. Unknown inputs run all jobs.
+
+Selected names are job/suite flags consumed by .github/workflows/ci.yml:
+  rust, docker, security, fuzz,
+  deploy_unit, deploy_smoke, deploy_integration, deploy_upgrade
+"""
+from __future__ import annotations
+
+import json
 import os
+from pathlib import Path
 import subprocess
 
-ALL = {"rust", "docker", "security", "fuzz"}
+DEPLOY_SUITES = ("unit", "smoke", "integration", "upgrade")
+DEPLOY_FLAGS = frozenset(f"deploy_{suite}" for suite in DEPLOY_SUITES)
+FULL_DEPLOY = frozenset({"docker", *DEPLOY_FLAGS})
+ALL = frozenset({"rust", "docker", "security", "fuzz", *DEPLOY_FLAGS})
+
+DATA_PLANE = frozenset({"rust", "docker", "deploy_smoke"})
+CORE_CRATES = frozenset({"rust", "docker", "deploy_smoke", "fuzz"})
+GUARD = frozenset({"rust", "docker", "deploy_smoke"})
+RELEASE_PATHS = frozenset({
+    ".github/announce_release.py",
+    ".github/workflows/release.yml",
+})
+DOC_PATHS = frozenset({
+    "README.md", "deploy/README.md", "task.md", ".gitignore",
+})
 
 
-def select(paths):
-    jobs = set()
+def _full_ci() -> set[str]:
+    return set(ALL)
+
+
+def select(paths) -> set[str]:
+    jobs: set[str] = set()
     for path in paths:
-        if path.startswith(("docs/", ".github/ISSUE_TEMPLATE/")) or path in {
-            "README.md", "deploy/README.md", "task.md", ".gitignore"
-        }:
+        if path.startswith("docs/releases/") or path in RELEASE_PATHS or path.startswith(".github/workflows/"):
+            return _full_ci()
+        if path.startswith(("docs/", ".github/ISSUE_TEMPLATE/")) or path in DOC_PATHS:
             continue
-        if path in {"Dockerfile", ".dockerignore", ".github/announce_release.py"} or path.startswith("deploy/"):
-            jobs.add("docker")
-        elif path == "deny.toml":
+        if Path(path).name in {"Cargo.toml", "Cargo.lock"}:
+            return _full_ci()
+        if path == "deny.toml":
             jobs.add("security")
         elif path.startswith("fuzz/"):
             jobs.add("fuzz")
-            if path.endswith(("/Cargo.toml", "/Cargo.lock")):
-                jobs.add("security")
-        elif path.startswith(("crates/", "tests/")):
+        elif path in {"Dockerfile", ".dockerignore"} or path.startswith("deploy/"):
+            jobs.update(FULL_DEPLOY)
+        elif path.startswith("crates/data-plane/"):
+            jobs.update(DATA_PLANE)
+        elif path.startswith(("crates/proto/", "crates/me-pool/", "crates/egress/")):
+            jobs.update(CORE_CRATES)
+        elif path.startswith("crates/guard/"):
+            jobs.update(GUARD)
+        elif path.startswith("crates/harness/"):
             jobs.add("rust")
-            if not path.startswith("crates/harness/"):
-                jobs.add("docker")
-            if path.startswith(("crates/proto/", "crates/me-pool/", "crates/egress/")):
-                jobs.add("fuzz")
-            if path.endswith(("/Cargo.toml", "/Cargo.lock")):
-                return ALL
+        elif path.startswith("tests/"):
+            jobs.update(DATA_PLANE)
         else:
-            return ALL
+            return _full_ci()
     return jobs
 
 
-def scope():
+def deploy_matrix(selected) -> list[str]:
+    """Suites executed as a GitHub Actions matrix job.
+
+    Unit runs inside the scope job. A smoke-only selection runs inline in the
+    Docker build job to avoid artifact transfer and a second runner startup;
+    multi-suite selections run smoke/integration/upgrade in parallel.
+    """
+    selected_suites = [suite for suite in DEPLOY_SUITES if f"deploy_{suite}" in selected]
+    matrix = [suite for suite in ("smoke", "integration", "upgrade") if suite in selected_suites]
+    if matrix == ["smoke"]:
+        return []
+    return matrix
+
+
+def scope() -> set[str]:
     event = os.environ.get("GITHUB_EVENT_NAME")
     if event not in {"pull_request", "push"}:
-        return ALL
+        return _full_ci()
     # PR checkout is the synthetic merge commit. Compare against its base parent.
     base = os.environ.get("BASE_SHA", "")
     if not base or not base.strip("0"):
-        return ALL
+        return _full_ci()
     diff = subprocess.run(
         ["git", "diff", "--no-renames", "--name-only", "-z", base, "HEAD", "--"],
         stdout=subprocess.PIPE,
     )
     if diff.returncode or not diff.stdout:
-        return ALL
+        return _full_ci()
     return select(os.fsdecode(diff.stdout).rstrip("\0").split("\0"))
 
 
@@ -54,3 +97,4 @@ if __name__ == "__main__":
     selected = scope()
     for job in sorted(ALL):
         print(f"{job}={str(job in selected).lower()}")
+    print(f"deploy_matrix={json.dumps(deploy_matrix(selected), separators=(',', ':'))}")
