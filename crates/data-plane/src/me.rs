@@ -4152,6 +4152,175 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
+    use serde_json::Value;
+
+    fn bench_rss_kb() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap_or_default()
+            .lines()
+            .find(|l| l.starts_with("VmRSS:"))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    fn bench_quantile(sorted: &[f64], p: usize) -> f64 {
+        if sorted.is_empty() {
+            return 0.0;
+        }
+        let idx = (sorted.len() * p)
+            .div_ceil(100)
+            .saturating_sub(1)
+            .min(sorted.len() - 1);
+        sorted[idx]
+    }
+
+    async fn run_me_queue_memory_child(
+        exe: &std::path::Path,
+        payload_bytes: usize,
+    ) -> Result<Value> {
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "me::tests::pr6_me_queue_memory_measurement",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("MTEVIL_ME_QUEUE_CHILD", "1")
+            .env("MTEVIL_ME_QUEUE_PAYLOAD", payload_bytes.to_string())
+            .output()
+            .context("spawn ME queue benchmark child")?;
+        ensure!(
+            output.status.success(),
+            "ME queue benchmark child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let line = stdout
+            .lines()
+            .find_map(|l| l.find("PERF_ME_CHILD ").map(|pos| &l[pos..]))
+            .context("ME queue benchmark child produced no PERF_ME_CHILD line")?;
+        let val: Value = serde_json::from_str(line.trim_start_matches("PERF_ME_CHILD ").trim())?;
+        Ok(val)
+    }
+
+    async fn me_queue_memory_child() -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let payload_bytes: usize = std::env::var("MTEVIL_ME_QUEUE_PAYLOAD")
+            .unwrap_or_else(|_| "16384".into())
+            .parse()
+            .context("parse MTEVIL_ME_QUEUE_PAYLOAD")?;
+        let (me_rt, _mock_me, http_task, dir, counters) =
+            start_me_review_runtime("me-queue-bench", 0).await?;
+        let session = me_rt.open_session(2, None, wire::ClientProtoKind::Intermediate)?;
+        let payload = vec![0x5au8; payload_bytes];
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let rss_before = bench_rss_kb();
+        for _ in 0..65 {
+            session.send_frame(&payload).await?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while me_rt.telemetry_snapshot().backpressure_drops == 0 {
+            ensure!(Instant::now() < deadline, "ME queue did not overflow");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let rss_after = bench_rss_kb();
+        let snap = me_rt.telemetry_snapshot();
+        let val = json!({
+            "payload_bytes": payload.len(),
+            "frames_sent": 65,
+            "queue_cap_frames": 64usize,
+            "rss_before_kb": rss_before,
+            "rss_after_kb": rss_after,
+            "rss_delta_kb": rss_after.saturating_sub(rss_before),
+            "backpressure_drops": snap.backpressure_drops,
+            "dropped_close_ext": snap.dropped_close_ext,
+            "active_sessions": counters.me_active_sessions.load(Relaxed),
+        });
+        println!("PERF_ME_CHILD {}", serde_json::to_string(&val)?);
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        me_rt.shutdown();
+        http_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "manual reproducible ME queue memory benchmark"]
+    async fn pr6_me_queue_memory_measurement() -> Result<()> {
+        if std::env::var_os("MTEVIL_ME_QUEUE_CHILD").is_some() {
+            return me_queue_memory_child().await;
+        }
+        let payloads = [4096usize, 16 * 1024, 64 * 1024];
+        let runs = 3usize;
+        let exe = std::env::current_exe().context("current bench test executable")?;
+        let mut scenarios = Vec::new();
+        for payload_bytes in payloads {
+            let _ = run_me_queue_memory_child(&exe, payload_bytes).await?;
+            let mut deltas = Vec::new();
+            let mut raw_runs = Vec::new();
+            for _ in 0..runs {
+                let val = run_me_queue_memory_child(&exe, payload_bytes).await?;
+                ensure!(
+                    val.get("backpressure_drops")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        >= 1,
+                    "ME queue did not drop on overflow: {val}"
+                );
+                let delta = val
+                    .get("rss_delta_kb")
+                    .and_then(Value::as_u64)
+                    .context("rss_delta_kb")? as f64;
+                deltas.push(delta);
+                raw_runs.push(val);
+            }
+            deltas.sort_by(f64::total_cmp);
+            let sc = json!({
+                "payload_bytes": payload_bytes,
+                "samples": runs,
+                "runs": runs,
+                "warmup": true,
+                "queue_cap_frames": 64usize,
+                "frames_sent": 65,
+                "rss_delta_kb": {
+                    "p50": bench_quantile(&deltas, 50),
+                    "p95": bench_quantile(&deltas, 95),
+                    "p99": bench_quantile(&deltas, 99),
+                    "min": deltas.first().copied().unwrap_or(0.0),
+                    "max": deltas.last().copied().unwrap_or(0.0),
+                },
+                "raw_runs": raw_runs,
+            });
+            eprintln!("PERF_BENCH_ME {}", serde_json::to_string(&sc)?);
+            scenarios.push(sc);
+        }
+        let out = std::path::PathBuf::from(
+            std::env::var_os("MTEVIL_ME_BENCH_OUT")
+                .unwrap_or_else(|| "/tmp/opencode/perf-me-queue.json".into()),
+        );
+        if let Some(parent) = out.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let result = json!({
+            "environment": {
+                "benchmark": "local isolated ME queue memory (fresh child process per run)",
+                "mock_external_services": ["loopback mock ME", "loopback mock config HTTP"],
+                "queue_cap_frames": 64usize,
+                "frames_sent": 65,
+                "payload_sizes": payloads,
+                "runs": runs,
+                "warmup": true,
+                "quantile_method": "nearest-rank (ceil(n*p/100)-1)",
+                "note": "RSS delta is process RSS before sending replies minus after the 65th frame; the child process contains the ME runtime, in-process mock ME and test harness, so this is measured process impact rather than an exact queue allocation size",
+            },
+            "scenarios": scenarios,
+        });
+        std::fs::write(&out, serde_json::to_string_pretty(&result)? + "\n")?;
+        eprintln!("PERF_BENCH_ME_WROTE {}", out.display());
+        Ok(())
+    }
 }
 
 /// F-09/F-10, INV-04/05. Review reproduction: slow reader on framed ME reply
