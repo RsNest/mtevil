@@ -1,6 +1,5 @@
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Parser, Subcommand};
-use mtevil_egress::compute_egress_cooldown;
 #[cfg(test)]
 use mtevil_egress::{apply_cooldown_jitter_ms, compute_egress_cooldown_unclamped_ms};
 use mtevil_guard::replay::{self, Decision, ReplayCache};

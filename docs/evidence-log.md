@@ -1537,3 +1537,10 @@ wire-точность. Перебор высоких портов сгорает
 - Новый `crates/data-plane/src/access.rs` содержит `AccessSnapshot`, `AccessCandidate`, `AccessStore`, `access_lock`, загрузку кандидата, коды ошибок reload, сравнение секретов и атомарную публикацию с generation и событиями `users_reloaded`/`allowed_sni_reloaded`/`users_reload_failed` (ADR-006).
 - `State.access` теперь `access::AccessStore`; методы `State` (`current_access`, `load_access_candidate`, `access_error_code`, `publish_access_candidate`, `record_reload_failure`, `reload_secrets`) остались тонкими делегатами с прежними сигнатурами, поэтому `serve.rs`, `background.rs` и тесты не меняли контракт. В `tests.rs` обновлена единственная прямая запись `sm.access` на `AccessStore::from_snapshot`.
 - Проверки: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (data-plane 172 passed/2 ignored + остальные крейты ok), `git diff --check`. Протокол, CLI, конфигурация, таймауты и JSON-форматы не менялись.
+
+
+## 2026-12-20 · Stage 4 / PR 7 (шаг 4): явные импорты в alerts/egress_health/cover
+
+- Убран `use super::*` в `alerts.rs`, `egress_health.rs`, `cover.rs`; зависимости перечислены явно (`crate::...`, `std::...`, `tokio::...`, `serde_json::json`, `mtevil_egress::compute_egress_cooldown`). В `cover.rs` тестовые `inactive_drain_rx`/`TcpListener` импортируются только под `cfg(test)`/в тестовом модуле.
+- В `main.rs` удалён ставший неиспользуемым root-импорт `compute_egress_cooldown`; `tests.rs` импортирует его явно. В `egress_health.rs` и `cover.rs` сохранён тип `tokio::time::Instant`, как было через `use super::*` (важно для paused-time тестов и сигнатур).
+- Проверки: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (data-plane 172 passed/2 ignored + остальные крейты ok), `git diff --check`. Поведение, протокол, CLI и таймауты не менялись.
