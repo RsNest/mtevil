@@ -8323,3 +8323,43 @@ async fn counted_copy_resume_after_pause_counts_read_gap_once_without_slow_write
     assert_eq!(counters.media_write_failures.load(Relaxed), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn pr6_local_micro_measurements_replay_snapshot_and_adaptive_sort() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!(
+        "mtevil-pr6-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("replay.bin");
+    let (mut cache, _) =
+        ReplayCache::load_with_status(path.clone(), 65536, Duration::from_secs(300));
+    let now = Instant::now();
+    for i in 0..65536u32 {
+        let mut key = [0u8; 32];
+        key[..4].copy_from_slice(&i.to_le_bytes());
+        ensure!(cache.check_and_insert(key, now) == Decision::Fresh);
+    }
+    let snap_start = Instant::now();
+    let snap = cache.dirty_snapshot().context("dirty snapshot missing")?;
+    let snap_elapsed = snap_start.elapsed();
+    ensure!(snap.2.len() == 65536);
+    let health = std::sync::Mutex::new(EgressHealth::new(1));
+    for _ in 0..32 {
+        EgressHealth::record_ack_latency(&health, 0, Duration::from_millis(20));
+    }
+    let sort_start = Instant::now();
+    for _ in 0..10_000 {
+        let _ = EgressHealth::adaptive_per_try(&health, 0, Duration::from_secs(2));
+    }
+    let sort_elapsed = sort_start.elapsed();
+    eprintln!(
+        "PR6_MEASURE replay_dirty_snapshot_65536_us={} adaptive_per_try_10k_ms={:.3} per_call_us={:.2}",
+        snap_elapsed.as_micros(),
+        sort_elapsed.as_secs_f64() * 1000.0,
+        sort_elapsed.as_secs_f64() * 1e6 / 10_000.0
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
