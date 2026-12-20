@@ -6,6 +6,9 @@ on:
       - main
   pull_request:
   workflow_dispatch:
+  workflow_call:
+  schedule:
+    - cron: "23 2 * * *"
 
 permissions:
   contents: read
@@ -16,13 +19,18 @@ concurrency:
 
 jobs:
   scope:
-    name: Repository checks and CI scope
+    name: Repository checks, CI scope & deploy unit
     runs-on: ubuntu-latest
     outputs:
       rust: ${{ steps.paths.outputs.rust }}
       docker: ${{ steps.paths.outputs.docker }}
       security: ${{ steps.paths.outputs.security }}
       fuzz: ${{ steps.paths.outputs.fuzz }}
+      deploy_unit: ${{ steps.paths.outputs.deploy_unit }}
+      deploy_smoke: ${{ steps.paths.outputs.deploy_smoke }}
+      deploy_integration: ${{ steps.paths.outputs.deploy_integration }}
+      deploy_upgrade: ${{ steps.paths.outputs.deploy_upgrade }}
+      deploy_matrix: ${{ steps.paths.outputs.deploy_matrix }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,6 +42,11 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: python3 scripts/ci_scope.py | tee -a "$GITHUB_OUTPUT"
         shell: bash
+      - name: Run selected deploy unit suite
+        if: steps.paths.outputs.deploy_unit == 'true'
+        env:
+          MTEVIL_REQUIRE_ALL_TESTS: "1"
+        run: python3 deploy/run_tests.py --suite unit --jobs 1
 
   check:
     needs: scope
@@ -114,7 +127,8 @@ jobs:
           echo "cargo fuzz list:"
           echo "$targets"
           # Each target owns its corpus. Propagate any failed worker via xargs.
-          printf '%s\n' "$targets" | xargs -P 3 -n 1 bash -c '
+          # 6 parallel workers keep 11 targets within two 60s waves on a 4-vCPU runner.
+          printf '%s\n' "$targets" | xargs -P 6 -n 1 bash -c '
             echo "=== Fuzzing $1 (60s) ==="
             exec cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$1" -- -max_total_time=60
           ' fuzz
@@ -122,13 +136,11 @@ jobs:
   docker:
     needs: scope
     if: needs.scope.outputs.docker == 'true'
-    name: Docker Build & Deploy Tests
+    name: Docker build & smoke runner
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -141,17 +153,69 @@ jobs:
           push: false
           load: true
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}
 
-      - name: Run complete deploy test suite (no skips allowed)
+      - name: Save image for parallel deploy suites
+        if: needs.scope.outputs.deploy_matrix != '[]'
+        run: docker save mtevil:ci | gzip -1 > /tmp/mtevil-image.tar.gz
+
+      - name: Upload deploy image artifact
+        if: needs.scope.outputs.deploy_matrix != '[]'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mtevil-image
+          path: /tmp/mtevil-image.tar.gz
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Run selected deploy smoke suite (inline smoke-only scope)
+        if: needs.scope.outputs.deploy_smoke == 'true' && needs.scope.outputs.deploy_matrix == '[]'
         env:
           MTEVIL_TEST_IMAGE: mtevil:ci
           MTEVIL_REQUIRE_ALL_TESTS: "1"
-        run: python3 deploy/run_tests.py
+        run: python3 deploy/run_tests.py --suite smoke --jobs 2
+
+  deploy:
+    needs: [scope, docker]
+    if: needs.scope.outputs.deploy_matrix != '[]'
+    name: Deploy tests (${{ matrix.suite }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJson(needs.scope.outputs.deploy_matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download deploy image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: mtevil-image
+          path: /tmp/mtevil-image
+
+      - name: Load deploy image
+        run: gunzip -c /tmp/mtevil-image/mtevil-image.tar.gz | docker load
+
+      - name: Run deploy suite ${{ matrix.suite }}
+        env:
+          MTEVIL_TEST_IMAGE: mtevil:ci
+          MTEVIL_REQUIRE_ALL_TESTS: "1"
+        run: |
+          jobs=1
+          case "${{ matrix.suite }}" in
+            smoke) jobs=2 ;;
+            integration) jobs=2 ;;
+            upgrade) jobs=3 ;;
+          esac
+          python3 deploy/run_tests.py --suite "${{ matrix.suite }}" --jobs "$jobs"
 
   required:
     name: CI result
-    needs: [scope, check, security, fuzz, docker]
+    needs: [scope, check, security, fuzz, docker, deploy]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -162,12 +226,36 @@ jobs:
           python3 - <<'PY'
           import json, os
           jobs = json.loads(os.environ["NEEDS"])
-          if jobs["scope"]["result"] != "success":
+          scope = jobs["scope"]
+          if scope["result"] != "success":
               raise SystemExit("CI scope failed")
-          for job in ("check", "docker", "security", "fuzz"):
-              key = "rust" if job == "check" else job
-              selected = jobs["scope"]["outputs"].get(key)
-              expected = {"true": "success", "false": "skipped"}.get(selected)
-              if jobs[job]["result"] != expected:
-                  raise SystemExit(f"{job} did not finish as expected")
+          outs = scope["outputs"]
+          bool_keys = ("rust", "docker", "security", "fuzz", "deploy_unit", "deploy_smoke", "deploy_integration", "deploy_upgrade")
+          for key in bool_keys:
+              if outs.get(key) not in ("true", "false"):
+                  raise SystemExit(f"incomplete CI scope output: {key}")
+          try:
+              matrix = json.loads(outs.get("deploy_matrix") or "[]")
+          except Exception as exc:
+              raise SystemExit(f"invalid deploy_matrix output: {exc}")
+          if any(outs[f"deploy_{s}"] == "true" for s in ("unit", "smoke", "integration", "upgrade")) and outs["docker"] != "true":
+              raise SystemExit("deploy suite selected without docker build")
+          deploy_selected = bool(matrix)
+          expected = {
+              "check": outs["rust"] == "true",
+              "security": outs["security"] == "true",
+              "fuzz": outs["fuzz"] == "true",
+              "docker": outs["docker"] == "true",
+              "deploy": deploy_selected,
+          }
+          for job, selected in expected.items():
+              wanted = "success" if selected else "skipped"
+              got = jobs[job]["result"]
+              if got != wanted:
+                  raise SystemExit(f"{job}: selected={selected} expected={wanted} got={got}")
+          if deploy_selected:
+              expected_suites = {s for s in ("smoke", "integration", "upgrade") if outs[f"deploy_{s}"] == "true"}
+              if set(matrix) != expected_suites:
+                  raise SystemExit(f"deploy matrix mismatch: matrix={matrix} expected={sorted(expected_suites)}")
+          print("All selected CI jobs passed")
           PY

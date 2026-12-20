@@ -1,4 +1,15 @@
-use super::*;
+#[cfg(test)]
+use crate::inactive_drain_rx;
+use crate::{graceful_fin_close, plain_copy, telemetry, wait_for_drain, wire, DrainRx, State};
+use anyhow::{Context, Result};
+use serde_json::json;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+    time::{timeout, Instant},
+};
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Probe whether the kernel has a default IPv6 route without sending network packets.
@@ -588,6 +599,7 @@ mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn cover_resolver_filters_non_loopback_ipv6_when_route_unavailable() {

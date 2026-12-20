@@ -1,0 +1,28 @@
+   Compiling mtevil-me-pool v0.1.0 (/home/ruslan/Documents/Codex/2026-12-19/new-chat-4/outputs/mtevil/crates/me-pool)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.38s
+     Running unittests src/lib.rs (/home/ruslan/Documents/Codex/2026-12-19/new-chat-4/work/rust-target/debug/build/mtevil-me-pool/7be01809ecc9b598/out/mtevil_me_pool-7be01809ecc9b598)
+
+running 2 tests
+
+thread 'conn::queue_budget_tests::review_closed_rx' (101827) panicked at crates/me-pool/src/conn.rs:1027:9:
+assertion `left == right` failed
+  left: 0
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'conn::queue_budget_tests::review_late_overbudget' (101828) panicked at crates/me-pool/src/conn.rs:1040:9:
+assertion `left == right` failed
+  left: 2
+ right: 1
+test conn::queue_budget_tests::review_closed_rx ... FAILED
+test conn::queue_budget_tests::review_late_overbudget ... FAILED
+
+failures:
+
+failures:
+    conn::queue_budget_tests::review_closed_rx
+    conn::queue_budget_tests::review_late_overbudget
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p mtevil-me-pool --lib`

@@ -1,4 +1,18 @@
-use super::*;
+use crate::connect::{connect_upstream, connect_upstream_mtv4};
+use crate::me;
+use crate::serve::{
+    apply_bulk_mss, graceful_fin_close, inactive_drain_rx, wait_for_drain, DrainRx,
+};
+use crate::{telemetry, wire, State};
+use anyhow::{bail, ensure, Context, Result};
+use mtevil_proto::AesCtr;
+use serde_json::json;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+    time::{timeout, Instant},
+};
 
 // Query TCP_INFO on Linux to measure TCP retransmissions on mtevil's own sockets only,
 // excluding unrelated VPS traffic even when running with network_mode: host.

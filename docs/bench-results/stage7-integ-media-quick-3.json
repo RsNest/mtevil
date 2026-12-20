@@ -1,0 +1,483 @@
+{
+  "environment": {
+    "chunk_size": 65536,
+    "extra": {},
+    "no_public_network": true,
+    "request_bytes": 32,
+    "suite": "quick",
+    "transport": "local loopback, isolated child proxy process, mock DC"
+  },
+  "scenarios": [
+    {
+      "client": {
+        "bytes": 10485760,
+        "cancelled": false,
+        "client_limited_ms": 0.0,
+        "completed": true,
+        "connect_ms": 0.072443,
+        "duration_reached": false,
+        "errors": [],
+        "expected_bytes": 10485760,
+        "frames": 160,
+        "handshake_ms": 0.21478,
+        "integrity_ok": true,
+        "pause_events": [],
+        "read_stall_count": 0,
+        "read_stall_ms": 0.0,
+        "recovery_after_last_pause_ms": null,
+        "throughput_mib_s": 657.328223701941,
+        "total_ms": 15.2131,
+        "ttfb_ms": 2.6756919999999997
+      },
+      "scenario": "stream_10mib",
+      "server": {
+        "alloc_profile": {
+          "alloc_bytes": 148866,
+          "alloc_ops": 233,
+          "dealloc_bytes": 148745,
+          "dealloc_ops": 222,
+          "peak_live_bytes": 112611
+        },
+        "child_exit_ms": 1.863215,
+        "cpu_ms": 0.0,
+        "fds_after": 10,
+        "fds_before": 10,
+        "fds_peak": 12,
+        "mock_active_at_end": 0,
+        "mock_bytes_sent": 0,
+        "mock_connections": 0,
+        "mock_write_errors": 0,
+        "rss_before_kb": 11324,
+        "rss_delta_kb": 1144,
+        "rss_peak_kb": 12468,
+        "serve_shutdown_ms": 0.058222,
+        "tasks_after": 2,
+        "tasks_baseline": 2,
+        "tasks_peak": 3
+      }
+    },
+    {
+      "clients": {
+        "clients": [
+          {
+            "client": "c1",
+            "result": {
+              "bytes": 10485760,
+              "cancelled": false,
+              "client_limited_ms": 0.0,
+              "completed": true,
+              "connect_ms": 0.074794,
+              "duration_reached": false,
+              "errors": [],
+              "expected_bytes": 10485760,
+              "frames": 160,
+              "handshake_ms": 0.288933,
+              "integrity_ok": true,
+              "pause_events": [],
+              "read_stall_count": 0,
+              "read_stall_ms": 0.0,
+              "recovery_after_last_pause_ms": null,
+              "throughput_mib_s": 777.8733611277856,
+              "total_ms": 12.855563,
+              "ttfb_ms": 2.66028
+            }
+          },
+          {
+            "client": "c2",
+            "result": {
+              "bytes": 10485760,
+              "cancelled": false,
+              "client_limited_ms": 0.0,
+              "completed": true,
+              "connect_ms": 0.078934,
+              "duration_reached": false,
+              "errors": [],
+              "expected_bytes": 10485760,
+              "frames": 160,
+              "handshake_ms": 0.25640199999999996,
+              "integrity_ok": true,
+              "pause_events": [],
+              "read_stall_count": 0,
+              "read_stall_ms": 0.0,
+              "recovery_after_last_pause_ms": null,
+              "throughput_mib_s": 744.6616324561667,
+              "total_ms": 13.428918,
+              "ttfb_ms": 2.683561
+            }
+          },
+          {
+            "client": "c4",
+            "result": {
+              "bytes": 10485760,
+              "cancelled": false,
+              "client_limited_ms": 0.0,
+              "completed": true,
+              "connect_ms": 0.090784,
+              "duration_reached": false,
+              "errors": [],
+              "expected_bytes": 10485760,
+              "frames": 160,
+              "handshake_ms": 0.285323,
+              "integrity_ok": true,
+              "pause_events": [],
+              "read_stall_count": 0,
+              "read_stall_ms": 0.0,
+              "recovery_after_last_pause_ms": null,
+              "throughput_mib_s": 735.4327142681374,
+              "total_ms": 13.597437000000001,
+              "ttfb_ms": 2.847159
+            }
+          },
+          {
+            "client": "c3",
+            "result": {
+              "bytes": 10485760,
+              "cancelled": false,
+              "client_limited_ms": 0.0,
+              "completed": true,
+              "connect_ms": 0.058113,
+              "duration_reached": false,
+              "errors": [],
+              "expected_bytes": 10485760,
+              "frames": 160,
+              "handshake_ms": 0.311104,
+              "integrity_ok": true,
+              "pause_events": [],
+              "read_stall_count": 0,
+              "read_stall_ms": 0.0,
+              "recovery_after_last_pause_ms": null,
+              "throughput_mib_s": 696.8096777945082,
+              "total_ms": 14.351121,
+              "ttfb_ms": 2.613368
+            }
+          }
+        ],
+        "wall_ms": 14.816452
+      },
+      "scenario": "parallel_4x10mib",
+      "server": {
+        "alloc_profile": {
+          "alloc_bytes": 593219,
+          "alloc_ops": 914,
+          "dealloc_bytes": 592546,
+          "dealloc_ops": 870,
+          "peak_live_bytes": 449869
+        },
+        "child_exit_ms": 3.006706,
+        "cpu_ms": 30.0,
+        "fds_after": 10,
+        "fds_before": 10,
+        "fds_peak": 18,
+        "mock_active_at_end": 0,
+        "mock_bytes_sent": 0,
+        "mock_connections": 0,
+        "mock_write_errors": 0,
+        "rss_before_kb": 11268,
+        "rss_delta_kb": 1788,
+        "rss_peak_kb": 13056,
+        "serve_shutdown_ms": 0.055102000000000005,
+        "tasks_after": 2,
+        "tasks_baseline": 2,
+        "tasks_peak": 6
+      }
+    },
+    {
+      "clients": {
+        "clients": [
+          {
+            "client": "fast2",
+            "result": {
+              "bytes": 4194304,
+              "cancelled": false,
+              "client_limited_ms": 0.0,
+              "completed": true,
+              "connect_ms": 0.072114,
+              "duration_reached": false,
+              "errors": [],
+              "expected_bytes": 4194304,
+              "frames": 64,
+              "handshake_ms": 0.315234,
+              "integrity_ok": true,
+              "pause_events": [],
+              "read_stall_count": 0,
+              "read_stall_ms": 0.0,
+              "recovery_after_last_pause_ms": null,
+              "throughput_mib_s": 645.7006586630994,
+              "total_ms": 6.194820999999999,
+              "ttfb_ms": 2.176419
+            }
+          },
+          {
+            "client": "fast1",
+            "result": {
+              "bytes": 4194304,
+              "cancelled": false,
+              "client_limited_ms": 0.0,
+              "completed": true,
+              "connect_ms": 0.081604,
+              "duration_reached": false,
+              "errors": [],
+              "expected_bytes": 4194304,
+              "frames": 64,
+              "handshake_ms": 0.304934,
+              "integrity_ok": true,
+              "pause_events": [],
+              "read_stall_count": 0,
+              "read_stall_ms": 0.0,
+              "recovery_after_last_pause_ms": null,
+              "throughput_mib_s": 619.7204657880993,
+              "total_ms": 6.454523,
+              "ttfb_ms": 2.21594
+            }
+          },
+          {
+            "client": "slow2",
+            "result": {
+              "bytes": 4194304,
+              "cancelled": false,
+              "client_limited_ms": 2056.975154,
+              "completed": true,
+              "connect_ms": 0.055473,
+              "duration_reached": false,
+              "errors": [],
+              "expected_bytes": 4194304,
+              "frames": 64,
+              "handshake_ms": 0.282752,
+              "integrity_ok": true,
+              "pause_events": [],
+              "read_stall_count": 0,
+              "read_stall_ms": 0.0,
+              "recovery_after_last_pause_ms": null,
+              "throughput_mib_s": 1.9372290321776993,
+              "total_ms": 2064.804901,
+              "ttfb_ms": 2.618309
+            }
+          },
+          {
+            "client": "slow1",
+            "result": {
+              "bytes": 4194304,
+              "cancelled": false,
+              "client_limited_ms": 2056.456002,
+              "completed": true,
+              "connect_ms": 0.06310299999999999,
+              "duration_reached": false,
+              "errors": [],
+              "expected_bytes": 4194304,
+              "frames": 64,
+              "handshake_ms": 0.259321,
+              "integrity_ok": true,
+              "pause_events": [],
+              "read_stall_count": 0,
+              "read_stall_ms": 0.0,
+              "recovery_after_last_pause_ms": null,
+              "throughput_mib_s": 1.9371696140878305,
+              "total_ms": 2064.868234,
+              "ttfb_ms": 2.1099460000000003
+            }
+          }
+        ],
+        "wall_ms": 2065.2637710000004
+      },
+      "scenario": "fast_and_slow_2fast_2slow",
+      "server": {
+        "alloc_profile": {
+          "alloc_bytes": 593247,
+          "alloc_ops": 915,
+          "dealloc_bytes": 592510,
+          "dealloc_ops": 870,
+          "peak_live_bytes": 449974
+        },
+        "child_exit_ms": 2.078084,
+        "cpu_ms": 20.0,
+        "fds_after": 10,
+        "fds_before": 10,
+        "fds_peak": 14,
+        "mock_active_at_end": 0,
+        "mock_bytes_sent": 0,
+        "mock_connections": 0,
+        "mock_write_errors": 0,
+        "rss_before_kb": 11588,
+        "rss_delta_kb": 1740,
+        "rss_peak_kb": 13328,
+        "serve_shutdown_ms": 0.063932,
+        "tasks_after": 2,
+        "tasks_baseline": 2,
+        "tasks_peak": 6
+      }
+    },
+    {
+      "client": {
+        "bytes": 8388608,
+        "cancelled": false,
+        "client_limited_ms": 0.0,
+        "completed": true,
+        "connect_ms": 0.083844,
+        "duration_reached": false,
+        "errors": [],
+        "expected_bytes": 8388608,
+        "frames": 128,
+        "handshake_ms": 0.261202,
+        "integrity_ok": true,
+        "pause_events": [
+          {
+            "actual_ms": 801.185257,
+            "at_bytes": 524288,
+            "requested_ms": 800
+          }
+        ],
+        "read_stall_count": 0,
+        "read_stall_ms": 0.0,
+        "recovery_after_last_pause_ms": 0.008539999999999999,
+        "throughput_mib_s": 9.81618382275654,
+        "total_ms": 814.980663,
+        "ttfb_ms": 3.118241
+      },
+      "scenario": "pause_resume_limited_buffer",
+      "server": {
+        "alloc_profile": {
+          "alloc_bytes": 148890,
+          "alloc_ops": 232,
+          "dealloc_bytes": 148833,
+          "dealloc_ops": 222,
+          "peak_live_bytes": 112569
+        },
+        "child_exit_ms": 2.041392,
+        "cpu_ms": 10.0,
+        "fds_after": 10,
+        "fds_before": 10,
+        "fds_peak": 12,
+        "mock_active_at_end": 0,
+        "mock_bytes_sent": 0,
+        "mock_connections": 0,
+        "mock_write_errors": 0,
+        "rss_before_kb": 11284,
+        "rss_delta_kb": 1388,
+        "rss_peak_kb": 12672,
+        "serve_shutdown_ms": 0.062153,
+        "tasks_after": 2,
+        "tasks_baseline": 2,
+        "tasks_peak": 3
+      }
+    },
+    {
+      "client": {
+        "bytes": 10485760,
+        "cancelled": false,
+        "client_limited_ms": 0.0,
+        "completed": true,
+        "connect_ms": 0.119045,
+        "duration_reached": false,
+        "errors": [],
+        "expected_bytes": 10485760,
+        "frames": 160,
+        "handshake_ms": 0.240341,
+        "integrity_ok": true,
+        "pause_events": [],
+        "read_stall_count": 0,
+        "read_stall_ms": 0.0,
+        "recovery_after_last_pause_ms": null,
+        "throughput_mib_s": 583.3241168122877,
+        "total_ms": 17.143128,
+        "ttfb_ms": 3.018317
+      },
+      "scenario": "client_half_close_fin",
+      "server": {
+        "alloc_profile": {
+          "alloc_bytes": 149476,
+          "alloc_ops": 240,
+          "dealloc_bytes": 149419,
+          "dealloc_ops": 230,
+          "peak_live_bytes": 112570
+        },
+        "child_exit_ms": 1.9079570000000001,
+        "cpu_ms": 0.0,
+        "fds_after": 10,
+        "fds_before": 10,
+        "fds_peak": 12,
+        "mock_active_at_end": 0,
+        "mock_bytes_sent": 0,
+        "mock_connections": 0,
+        "mock_write_errors": 0,
+        "rss_before_kb": 11388,
+        "rss_delta_kb": 1312,
+        "rss_peak_kb": 12700,
+        "serve_shutdown_ms": 0.059342,
+        "tasks_after": 2,
+        "tasks_baseline": 2,
+        "tasks_peak": 3
+      }
+    },
+    {
+      "client": {
+        "bytes": 1048576,
+        "cancelled": true,
+        "client_limited_ms": 0.0,
+        "completed": false,
+        "connect_ms": 0.08644400000000001,
+        "duration_reached": false,
+        "errors": [],
+        "expected_bytes": 67108864,
+        "frames": 16,
+        "handshake_ms": 0.34102600000000005,
+        "integrity_ok": true,
+        "pause_events": [],
+        "read_stall_count": 0,
+        "read_stall_ms": 0.0,
+        "recovery_after_last_pause_ms": null,
+        "throughput_mib_s": 231.13445877324,
+        "total_ms": 4.326486,
+        "ttfb_ms": 3.191825
+      },
+      "scenario": "client_cancel_midstream",
+      "server": {
+        "alloc_profile": {
+          "alloc_bytes": 143047,
+          "alloc_ops": 246,
+          "dealloc_bytes": 142990,
+          "dealloc_ops": 234,
+          "peak_live_bytes": 112616
+        },
+        "child_exit_ms": 3.08237,
+        "cpu_ms": 0.0,
+        "fds_after": 10,
+        "fds_before": 10,
+        "fds_peak": 10,
+        "mock_active_at_end": 0,
+        "mock_bytes_sent": 0,
+        "mock_connections": 0,
+        "mock_write_errors": 0,
+        "rss_before_kb": 11448,
+        "rss_delta_kb": 1284,
+        "rss_peak_kb": 12732,
+        "serve_shutdown_ms": 0.061533,
+        "tasks_after": 2,
+        "tasks_baseline": 2,
+        "tasks_peak": 3
+      }
+    },
+    {
+      "active_clients": 1,
+      "child_exit_ms": 3.471267,
+      "clients": [
+        {
+          "bytes_before_close": 2162688,
+          "errors": [
+            "unexpected_eof after 2162688 bytes"
+          ],
+          "index": 0,
+          "integrity_ok": true,
+          "terminated": true
+        }
+      ],
+      "fds_before": 10,
+      "mock_write_errors": 0,
+      "rss_before_kb": 11244,
+      "scenario": "server_stop_active_connections",
+      "serve_shutdown_ms": 0.25724199999999997,
+      "shutdown_wall_ms": 3.478887,
+      "tasks_after": 0,
+      "tasks_baseline": 2
+    }
+  ]
+}

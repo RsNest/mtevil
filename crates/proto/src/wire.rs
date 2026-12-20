@@ -829,26 +829,28 @@ pub fn parse_mtv4_frame_header(header: &[u8; MTV4_FRAME_HEADER_LEN]) -> Result<(
 }
 
 /// Encode an `MTV4` frame into `[kind: u8][len: u32 BE][body]`.
+pub fn encode_mtv4_payload_frame(body: &[u8], quick_ack: bool) -> Result<Vec<u8>> {
+    ensure!(
+        (4..=crate::MAX_MTPROTO_FRAME_LEN).contains(&body.len()) && body.len().is_multiple_of(4),
+        "MTV4 payload length {} invalid",
+        body.len()
+    );
+    let kind = if quick_ack {
+        MTV4_FRAME_PAYLOAD_QUICK_ACK
+    } else {
+        MTV4_FRAME_PAYLOAD
+    };
+    let mut out = Vec::with_capacity(MTV4_FRAME_HEADER_LEN + body.len());
+    out.push(kind);
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
 pub fn encode_mtv4_frame(frame: &Mtv4Frame) -> Result<Vec<u8>> {
     match frame {
-        Mtv4Frame::Payload(body) | Mtv4Frame::PayloadQuickAck(body) => {
-            ensure!(
-                (4..=crate::MAX_MTPROTO_FRAME_LEN).contains(&body.len())
-                    && body.len().is_multiple_of(4),
-                "MTV4 payload length {} invalid",
-                body.len()
-            );
-            let kind = if matches!(frame, Mtv4Frame::PayloadQuickAck(_)) {
-                MTV4_FRAME_PAYLOAD_QUICK_ACK
-            } else {
-                MTV4_FRAME_PAYLOAD
-            };
-            let mut out = Vec::with_capacity(MTV4_FRAME_HEADER_LEN + body.len());
-            out.push(kind);
-            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-            out.extend_from_slice(body);
-            Ok(out)
-        }
+        Mtv4Frame::Payload(body) => encode_mtv4_payload_frame(body, false),
+        Mtv4Frame::PayloadQuickAck(body) => encode_mtv4_payload_frame(body, true),
         Mtv4Frame::QuickAck(confirm_key) => {
             let mut out = Vec::with_capacity(MTV4_FRAME_HEADER_LEN + 4);
             out.push(MTV4_FRAME_QUICK_ACK);

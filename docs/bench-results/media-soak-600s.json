@@ -1,0 +1,62 @@
+{
+  "environment": {
+    "chunk_size": 65536,
+    "extra": {},
+    "no_public_network": true,
+    "request_bytes": 32,
+    "suite": "soak",
+    "transport": "local loopback, isolated child proxy process, mock DC"
+  },
+  "scenarios": [
+    {
+      "client": {
+        "bytes": 6000017408,
+        "cancelled": false,
+        "client_limited_ms": 0.0,
+        "completed": false,
+        "connect_ms": 0.06810100000000001,
+        "duration_reached": true,
+        "errors": [],
+        "expected_bytes": null,
+        "frames": 91553,
+        "handshake_ms": 0.2526,
+        "integrity_ok": true,
+        "pause_events": [],
+        "read_stall_count": 0,
+        "read_stall_ms": 0.0,
+        "recovery_after_last_pause_ms": null,
+        "throughput_mib_s": 9.536754705250614,
+        "total_ms": 600001.01469,
+        "ttfb_ms": 0.287016
+      },
+      "configured_rate_mbps": 80.0,
+      "duration_seconds": 600,
+      "scenario": "continuous_soak_600s_80mbps",
+      "server": {
+        "alloc_profile": {
+          "alloc_bytes": 143645,
+          "alloc_ops": 254,
+          "dealloc_bytes": 143588,
+          "dealloc_ops": 242,
+          "peak_live_bytes": 112570
+        },
+        "child_exit_ms": 1.865345,
+        "cpu_ms": 12020.0,
+        "fds_after": 10,
+        "fds_before": 10,
+        "fds_peak": 12,
+        "mock_active_at_end": 0,
+        "mock_bytes_sent": 6000082944,
+        "mock_connections": 1,
+        "mock_write_errors": 1,
+        "rss_before_kb": 11596,
+        "rss_delta_kb": 1468,
+        "rss_peak_kb": 13064,
+        "serve_shutdown_ms": 0.061681999999999994,
+        "tasks_after": 2,
+        "tasks_baseline": 2,
+        "tasks_peak": 3
+      }
+    }
+  ]
+}

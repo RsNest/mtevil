@@ -1,4 +1,28 @@
-use super::*;
+use crate::alerts::emit_edge_route_alert;
+#[cfg(test)]
+use crate::config;
+use crate::config::{Config, EgressStrategy, Role};
+use crate::egress_health::{
+    AckTimeoutEscalation, EdgeRouteState, EgressAttemptClaim, EgressHealth,
+};
+use crate::relay::TlsReader;
+use crate::serve::configure_tcp_socket;
+use crate::ws_egress::{dial_ws_endpoint, EgressEndpoint, UpstreamStream};
+use crate::{telemetry, wire, State};
+use anyhow::{ensure, Context, Result};
+use serde_json::json;
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::Semaphore,
+    time::{timeout, Instant},
+};
 
 pub(crate) const EGRESS_MAGIC: [u8; 4] = *b"MTV2";
 pub(crate) const EGRESS_ACK_OK: u8 = 0x00;
