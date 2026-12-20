@@ -1013,4 +1013,31 @@ mod queue_budget_tests {
             Some(event)
         }
     }
+
+    #[test]
+    fn review_closed_rx() -> Result<()> {
+        let (shared, mut out) = test_shared();
+        let conn = connection(&shared);
+        let sess = conn.open_session_with_budget(None, MeClientProto::Abridged, None, 128)?;
+        let id = sess.conn_id();
+        let (rx, tx) = sess.into_split();
+        drop(rx);
+        deliver(&shared, id, MeInboundEvent::Payload(vec![7; 64]));
+        tx.close();
+        assert_eq!(std::iter::from_fn(|| out.try_recv().ok()).count(), 1);
+        Ok(())
+    }
+    #[test]
+    fn review_late_overbudget() -> Result<()> {
+        let (shared, mut out) = test_shared();
+        let conn = connection(&shared);
+        let sess = conn.open_session_with_budget(None, MeClientProto::Abridged, None, 128)?;
+        let id = sess.conn_id();
+        let (_rx, tx) = sess.into_split();
+        // model sender closing between lookup and handling the excess
+        tx.close();
+        drop_slow_session(&shared, &shared.out_tx, id);
+        assert_eq!(std::iter::from_fn(|| out.try_recv().ok()).count(), 1);
+        Ok(())
+    }
 }
