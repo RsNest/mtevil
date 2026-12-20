@@ -1479,3 +1479,9 @@ wire-точность. Перебор высоких портов сгорает
 | Байтовый бюджет очередей ME | Не измерялся локально; текущая очередь ограничена 64 сообщениями на сессию и сбрасывает медленного клиента, но размер сообщения переменный | Нужен стенд с медленным и быстрым клиентом и замером RSS/отказов; код не менялся |
 
 Проверки: новый измерительный тест проходит; `cargo fmt --check`/clippy/workspace-тесты будут подтверждены в CI. Ограничение: один локальный прогон, без p50/p95/p99 и без реального ME-стенда; PR 7 (разделение модулей) в этот PR не входит.
+
+## 2026-12-20 · Stage 4 / PR 7 (шаг 3): модуль access для снимка доступа
+
+- Новый `crates/data-plane/src/access.rs` содержит `AccessSnapshot`, `AccessCandidate`, `AccessStore`, `access_lock`, загрузку кандидата, коды ошибок reload, сравнение секретов и атомарную публикацию с generation и событиями `users_reloaded`/`allowed_sni_reloaded`/`users_reload_failed` (ADR-006).
+- `State.access` теперь `access::AccessStore`; методы `State` (`current_access`, `load_access_candidate`, `access_error_code`, `publish_access_candidate`, `record_reload_failure`, `reload_secrets`) остались тонкими делегатами с прежними сигнатурами, поэтому `serve.rs`, `background.rs` и тесты не меняли контракт. В `tests.rs` обновлена единственная прямая запись `sm.access` на `AccessStore::from_snapshot`.
+- Проверки: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (data-plane 172 passed/2 ignored + остальные крейты ok), `git diff --check`. Протокол, CLI, конфигурация, таймауты и JSON-форматы не менялись.
