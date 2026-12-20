@@ -4230,7 +4230,8 @@ mod tests {
         let val = json!({
             "payload_bytes": payload.len(),
             "frames_sent": 65,
-            "queue_cap_frames": 64usize,
+            "queue_cap_frames": mtevil_me_pool::conn::SESSION_INBOUND_QUEUE_CAP,
+            "queue_cap_bytes": mtevil_me_pool::conn::SESSION_INBOUND_QUEUE_BYTES,
             "rss_before_kb": rss_before,
             "rss_after_kb": rss_after,
             "rss_delta_kb": rss_after.saturating_sub(rss_before),
@@ -4282,7 +4283,8 @@ mod tests {
                 "samples": runs,
                 "runs": runs,
                 "warmup": true,
-                "queue_cap_frames": 64usize,
+                "queue_cap_frames": mtevil_me_pool::conn::SESSION_INBOUND_QUEUE_CAP,
+                "queue_cap_bytes": mtevil_me_pool::conn::SESSION_INBOUND_QUEUE_BYTES,
                 "frames_sent": 65,
                 "rss_delta_kb": {
                     "p50": bench_quantile(&deltas, 50),
@@ -4307,7 +4309,8 @@ mod tests {
             "environment": {
                 "benchmark": "local isolated ME queue memory (fresh child process per run)",
                 "mock_external_services": ["loopback mock ME", "loopback mock config HTTP"],
-                "queue_cap_frames": 64usize,
+                "queue_cap_frames": mtevil_me_pool::conn::SESSION_INBOUND_QUEUE_CAP,
+                "queue_cap_bytes": mtevil_me_pool::conn::SESSION_INBOUND_QUEUE_BYTES,
                 "frames_sent": 65,
                 "payload_sizes": payloads,
                 "runs": runs,
