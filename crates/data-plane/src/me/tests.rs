@@ -22,6 +22,7 @@ struct TestMeObserved {
 struct TestMockMe {
     addr: SocketAddrV4,
     observed: Arc<Mutex<Vec<TestMeObserved>>>,
+    closed_sessions: Arc<Mutex<Vec<u64>>>,
     send_quick_ack: Arc<AtomicBool>,
     drop_after_first_req: Arc<AtomicBool>,
     reply_delay_ms: Arc<std::sync::atomic::AtomicU64>,
@@ -40,10 +41,12 @@ async fn spawn_test_mock_me(secret: Vec<u8>) -> Result<TestMockMe> {
         anyhow::bail!("expected IPv4 listener");
     };
     let observed = Arc::new(Mutex::new(Vec::new()));
+    let closed_sessions = Arc::new(Mutex::new(Vec::new()));
     let send_quick_ack = Arc::new(AtomicBool::new(false));
     let drop_after_first_req = Arc::new(AtomicBool::new(false));
     let reply_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let obs_c = observed.clone();
+    let cls_c = closed_sessions.clone();
     let qa_c = send_quick_ack.clone();
     let dr_c = drop_after_first_req.clone();
     let rd_c = reply_delay_ms.clone();
@@ -58,6 +61,7 @@ async fn spawn_test_mock_me(secret: Vec<u8>) -> Result<TestMockMe> {
             };
             let secret = secret.clone();
             let obs = obs_c.clone();
+            let cls = cls_c.clone();
             let qa = qa_c.clone();
             let dr = dr_c.clone();
             let rd = rd_c.clone();
@@ -224,6 +228,12 @@ async fn spawn_test_mock_me(secret: Vec<u8>) -> Result<TestMockMe> {
                         if enc.encrypt_in_place(&mut f).is_err() || s.write_all(&f).await.is_err() {
                             return;
                         }
+                    } else if op == mtevil_me_pool::wire::RPC_CLOSE_EXT && rpay.len() >= 12 {
+                        let cid = u64::from_le_bytes([
+                            rpay[4], rpay[5], rpay[6], rpay[7], rpay[8], rpay[9], rpay[10],
+                            rpay[11],
+                        ]);
+                        cls.lock().unwrap_or_else(|e| e.into_inner()).push(cid);
                     }
                 }
             });
@@ -233,6 +243,7 @@ async fn spawn_test_mock_me(secret: Vec<u8>) -> Result<TestMockMe> {
     Ok(TestMockMe {
         addr,
         observed,
+        closed_sessions,
         send_quick_ack,
         drop_after_first_req,
         reply_delay_ms,
@@ -3468,6 +3479,252 @@ async fn me_relay_loopback_throughput() -> Result<()> {
         }
         std::fs::write(path, serde_json::to_string_pretty(&val)? + "\n")?;
     }
+    me_rt.shutdown();
+    http_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual long ME media relay benchmark with pause/resume and close"]
+async fn me_media_relay_pause_resume_and_close() -> Result<()> {
+    let mib: usize = std::env::var("MTEVIL_ME_MEDIA_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256usize);
+    ensure!(mib >= 2, "MTEVIL_ME_MEDIA_MIB must be >= 2");
+    let payload_bytes = 64 * 1024usize;
+    let frames = mib * 1024 * 1024 / payload_bytes;
+    // The client reads an initial burst, then stops reading for pause_ms while
+    // the upstream continues for another 2 MiB (inside the 4 MiB queue budget).
+    let initial_frames = 16usize.min((frames / 4).max(1));
+    let extra_during_pause_frames = 32usize.min(frames.saturating_sub(initial_frames));
+    ensure!(
+        frames > initial_frames + extra_during_pause_frames,
+        "ME media scenario needs frames after the read pause (>= 4 MiB)"
+    );
+    let pause_ms: u64 = std::env::var("MTEVIL_ME_MEDIA_PAUSE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1000u64);
+    let pause_for = Duration::from_millis(pause_ms);
+    let (me_rt, mock_me, http_task, dir, counters) =
+        start_me_review_runtime("me-media-relay", 0).await?;
+    let kind = wire::ClientProtoKind::Intermediate;
+    let client_secret = [0x2a; 16];
+    let (header, enc, dec) = wire::build_client_init_with_kind(&client_secret, 2, kind)?;
+    let transport = wire::client_transport(&header, &client_secret)?;
+    let me_session = me_rt.open_session(2, None, kind)?;
+    let session_conn_id = me_session.conn_id();
+    let mut state = me_fin_test_state(client_secret, me_rt.clone(), counters.clone());
+    {
+        let sm = Arc::get_mut(&mut state).context("unique ME media state")?;
+        sm.idle = pause_for + Duration::from_millis(800);
+        sm.drain = Duration::from_millis(100);
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        relay_me_session(
+            &mut socket,
+            &state,
+            1,
+            Instant::now(),
+            "media".into(),
+            transport,
+            None,
+            0,
+            None,
+            HelloDiag::default(),
+            me_session,
+            false,
+            inactive_drain_rx(),
+        )
+        .await
+    });
+    let client = TcpStream::connect(addr).await?;
+    client.set_nodelay(true)?;
+    socket2::SockRef::from(&client)
+        .set_recv_buffer_size(64 * 1024)
+        .context("set ME media client SO_RCVBUF")?;
+    let (mut reader, mut writer) = client.into_split();
+    let rss_before = bench_rss_kb();
+    let fd_before = std::fs::read_dir("/proc/self/fd")
+        .map(|d| d.count())
+        .unwrap_or(0);
+    let tasks_before = tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks();
+    crate::alloc_profile::reset_and_enable();
+    let started = Instant::now();
+    let (resumed_tx, resumed_rx) = tokio::sync::watch::channel(false);
+    let writer_task = tokio::spawn(async move {
+        let mut enc = enc;
+        let mut resume_rx = resumed_rx;
+        let gated = initial_frames + extra_during_pause_frames;
+        for index in 0..frames {
+            if index == gated {
+                let _ = resume_rx.wait_for(|resumed| *resumed).await;
+            }
+            let payload = vec![(index % 251) as u8; payload_bytes];
+            let mut frame = wire::encode_client_frame(kind, &payload, &[])?;
+            wire::crypt(&mut enc, &mut frame);
+            writer.write_all(&frame).await?;
+        }
+        let _ = writer.shutdown().await;
+        Ok::<_, anyhow::Error>(())
+    });
+    let reader_task = tokio::spawn(async move {
+        let mut dec = dec;
+        let mut plain = Vec::new();
+        let mut buf = vec![0u8; 16 * 1024];
+        let mut received = 0usize;
+        let mut integrity_ok = true;
+        let mut recovery_ms = None;
+        let mut paused = false;
+        let mut pause_actual_ms = 0.0;
+        let mut resume_started: Option<Instant> = None;
+        while received < frames {
+            if !paused && received >= initial_frames {
+                paused = true;
+                let pause_started = Instant::now();
+                tokio::time::sleep(pause_for).await;
+                pause_actual_ms = pause_started.elapsed().as_secs_f64() * 1000.0;
+                resume_started = Some(Instant::now());
+                let _ = resumed_tx.send(true);
+            }
+            let n = reader.read(&mut buf).await?;
+            ensure!(n > 0, "EOF after {received}/{frames} ME media replies");
+            let mut chunk = buf[..n].to_vec();
+            wire::crypt(&mut dec, &mut chunk);
+            plain.extend_from_slice(&chunk);
+            while let Some(frame) = wire::decode_client_frame(kind, &mut plain)? {
+                if let Some(started_resume) = resume_started.take() {
+                    recovery_ms = Some(started_resume.elapsed().as_secs_f64() * 1000.0);
+                }
+                let expected = (received % 251) as u8;
+                if frame.payload.len() != payload_bytes
+                    || frame.payload.iter().any(|&b| b != expected)
+                {
+                    integrity_ok = false;
+                }
+                received += 1;
+            }
+        }
+        Ok::<_, anyhow::Error>((received, integrity_ok, recovery_ms, pause_actual_ms))
+    });
+    let writer_joined = timeout(Duration::from_secs(120), writer_task)
+        .await
+        .context("ME media writer timeout")?;
+    writer_joined.context("ME media writer join")??;
+    let reader_joined = timeout(Duration::from_secs(120), reader_task)
+        .await
+        .context("ME media reader timeout")?;
+    let (received, integrity_ok, recovery_ms, pause_actual_ms) =
+        reader_joined.context("ME media reader join")??;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let expected_bytes = frames * payload_bytes;
+    ensure!(received == frames, "ME media received {received}/{frames}");
+    ensure!(integrity_ok, "ME media integrity mismatch");
+    let server_joined = timeout(Duration::from_secs(5), server_task)
+        .await
+        .context("ME relay did not finish after client disconnect/idle")?;
+    let relay_result = server_joined.context("ME relay join")?;
+    let relay_error = relay_result.err().map(|error| format!("{error:#}"));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let close_count = loop {
+        let count = mock_me
+            .closed_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|&&id| id == session_conn_id)
+            .count();
+        if count >= 1 {
+            break count;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "RPC_CLOSE_EXT for ME media session not observed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    ensure!(
+        close_count == 1,
+        "ME media session emitted {close_count} RPC_CLOSE_EXT messages"
+    );
+    ensure!(
+        counters
+            .me_active_sessions
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0,
+        "ME active sessions did not return to zero"
+    );
+    let snapshot = me_rt.telemetry_snapshot();
+    ensure!(
+        snapshot.backpressure_drops == 0,
+        "unexpected ME backpressure drop"
+    );
+    let alloc = crate::alloc_profile::snapshot();
+    let rss_after = bench_rss_kb();
+    let fd_after = std::fs::read_dir("/proc/self/fd")
+        .map(|d| d.count())
+        .unwrap_or(0);
+    let tasks_after = tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks();
+    let throughput_mib_s = (expected_bytes as f64 / (1024.0 * 1024.0)) / (elapsed_ms / 1000.0);
+    let scenario = json!({
+        "scenario": "me_media_relay_pause_resume_and_close",
+        "mib": mib,
+        "frames": frames,
+        "payload_bytes": payload_bytes,
+        "bytes": expected_bytes,
+        "frames_received": received,
+        "client_bytes_received": received * payload_bytes,
+        "integrity_ok": integrity_ok,
+        "pause_ms_requested": pause_ms,
+        "pause_ms_actual": pause_actual_ms,
+        "recovery_ms": recovery_ms,
+        "elapsed_ms": elapsed_ms,
+        "throughput_mib_s": throughput_mib_s,
+        "rss_before_kb": rss_before,
+        "rss_after_kb": rss_after,
+        "rss_delta_kb": rss_after.saturating_sub(rss_before),
+        "fds_before": fd_before,
+        "fds_after": fd_after,
+        "tasks_before": tasks_before,
+        "tasks_after": tasks_after,
+        "alloc_profile": alloc,
+        "close_ext_count": close_count,
+        "backpressure_drops": snapshot.backpressure_drops,
+        "dropped_close_ext": snapshot.dropped_close_ext,
+        "active_sessions_after": counters.me_active_sessions.load(std::sync::atomic::Ordering::Relaxed),
+        "relay_finished": true,
+        "relay_error": relay_error,
+    });
+    let doc = json!({
+        "environment": {
+            "suite": "me-relay",
+            "benchmark": "local ME relay with mock ME, pause/read resume and close lifecycle",
+            "no_public_network": true,
+        },
+        "scenarios": [scenario],
+    });
+    let out = std::path::PathBuf::from(
+        std::env::var_os("MTEVIL_MEDIA_BENCH_OUT")
+            .unwrap_or_else(|| "/tmp/opencode/media-me-relay.json".into()),
+    );
+    if let Some(parent) = out.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&out, serde_json::to_string_pretty(&doc)? + "\n")?;
+    eprintln!(
+        "MEDIA_BENCH {}",
+        serde_json::to_string(&doc["scenarios"][0])?
+    );
+    eprintln!("MEDIA_BENCH_WROTE {}", out.display());
     me_rt.shutdown();
     http_task.abort();
     let _ = std::fs::remove_dir_all(&dir);

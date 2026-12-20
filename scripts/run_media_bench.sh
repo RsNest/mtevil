@@ -18,8 +18,9 @@ case "$SUITE" in
     stress) test_path="tests::media_bench::media_bench_stress" ;;
     soak) test_path="tests::media_bench::media_bench_soak" ;;
     bad-network) test_path="tests::media_bench::media_bench_bad_network" ;;
+    me-relay) test_path="me::tests::me_media_relay_pause_resume_and_close" ;;
     *)
-        echo "usage: $0 [quick|standard|stress|soak|bad-network]" >&2
+        echo "usage: $0 [quick|standard|stress|soak|bad-network|me-relay]" >&2
         exit 2
         ;;
 esac
@@ -29,6 +30,7 @@ output="$({
     MTEVIL_MEDIA_BENCH_OUT="$OUT_JSON" \
     MTEVIL_MEDIA_SOAK_SECONDS="${MTEVIL_MEDIA_SOAK_SECONDS:-600}" \
     MTEVIL_MEDIA_SOAK_RATE_MBPS="${MTEVIL_MEDIA_SOAK_RATE_MBPS:-80}" \
+    MTEVIL_ME_MEDIA_MIB="${MTEVIL_ME_MEDIA_MIB:-256}" \
     cargo test --release -p mtevil-data-plane --locked --bin mtevil -- \
         "$test_path" --exact --ignored --nocapture --test-threads=1
 } 2>&1)"

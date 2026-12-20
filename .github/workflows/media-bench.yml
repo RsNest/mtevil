@@ -13,6 +13,7 @@ on:
           - stress
           - soak
           - bad-network
+          - me-relay
           - me-budget
       soak_seconds:
         description: "Soak duration in seconds (used for suite=soak)"
@@ -22,6 +23,10 @@ on:
         description: "Soak upstream rate in Mbps (used for suite=soak)"
         type: string
         default: "80"
+      me_media_mib:
+        description: "ME media relay transfer size in MiB (used for suite=me-relay)"
+        type: string
+        default: "256"
 
 permissions:
   contents: read
@@ -45,6 +50,7 @@ jobs:
           MTEVIL_MEDIA_BENCH_OUT_DIR: ${{ runner.temp }}/mtevil-media-bench
           MTEVIL_MEDIA_SOAK_SECONDS: ${{ inputs.soak_seconds }}
           MTEVIL_MEDIA_SOAK_RATE_MBPS: ${{ inputs.soak_rate_mbps }}
+          MTEVIL_ME_MEDIA_MIB: ${{ inputs.me_media_mib }}
         run: scripts/run_media_bench.sh "${{ inputs.suite }}"
       - name: Run ME queue budget matrix
         if: inputs.suite == 'me-budget'
