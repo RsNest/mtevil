@@ -22,7 +22,7 @@ pub use wire::{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conn::{SESSION_INBOUND_QUEUE_BYTES, SESSION_INBOUND_QUEUE_CAP};
+    use crate::conn::SESSION_INBOUND_QUEUE_CAP;
     use crate::wire::{
         CRYPTO_AES, FLAG_HAS_AD_TAG, RPC_CLOSE_EXT, RPC_HANDSHAKE, RPC_PING, RPC_PROXY_ANS,
         RPC_PROXY_REQ,
@@ -536,15 +536,23 @@ mod tests {
         )
         .await?;
 
-        // Exceed the byte budget with 64 KiB frames while staying below the 64-frame cap.
+        // Exceed an explicit 1 MiB budget with 64 KiB frames while staying below
+        // the 64-frame cap. The budget is a test hook so this test does not
+        // depend on the production default.
+        let budget_bytes = 1024 * 1024;
         let frame_bytes = 64 * 1024;
-        let fits = SESSION_INBOUND_QUEUE_BYTES / frame_bytes;
+        let fits = budget_bytes / frame_bytes;
         anyhow::ensure!(
             fits < SESSION_INBOUND_QUEUE_CAP,
             "test expects byte budget before frame cap"
         );
         let payload = vec![0xab; frame_bytes];
-        let slow = conn.open_session(None, MeClientProto::PaddedIntermediate, None)?;
+        let slow = conn.open_session_with_budget(
+            None,
+            MeClientProto::PaddedIntermediate,
+            None,
+            budget_bytes,
+        )?;
         let slow_id = slow.conn_id();
         srv.burst_count.store(fits + 8, Ordering::Relaxed);
         slow.send_frame(&payload).await?;
@@ -575,6 +583,20 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        // Dropping a session that the server already removed must not emit a
+        // duplicate RPC_CLOSE_EXT.
+        drop(slow);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            srv.closed_conns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|&&id| id == slow_id)
+                .count(),
+            1,
+            "RPC_CLOSE_EXT for the dropped session must be sent once"
+        );
 
         srv.burst_count.store(1, Ordering::Relaxed);
         let mut fast = conn.open_session(None, MeClientProto::PaddedIntermediate, None)?;
@@ -588,6 +610,7 @@ mod tests {
         // Exactly the byte budget fits; reading returns budget for the next reply.
         srv.burst_count.store(fits, Ordering::Relaxed);
         let budgeted = conn.open_session(None, MeClientProto::PaddedIntermediate, None)?;
+        let budgeted_id = budgeted.conn_id();
         let (mut budgeted_rx, budgeted_tx) = budgeted.into_split();
         let payload2 = vec![0xcd; frame_bytes];
         budgeted_tx.send_frame(&payload2).await?;
@@ -616,6 +639,17 @@ mod tests {
             MeInboundEvent::QuickAck(key) => anyhow::bail!("unexpected quick ack {key}"),
         }
         budgeted_tx.close();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            srv.closed_conns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|&&id| id == budgeted_id)
+                .count(),
+            1,
+            "normal close must emit exactly one RPC_CLOSE_EXT"
+        );
         conn.close();
         Ok(())
     }

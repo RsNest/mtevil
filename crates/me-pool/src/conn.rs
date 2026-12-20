@@ -18,7 +18,7 @@ use tokio::time::timeout;
 /// Bounded per-session inbound frame queue (INV-03 backpressure).
 pub const SESSION_INBOUND_QUEUE_CAP: usize = 64;
 /// Byte budget for queued inbound payloads per session (INV-03 backpressure).
-pub const SESSION_INBOUND_QUEUE_BYTES: usize = 2 * 1024 * 1024;
+pub const SESSION_INBOUND_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 /// Bounded shared ME outbound frame queue (INV-03 backpressure).
 pub const ME_OUTBOUND_QUEUE_CAP: usize = 256;
 /// Default timeout for a single `write_all` on an ME TCP socket.
@@ -63,6 +63,7 @@ pub enum MeInboundEvent {
 struct SessionEntry {
     tx: mpsc::Sender<MeInboundEvent>,
     queued_bytes: Arc<AtomicUsize>,
+    budget_bytes: usize,
 }
 
 fn inbound_event_bytes(event: &MeInboundEvent) -> usize {
@@ -114,6 +115,11 @@ pub struct MeSession {
 impl MeSession {
     pub fn conn_id(&self) -> u64 {
         self.conn_id
+    }
+
+    /// Payload bytes currently queued for this session (observability/test hook).
+    pub fn queued_bytes(&self) -> usize {
+        self.queued_bytes.load(Ordering::Relaxed)
     }
 
     pub async fn send_frame(&self, mtproto_payload: &[u8]) -> Result<()> {
@@ -189,15 +195,15 @@ impl MeSession {
             return;
         }
         self.closed = true;
-        {
+        let removed = {
             let mut map = self
                 .shared
                 .sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            map.remove(&self.conn_id);
-        }
-        if self.shared.alive.load(Ordering::Relaxed) {
+            map.remove(&self.conn_id).is_some()
+        };
+        if removed && self.shared.alive.load(Ordering::Relaxed) {
             if let Err(mpsc::error::TrySendError::Full(_)) = self
                 .shared
                 .out_tx
@@ -225,6 +231,11 @@ pub struct MeSessionReceiver {
 }
 
 impl MeSessionReceiver {
+    /// Payload bytes currently queued for this session (observability/test hook).
+    pub fn queued_bytes(&self) -> usize {
+        self.queued_bytes.load(Ordering::Relaxed)
+    }
+
     pub async fn recv_event(&mut self) -> Option<MeInboundEvent> {
         let event = self.rx.recv().await?;
         let bytes = inbound_event_bytes(&event);
@@ -284,15 +295,15 @@ impl MeSessionSender {
             return;
         }
         self.closed = true;
-        {
+        let removed = {
             let mut map = self
                 .shared
                 .sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            map.remove(&self.conn_id);
-        }
-        if self.shared.alive.load(Ordering::Relaxed) {
+            map.remove(&self.conn_id).is_some()
+        };
+        if removed && self.shared.alive.load(Ordering::Relaxed) {
             if let Err(mpsc::error::TrySendError::Full(_)) = self
                 .shared
                 .out_tx
@@ -664,6 +675,18 @@ impl MeConnection {
         proto: MeClientProto,
         ad_tag: Option<[u8; 16]>,
     ) -> Result<MeSession> {
+        self.open_session_with_budget(remote_addr, proto, ad_tag, SESSION_INBOUND_QUEUE_BYTES)
+    }
+
+    /// Test/benchmark hook: open a session with an explicit inbound payload byte
+    /// budget instead of `SESSION_INBOUND_QUEUE_BYTES`. Not exposed via config.
+    pub fn open_session_with_budget(
+        &self,
+        remote_addr: Option<SocketAddrV4>,
+        proto: MeClientProto,
+        ad_tag: Option<[u8; 16]>,
+        budget_bytes: usize,
+    ) -> Result<MeSession> {
         let conn_id = self.shared.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(SESSION_INBOUND_QUEUE_CAP);
         let queued_bytes = Arc::new(AtomicUsize::new(0));
@@ -681,6 +704,7 @@ impl MeConnection {
                 SessionEntry {
                     tx,
                     queued_bytes: queued_bytes.clone(),
+                    budget_bytes,
                 },
             );
         }
@@ -726,9 +750,9 @@ fn deliver_session_event(
     let entry = {
         let map = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
         map.get(&conn_id)
-            .map(|e| (e.tx.clone(), e.queued_bytes.clone()))
+            .map(|e| (e.tx.clone(), e.queued_bytes.clone(), e.budget_bytes))
     };
-    let Some((tx, queued_bytes)) = entry else {
+    let Some((tx, queued_bytes, budget_bytes)) = entry else {
         return;
     };
     let bytes = inbound_event_bytes(&event);
@@ -736,7 +760,7 @@ fn deliver_session_event(
     let _ = queued_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |queued| match queued
         .checked_add(bytes)
     {
-        Some(next) if next <= SESSION_INBOUND_QUEUE_BYTES => Some(next),
+        Some(next) if next <= budget_bytes => Some(next),
         _ => {
             over_budget = true;
             None
@@ -806,5 +830,187 @@ async fn read_encrypted_frame<R: AsyncReadExt + Unpin>(
             .context("reading encrypted ME block")?;
         dec.decrypt_in_place(&mut block)?;
         buf.extend_from_slice(&block);
+    }
+}
+
+#[cfg(test)]
+mod queue_budget_tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use tokio::sync::mpsc;
+
+    fn test_shared() -> (Arc<ConnShared>, mpsc::Receiver<Vec<u8>>) {
+        let (out_tx, out_rx) = mpsc::channel(32);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let shared = Arc::new(ConnShared {
+            sessions: Mutex::new(HashMap::new()),
+            alive: AtomicBool::new(true),
+            next_conn_id: AtomicU64::new(1),
+            our_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 12345),
+            out_tx,
+            counters: Arc::new(MeConnCounters::default()),
+            shutdown_tx,
+            active_tasks: Arc::new(AtomicUsize::new(0)),
+        });
+        (shared, out_rx)
+    }
+
+    fn connection(shared: &Arc<ConnShared>) -> MeConnection {
+        MeConnection {
+            shared: shared.clone(),
+        }
+    }
+
+    fn queued_bytes(shared: &Arc<ConnShared>, conn_id: u64) -> Arc<AtomicUsize> {
+        shared
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&conn_id)
+            .map(|entry| entry.queued_bytes.clone())
+            .unwrap_or_else(|| Arc::new(AtomicUsize::new(0)))
+    }
+
+    fn deliver(shared: &Arc<ConnShared>, conn_id: u64, event: MeInboundEvent) {
+        deliver_session_event(shared, &shared.out_tx, conn_id, event);
+    }
+
+    #[test]
+    fn quick_ack_is_zero_bytes_but_frame_cap_and_drops_work() -> Result<()> {
+        let (shared, mut out_rx) = test_shared();
+        let conn = connection(&shared);
+        let mut session = conn.open_session_with_budget(None, MeClientProto::Abridged, None, 8)?;
+        let conn_id = session.conn_id();
+        let queued = queued_bytes(&shared, conn_id);
+        for i in 0..16 {
+            deliver(&shared, conn_id, MeInboundEvent::QuickAck(i));
+        }
+        ensure!(queued.load(Ordering::Relaxed) == 0);
+        deliver(&shared, conn_id, MeInboundEvent::Payload(vec![1; 4]));
+        deliver(&shared, conn_id, MeInboundEvent::Payload(vec![2; 4]));
+        ensure!(queued.load(Ordering::Relaxed) == 8);
+        ensure!(conn.active_sessions() == 1);
+        deliver(&shared, conn_id, MeInboundEvent::Payload(vec![3; 1]));
+        ensure!(queued.load(Ordering::Relaxed) == 8);
+        ensure!(conn.backpressure_drops() == 1);
+        ensure!(conn.active_sessions() == 0);
+        // First close_ext is sent by drop_slow_session; later session.close()
+        // must not emit a duplicate.
+        let first_close = out_rx.try_recv().context("close_ext for overflow")?;
+        ensure!(!first_close.is_empty());
+        let mut quickacks = 0;
+        let mut payloads = 0;
+        while let Some(event) = session.try_recv_for_test() {
+            match event {
+                MeInboundEvent::QuickAck(_) => quickacks += 1,
+                MeInboundEvent::Payload(p) => {
+                    ensure!(p.len() == 4);
+                    payloads += 1;
+                }
+            }
+        }
+        ensure!(quickacks == 16 && payloads == 2);
+        ensure!(queued.load(Ordering::Relaxed) == 0);
+        session.close();
+        ensure!(out_rx.try_recv().is_err(), "duplicate RPC_CLOSE_EXT");
+        Ok(())
+    }
+
+    #[test]
+    fn full_queue_returns_reserved_bytes_and_closed_receiver_does_not_underflow() -> Result<()> {
+        let (shared, mut out_rx) = test_shared();
+        let conn = connection(&shared);
+        let mut session =
+            conn.open_session_with_budget(None, MeClientProto::Abridged, None, 128)?;
+        let conn_id = session.conn_id();
+        let queued = queued_bytes(&shared, conn_id);
+        for i in 0..SESSION_INBOUND_QUEUE_CAP {
+            deliver(&shared, conn_id, MeInboundEvent::QuickAck(i as u32));
+        }
+        ensure!(queued.load(Ordering::Relaxed) == 0);
+        deliver(&shared, conn_id, MeInboundEvent::Payload(vec![9; 10]));
+        ensure!(
+            queued.load(Ordering::Relaxed) == 0,
+            "bytes reserved for a failed try_send must be returned"
+        );
+        ensure!(conn.backpressure_drops() == 1);
+        ensure!(conn.active_sessions() == 0);
+        let close = out_rx.try_recv().context("close_ext on full queue")?;
+        ensure!(!close.is_empty());
+        for _ in 0..SESSION_INBOUND_QUEUE_CAP {
+            ensure!(session.recv_event_for_test().is_some());
+        }
+        ensure!(queued.load(Ordering::Relaxed) == 0);
+        session.close();
+        ensure!(
+            out_rx.try_recv().is_err(),
+            "duplicate close_ext on full queue"
+        );
+
+        let session2 = conn.open_session_with_budget(None, MeClientProto::Abridged, None, 128)?;
+        let id2 = session2.conn_id();
+        let queued2 = queued_bytes(&shared, id2);
+        let (rx2, sender2) = session2.into_split();
+        drop(rx2);
+        deliver(&shared, id2, MeInboundEvent::Payload(vec![7; 64]));
+        ensure!(
+            queued2.load(Ordering::Relaxed) == 0,
+            "closed receiver must return reserved bytes"
+        );
+        ensure!(conn.active_sessions() == 0);
+        sender2.close();
+        ensure!(out_rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_read_and_write_never_overflows_or_underflows_counter() -> Result<()> {
+        let (shared, _out_rx) = test_shared();
+        let conn = connection(&shared);
+        let mut session =
+            conn.open_session_with_budget(None, MeClientProto::Abridged, None, 1024)?;
+        let conn_id = session.conn_id();
+        let queued = queued_bytes(&shared, conn_id);
+        let shared_w = shared.clone();
+        let producer = tokio::spawn(async move {
+            for i in 0..20u8 {
+                deliver(&shared_w, conn_id, MeInboundEvent::Payload(vec![i; 128]));
+                tokio::task::yield_now().await;
+            }
+        });
+        let mut received_bytes = 0usize;
+        while let Ok(Some(event)) = timeout(Duration::from_millis(200), session.recv_event()).await
+        {
+            if let MeInboundEvent::Payload(payload) = event {
+                ensure!(payload.len() == 128);
+                received_bytes += payload.len();
+            }
+        }
+        producer.await.context("producer join")?;
+        ensure!(received_bytes % 128 == 0);
+        ensure!(received_bytes <= 20 * 128);
+        ensure!(conn.backpressure_drops() <= 1);
+        ensure!(queued.load(Ordering::Relaxed) == 0);
+        Ok(())
+    }
+
+    impl MeSession {
+        fn try_recv_for_test(&mut self) -> Option<MeInboundEvent> {
+            let event = self.rx.try_recv().ok()?;
+            let bytes = inbound_event_bytes(&event);
+            if bytes > 0 {
+                self.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            }
+            Some(event)
+        }
+
+        fn recv_event_for_test(&mut self) -> Option<MeInboundEvent> {
+            let event = self.rx.try_recv().ok()?;
+            let bytes = inbound_event_bytes(&event);
+            if bytes > 0 {
+                self.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            }
+            Some(event)
+        }
     }
 }
