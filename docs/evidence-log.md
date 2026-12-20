@@ -1667,3 +1667,8 @@ MTEVIL_BENCH_OUT_DIR=/tmp/opencode/mtevil-local-bench scripts/run_local_bench.sh
 ### Ограничения и откат
 - Локальный loopback/mock; 2 МиБ бюджет выбран с запасом на 2 максимальных кадра MTProto (1 МиБ), но на реальном ME-трафике распределение размеров кадров не измерялось. Для медленного клиента с частыми крупными кадрами сессия теперь может сбрасываться раньше по байтам; это осознанная плата за ограничение памяти, счётчики `backpressure_drops`/`dropped_close_ext` сохранены.
 - Откат: отдельный revert PR; константа и учёт байтов аддитивны, протокол и лимит числа сообщений 64 не менялись (при откате поведение возвращается к 64 сообщениям).
+
+### Повторное ревью CI: уточнение scope и защита от ложных пропусков
+- `scripts/ci_scope.py`: изменения `crates/data-plane/src/{config,main,access,background}.rs` (и одноимённых подкаталогов) теперь выбирают полный deploy-набор (`rust+docker+deploy_unit+deploy_smoke+deploy_integration+deploy_upgrade`), а не только smoke; изменения `deploy/**`, `Dockerfile`, `.dockerignore` — полный deploy; `Cargo.toml`/`Cargo.lock`, release-скрипты/workflow и неизвестные пути — полный CI; `docs/**` (включая `docs/releases/`) остаются docs-only.
+- `git diff --no-renames --name-only -z` сохраняет полное множество путей для удалённых/переименованных файлов; смешанные docs+code объединяют выбранные jobs.
+- `scripts/test_ci_scope.py`: 12 тестов — категории, чувствительные файлы запуска, удаление/переименование, смешанные изменения, fallback, распределение deploy-тестов.

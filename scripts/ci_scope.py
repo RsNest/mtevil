@@ -17,6 +17,20 @@ FULL_DEPLOY = frozenset({"docker", *DEPLOY_FLAGS})
 ALL = frozenset({"rust", "docker", "security", "fuzz", *DEPLOY_FLAGS})
 
 DATA_PLANE = frozenset({"rust", "docker", "deploy_smoke"})
+# Startup/config/reload/access changes affect deployed behavior and upgrade
+# compatibility: run the full deploy matrix (unit, smoke, integration, upgrade).
+DEPLOY_SENSITIVE = frozenset({
+    "crates/data-plane/src/config.rs",
+    "crates/data-plane/src/main.rs",
+    "crates/data-plane/src/access.rs",
+    "crates/data-plane/src/background.rs",
+})
+DEPLOY_SENSITIVE_PREFIXES = (
+    "crates/data-plane/src/config/",
+    "crates/data-plane/src/access/",
+    "crates/data-plane/src/background/",
+)
+SENSITIVE_DEPLOY = frozenset({"rust", *FULL_DEPLOY})
 CORE_CRATES = frozenset({"rust", "docker", "deploy_smoke", "fuzz"})
 GUARD = frozenset({"rust", "docker", "deploy_smoke"})
 RELEASE_PATHS = frozenset({
@@ -35,13 +49,15 @@ def _full_ci() -> set[str]:
 def select(paths) -> set[str]:
     jobs: set[str] = set()
     for path in paths:
-        if path.startswith("docs/releases/") or path in RELEASE_PATHS or path.startswith(".github/workflows/"):
+        if path in RELEASE_PATHS or path.startswith(".github/workflows/"):
             return _full_ci()
         if path.startswith(("docs/", ".github/ISSUE_TEMPLATE/")) or path in DOC_PATHS:
             continue
         if Path(path).name in {"Cargo.toml", "Cargo.lock"}:
             return _full_ci()
-        if path == "deny.toml":
+        if path in DEPLOY_SENSITIVE or path.startswith(DEPLOY_SENSITIVE_PREFIXES):
+            jobs.update(SENSITIVE_DEPLOY)
+        elif path == "deny.toml":
             jobs.add("security")
         elif path.startswith("fuzz/"):
             jobs.add("fuzz")
@@ -85,8 +101,18 @@ def scope() -> set[str]:
     if not base or not base.strip("0"):
         return _full_ci()
     diff = subprocess.run(
-        ["git", "diff", "--no-renames", "--name-only", "-z", base, "HEAD", "--"],
+        [
+            "git",
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            base,
+            "HEAD",
+            "--",
+        ],
         stdout=subprocess.PIPE,
+        check=False,
     )
     if diff.returncode or not diff.stdout:
         return _full_ci()
