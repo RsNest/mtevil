@@ -17,6 +17,8 @@ use tokio::time::timeout;
 
 /// Bounded per-session inbound frame queue (INV-03 backpressure).
 pub const SESSION_INBOUND_QUEUE_CAP: usize = 64;
+/// Byte budget for queued inbound payloads per session (INV-03 backpressure).
+pub const SESSION_INBOUND_QUEUE_BYTES: usize = 2 * 1024 * 1024;
 /// Bounded shared ME outbound frame queue (INV-03 backpressure).
 pub const ME_OUTBOUND_QUEUE_CAP: usize = 256;
 /// Default timeout for a single `write_all` on an ME TCP socket.
@@ -60,6 +62,14 @@ pub enum MeInboundEvent {
 
 struct SessionEntry {
     tx: mpsc::Sender<MeInboundEvent>,
+    queued_bytes: Arc<AtomicUsize>,
+}
+
+fn inbound_event_bytes(event: &MeInboundEvent) -> usize {
+    match event {
+        MeInboundEvent::Payload(payload) => payload.len(),
+        MeInboundEvent::QuickAck(_) => 0,
+    }
 }
 
 struct TaskGuard {
@@ -97,6 +107,7 @@ pub struct MeSession {
     ad_tag: Option<[u8; 16]>,
     shared: Arc<ConnShared>,
     rx: mpsc::Receiver<MeInboundEvent>,
+    queued_bytes: Arc<AtomicUsize>,
     closed: bool,
 }
 
@@ -135,11 +146,16 @@ impl MeSession {
     }
 
     pub async fn recv_event(&mut self) -> Option<MeInboundEvent> {
-        self.rx.recv().await
+        let event = self.rx.recv().await?;
+        let bytes = inbound_event_bytes(&event);
+        if bytes > 0 {
+            self.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        Some(event)
     }
 
     pub async fn recv_frame(&mut self) -> Option<Vec<u8>> {
-        while let Some(ev) = self.rx.recv().await {
+        while let Some(ev) = self.recv_event().await {
             if let MeInboundEvent::Payload(payload) = ev {
                 return Some(payload);
             }
@@ -156,6 +172,7 @@ impl MeSession {
         self.closed = true;
         let (_dummy_tx, dummy_rx) = mpsc::channel(1);
         let rx = std::mem::replace(&mut self.rx, dummy_rx);
+        let queued_bytes = self.queued_bytes.clone();
         let sender = MeSessionSender {
             conn_id: self.conn_id,
             remote_addr: self.remote_addr,
@@ -164,7 +181,7 @@ impl MeSession {
             shared: self.shared.clone(),
             closed: false,
         };
-        (MeSessionReceiver { rx }, sender)
+        (MeSessionReceiver { rx, queued_bytes }, sender)
     }
 
     fn send_close_once(&mut self) {
@@ -204,11 +221,17 @@ impl Drop for MeSession {
 /// Receive half of a split `MeSession`.
 pub struct MeSessionReceiver {
     rx: mpsc::Receiver<MeInboundEvent>,
+    queued_bytes: Arc<AtomicUsize>,
 }
 
 impl MeSessionReceiver {
     pub async fn recv_event(&mut self) -> Option<MeInboundEvent> {
-        self.rx.recv().await
+        let event = self.rx.recv().await?;
+        let bytes = inbound_event_bytes(&event);
+        if bytes > 0 {
+            self.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        Some(event)
     }
 }
 
@@ -643,6 +666,7 @@ impl MeConnection {
     ) -> Result<MeSession> {
         let conn_id = self.shared.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(SESSION_INBOUND_QUEUE_CAP);
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
         {
             let mut map = self
                 .shared
@@ -652,7 +676,13 @@ impl MeConnection {
             // shutdown_shared clears this same map. Never register a session
             // after shutdown has already removed all receivers.
             ensure!(self.is_alive(), "ME connection is closed");
-            map.insert(conn_id, SessionEntry { tx });
+            map.insert(
+                conn_id,
+                SessionEntry {
+                    tx,
+                    queued_bytes: queued_bytes.clone(),
+                },
+            );
         }
         Ok(MeSession {
             conn_id,
@@ -661,8 +691,29 @@ impl MeConnection {
             ad_tag,
             shared: self.shared.clone(),
             rx,
+            queued_bytes,
             closed: false,
         })
+    }
+}
+
+fn drop_slow_session(shared: &Arc<ConnShared>, out_tx: &mpsc::Sender<Vec<u8>>, conn_id: u64) {
+    // INV-03: slow client must never stall the shared ME reader loop.
+    shared
+        .counters
+        .backpressure_drops
+        .fetch_add(1, Ordering::Relaxed);
+    {
+        let mut map = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&conn_id);
+    }
+    if let Err(mpsc::error::TrySendError::Full(_)) =
+        out_tx.try_send(encode_close_ext(conn_id).to_vec())
+    {
+        shared
+            .counters
+            .dropped_close_ext
+            .fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -672,36 +723,39 @@ fn deliver_session_event(
     conn_id: u64,
     event: MeInboundEvent,
 ) {
-    let tx_opt = {
+    let entry = {
         let map = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&conn_id).map(|e| e.tx.clone())
+        map.get(&conn_id)
+            .map(|e| (e.tx.clone(), e.queued_bytes.clone()))
     };
-    if let Some(tx) = tx_opt {
-        match tx.try_send(event) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                // INV-03: slow client must never stall the shared ME reader loop.
-                shared
-                    .counters
-                    .backpressure_drops
-                    .fetch_add(1, Ordering::Relaxed);
-                {
-                    let mut map = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                    map.remove(&conn_id);
-                }
-                if let Err(mpsc::error::TrySendError::Full(_)) =
-                    out_tx.try_send(encode_close_ext(conn_id).to_vec())
-                {
-                    shared
-                        .counters
-                        .dropped_close_ext
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                let mut map = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                map.remove(&conn_id);
-            }
+    let Some((tx, queued_bytes)) = entry else {
+        return;
+    };
+    let bytes = inbound_event_bytes(&event);
+    let mut over_budget = false;
+    let _ = queued_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |queued| match queued
+        .checked_add(bytes)
+    {
+        Some(next) if next <= SESSION_INBOUND_QUEUE_BYTES => Some(next),
+        _ => {
+            over_budget = true;
+            None
+        }
+    });
+    if over_budget {
+        drop_slow_session(shared, out_tx, conn_id);
+        return;
+    }
+    match tx.try_send(event) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            drop_slow_session(shared, out_tx, conn_id);
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            let mut map = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&conn_id);
         }
     }
 }

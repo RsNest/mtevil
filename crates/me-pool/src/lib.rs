@@ -22,7 +22,7 @@ pub use wire::{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conn::SESSION_INBOUND_QUEUE_CAP;
+    use crate::conn::{SESSION_INBOUND_QUEUE_BYTES, SESSION_INBOUND_QUEUE_CAP};
     use crate::wire::{
         CRYPTO_AES, FLAG_HAS_AD_TAG, RPC_CLOSE_EXT, RPC_HANDSHAKE, RPC_PING, RPC_PROXY_ANS,
         RPC_PROXY_REQ,
@@ -516,6 +516,106 @@ mod tests {
             .await?
             .context("fast session reply")?;
         assert_eq!(reply, vec![0xbb; 16]);
+        conn.close();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn inv03_byte_budget_drops_slow_session_and_returns_after_delivery() -> Result<()> {
+        let secret = vec![0x89; 128];
+        let srv = spawn_mock_me_server(secret.clone()).await?;
+        let conn = MeConnection::connect(
+            srv.addr,
+            &secret,
+            MeConnOptions {
+                handshake_timeout: Duration::from_secs(3),
+                ping_interval: Duration::ZERO,
+                ping_timeout: Duration::from_secs(2),
+                ..MeConnOptions::default()
+            },
+        )
+        .await?;
+
+        // Exceed the byte budget with 64 KiB frames while staying below the 64-frame cap.
+        let frame_bytes = 64 * 1024;
+        let fits = SESSION_INBOUND_QUEUE_BYTES / frame_bytes;
+        anyhow::ensure!(
+            fits < SESSION_INBOUND_QUEUE_CAP,
+            "test expects byte budget before frame cap"
+        );
+        let payload = vec![0xab; frame_bytes];
+        let slow = conn.open_session(None, MeClientProto::PaddedIntermediate, None)?;
+        let slow_id = slow.conn_id();
+        srv.burst_count.store(fits + 8, Ordering::Relaxed);
+        slow.send_frame(&payload).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while conn.backpressure_drops() == 0 {
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "byte budget overflow was not counted"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(conn.backpressure_drops(), 1);
+        assert_eq!(conn.active_sessions(), 0);
+        assert!(conn.is_alive());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if srv
+                .closed_conns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&slow_id)
+            {
+                break;
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "RPC_CLOSE_EXT for byte-budget drop not observed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        srv.burst_count.store(1, Ordering::Relaxed);
+        let mut fast = conn.open_session(None, MeClientProto::PaddedIntermediate, None)?;
+        fast.send_frame(&[0xbb; 16]).await?;
+        let reply = timeout(Duration::from_secs(2), fast.recv_frame())
+            .await?
+            .context("fast session reply")?;
+        assert_eq!(reply, vec![0xbb; 16]);
+        fast.close();
+
+        // Exactly the byte budget fits; reading returns budget for the next reply.
+        srv.burst_count.store(fits, Ordering::Relaxed);
+        let budgeted = conn.open_session(None, MeClientProto::PaddedIntermediate, None)?;
+        let (mut budgeted_rx, budgeted_tx) = budgeted.into_split();
+        let payload2 = vec![0xcd; frame_bytes];
+        budgeted_tx.send_frame(&payload2).await?;
+        for i in 0..fits {
+            let event = timeout(Duration::from_secs(3), budgeted_rx.recv_event())
+                .await
+                .with_context(|| format!("reply {i} timeout"))?
+                .with_context(|| format!("session dropped at reply {i}"))?;
+            match event {
+                MeInboundEvent::Payload(data) => assert_eq!(data.len(), payload2.len()),
+                MeInboundEvent::QuickAck(key) => anyhow::bail!("unexpected quick ack {key}"),
+            }
+        }
+        assert_eq!(
+            conn.backpressure_drops(),
+            1,
+            "byte-budget boundary frames fit"
+        );
+        srv.burst_count.store(1, Ordering::Relaxed);
+        budgeted_tx.send_frame(&[0xde; 16]).await?;
+        let event = timeout(Duration::from_secs(2), budgeted_rx.recv_event())
+            .await?
+            .context("post-drain reply missing")?;
+        match event {
+            MeInboundEvent::Payload(data) => assert_eq!(data, vec![0xde; 16]),
+            MeInboundEvent::QuickAck(key) => anyhow::bail!("unexpected quick ack {key}"),
+        }
+        budgeted_tx.close();
         conn.close();
         Ok(())
     }
