@@ -39,7 +39,7 @@ const KIND: wire::ClientProtoKind = wire::ClientProtoKind::Intermediate;
 const REQ_LEN: usize = 32;
 const RESP_LEN: usize = 64 * 1024;
 const SIZES: [usize; 4] = [10, 100, 500, 1000];
-const RUNS: usize = 3;
+const RUNS: usize = 5;
 const SERVER_WORKERS: usize = 4;
 const PROXY_MAX_CONNECTIONS: usize = 2048;
 const REPLAY_SEED_ENTRIES: usize = 65_536;
@@ -128,6 +128,7 @@ impl Aggregate {
             "peak_fds": self.peak_fds,
             "tokio_alive_tasks_peak": self.tasks_peak,
             "aggregate_mib_s": if wall_secs > 0.0 { total_mib / wall_secs } else { 0.0 },
+            "response_bytes_total": self.samples.len() as u64 * RESP_LEN as u64,
             "raw_runs": self.raw_runs,
         })
     }
