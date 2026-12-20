@@ -1517,3 +1517,9 @@ wire-точность. Перебор высоких портов сгорает
 ### Обновление после PR #18–23 (rebase на main `e68081f`)
 - Ветка `perf/ci-optimization` перебазирована на свежий `main`; конфликт в `docs/evidence-log.md` разрешён сохранением обеих историй (PR 2–6 и записей CI-оптимизации).
 - Проверена совместимость scope: новые изменения/тесты в `crates/data-plane/**`, `crates/me-pool/**`, `deploy/setup.py`, `deploy/test_doctor.py` попадают в `rust+docker+deploy_smoke` или полный deploy как положено; `docs/adr/006-*.md` — docs-only группа. `test_ci_scope.py`: 9 OK; `deploy/run_tests.py --suite unit`: 81 passed (все 90 deploy-тестов распределены: 4 smoke, 2 integration, 3 upgrade, 81 unit).
+
+### Повторные замеры CI после rebase (2026-12-20)
+- Полный CI PR #14 (run 50603168569): `08:41:23 → 08:45:43` = **4m20s (260s)**, success. Jobs: scope 11s, Rust/Clippy/Tests 48s, Docker build 64s, security 173s, fuzz 173s, deploy smoke 58s, integration 56s, upgrade 141s, CI result 4s.
+- Сокращённый data-plane PR (временный PR #24, run 50603183650): `08:41:33 → 08:43:58` = **2m25s (145s)**, success; fuzz/security/deploy matrix skipped, smoke inline в Docker job (Docker job 116s).
+- Docs-only PR (временный PR #25, run 50603183972): `08:41:33 → 08:42:01` = **28s**, success; выполнялись только scope и CI result.
+- Временные PR #24/#25 закрыты без merge, ветки удалены. Цели достигнуты: данные/обычный Rust ≤3 мин, docs ≤30 с, полный CI ≤5 мин. PR #14 оставлен открытым для независимого ревью (merge не выполнялся).
