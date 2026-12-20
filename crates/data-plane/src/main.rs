@@ -1,10 +1,15 @@
-use anyhow::{bail, ensure, Context, Result};
+#[cfg(test)]
+use anyhow::bail;
+use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
 #[cfg(test)]
 use mtevil_egress::{apply_cooldown_jitter_ms, compute_egress_cooldown_unclamped_ms};
-use mtevil_guard::replay::{self, Decision, ReplayCache};
-use mtevil_proto::{self as wire, AesCtr};
-use sha2::{Digest, Sha256};
+#[cfg(test)]
+use mtevil_guard::replay::Decision;
+use mtevil_guard::replay::{self, ReplayCache};
+use mtevil_proto as wire;
+#[cfg(test)]
+use mtevil_proto::AesCtr;
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},

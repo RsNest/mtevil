@@ -1,19 +1,57 @@
 //! Telegram Middle-End (ME) runtime manager, config refresher, hot-reloading `ad_tag`,
 //! and client-to-ME framed relay for `direct` mode (ADR-002 Phase 2).
-use super::*;
+use crate::config;
+use crate::relay::{
+    relay_until_end, relay_until_end_with_drain, stream_raw_fd, write_all_counted,
+    write_client_bytes, HelloDiag, RelayOutcome, RelayStats, TlsReader, DC_EOF_SHUTDOWN_TIMEOUT,
+    RELAY_WRITE_TIMEOUT,
+};
+use crate::serve::{graceful_fin_close, DrainRx};
+use crate::ws_egress::UpstreamStream;
+use crate::{telemetry, wire, State};
+use anyhow::{ensure, Context, Result};
 use mtevil_me_pool::{
     MeClientProto, MeConfigBundle, MeConnOptions, MeDiskCache, MeInboundEvent, MePool,
     MePoolConfig, MeSession,
 };
 use rand::{Rng, RngCore};
-use std::net::{IpAddr, SocketAddrV4};
+use serde_json::json;
+use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::watch;
-use tokio::time::Instant;
+use tokio::time::{timeout, Instant};
+
+#[cfg(test)]
+use crate::access_lock;
+#[cfg(test)]
+use crate::config::{Config, EgressStrategy, NamedSecret};
+#[cfg(test)]
+use crate::connect::{connect_upstream, connect_upstream_mtv4, EGRESS_ACK_OK};
+#[cfg(test)]
+use crate::cover::CoverResolver;
+#[cfg(test)]
+use crate::egress_health::EgressHealth;
+#[cfg(test)]
+use crate::egress_server::{serve_egress_with_security, EgressSecurityConfig};
+#[cfg(test)]
+use crate::relay::{io_kind, NONE_US};
+#[cfg(test)]
+use crate::serve::{inactive_drain_rx, serve};
+#[cfg(test)]
+use anyhow::bail;
+#[cfg(test)]
+use mtevil_guard::replay::ReplayCache;
+#[cfg(test)]
+use std::collections::HashMap;
+#[cfg(test)]
+use tokio::sync::Semaphore;
+#[cfg(test)]
+use zeroize::Zeroizing;
 
 const MAX_ME_FETCH_BYTES: usize = 256 * 1024;
 const ME_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
