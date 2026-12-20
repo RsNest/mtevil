@@ -215,7 +215,7 @@ ME queue memory (65 кадров, fresh child process, 3 прогона):
 | 1000 | B: 1964146 | 5.73 / 14.41 / 18.30 | 33.42 / 63.78 / 68.75 | 14.36 / 25.61 / 30.29 | 4.34 / 38.97 | 719.3 (694.1–738.6) | 314.0 | 141504→198068 (41892) | 1284 | 997 | 86.9 |
 | 1000 | C: fixed | 6.15 / 13.61 / 15.54 | 32.88 / 62.44 / 67.42 | 11.93 / 22.49 / 25.10 | 5.21 / 57.12 | 746.2 (738.7–750.4) | 310.0 | 149948→221564 (33836) | 1292 | 1002 | 83.8 |
 
-- C: idle FD 10→10, tasks baseline 2→after shutdown 0, serve shutdown 0.072 мс, child exit 15.85 мс; ошибок/таймаутов/несовпадений ответов нет (harness падает при ошибке). Во всех 15 запусках (5 × 3 версии) `response_bytes_total` одинаков: 3 276 800 / 32 768 000 / 163 840 000 / 327 680 000 Б для n=10/100/500/1000, то есть 150 / 1500 / 7500 / 15000 ответов по 64 КиБ на версию.
+- C: idle FD 10→10, tasks baseline 2→after shutdown 0, serve shutdown 0.072 мс, child exit 15.85 мс; ошибок/таймаутов/несовпадений ответов нет (harness падает при ошибке). В каждом из 15 независимых запусков (5 × 3 версии) `response_bytes_total` одинаков: 3 276 800 / 32 768 000 / 163 840 000 / 327 680 000 Б для n=10/100/500/1000, то есть 50 / 500 / 2500 / 5000 ответов по 64 КиБ на запуск; за 5 запусков на версию — 250 / 2500 / 12500 / 25000 ответов (16 384 000 / 163 840 000 / 819 200 000 / 1 638 400 000 Б).
 
 ### 7.2 Изменения C относительно A/B и порог 5%
 
@@ -352,7 +352,7 @@ ME queue memory (65 кадров, fresh child process, 3 прогона):
 12. [x] Добавлен и выполнен локальный ME relay сценарий длительной передачи 256 МиБ с паузой чтения, восстановлением, проверкой целостности и ровно одного `RPC_CLOSE_EXT` (без backpressure drops/dropped CLOSE).
 13. [x] Повторён ME queue budget matrix (unlimited / 1 / 2 / 4 / 8 МиБ), подтверждён выбор 4 МиБ; сырой JSON обновлён.
 14. [x] Повторён `scripts/run_local_bench.sh` (proxy load + ME queue memory), результаты и сырые JSON сохранены.
-15. [x] A/B/C (`origin/main`, `1964146`, финальный C) сравнены в одинаковом release-harness, 3 запуска после прогрева, n = 10 / 100 / 500 / 1000; измерены throughput, handshake, TTFB, p50 / p95 / p99, CPU, RSS/peak/delta, allocations, FD, tasks, close latency, lost/duplicate CLOSE_EXT, backpressure drops, errors.
+15. [x] A/B/C (`origin/main`, `1964146`, финальный C) сравнены в одинаковом release-harness, 5 независимых запусков после прогрева (в каждом 5 прогонов), n = 10 / 100 / 500 / 1000; измерены throughput, handshake, TTFB, p50 / p95 / p99, CPU, RSS/peak/delta, allocations, FD, tasks, close latency, lost/duplicate CLOSE_EXT, backpressure drops, errors.
 16. [x] Проверен порог >5% относительно A и B; устойчивых регрессий не выявлено, отклонения проанализированы с учётом разброса и абсолютных метрик.
 17. [x] Выполнены локальные Rust-проверки: `fmt`, `clippy -D warnings`, `cargo test --workspace --locked`, `cargo test --release --workspace --locked`, `cargo build --release --locked`, точечный `review_` прогон.
 18. [x] Выполнены Python-проверки: hygiene, CI scope unit, deploy unit, deploy unittest/smoke/integration/upgrade (доступная локально часть).
