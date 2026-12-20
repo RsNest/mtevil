@@ -2987,11 +2987,11 @@ async fn allowed_sni_file_accepts_previous_and_current_sni_without_breaking_link
         sm.sni = "ya.ru".into();
         let secrets = sm.current_access().secrets.clone();
         let generation = sm.current_access().generation + 1;
-        sm.access = std::sync::RwLock::new(Arc::new(AccessSnapshot {
+        sm.access = crate::access::AccessStore::from_snapshot(AccessSnapshot {
             generation,
             secrets,
             allowed_snis: Arc::new(cfg.allowed_snis()?),
-        }));
+        });
     }
 
     // Client connecting with old SNI "example.com" still authenticates even though primary sni is "ya.ru".

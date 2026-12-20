@@ -1530,3 +1530,10 @@ wire-точность. Перебор высоких портов сгорает
 - Новый `crates/data-plane/src/background.rs` содержит `spawn_users_reloader`, `spawn_stats_writer`, `spawn_stats_writer_with_io`, типы/константы runtime-stats (`RuntimeStatsIo`, `RuntimeStatsOutcome`, `RuntimeStatsLogEvent`, `RuntimeStatsReporter`, `write_runtime_stats_atomic*`, `next_stats_deadline`, пути/периоды) с явными импортами crate-зависимостей вместо `use super::*`.
 - `main.rs` использует явный `use background::{...}`; `tests.rs` импортирует используемые типы/функции из `crate::background` явно. Поведение reload (атомарный `AccessSnapshot`, `spawn_blocking`, `MissedTickBehavior::Skip`) и записи runtime-stats (один writer, пропуск тиков, ограниченная остановка, атомарная замена) не менялось.
 - Проверки: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (data-plane 172 passed/2 ignored + chaos 5 + egress 1 + guard 4 + harness 11 + me-pool 12/1 + proto 19/1), `git diff --check`. Протокол, CLI, конфигурация, таймауты и формат отчётов не менялись.
+
+
+## 2026-12-20 · Stage 4 / PR 7 (шаг 3): модуль access для снимка доступа
+
+- Новый `crates/data-plane/src/access.rs` содержит `AccessSnapshot`, `AccessCandidate`, `AccessStore`, `access_lock`, загрузку кандидата, коды ошибок reload, сравнение секретов и атомарную публикацию с generation и событиями `users_reloaded`/`allowed_sni_reloaded`/`users_reload_failed` (ADR-006).
+- `State.access` теперь `access::AccessStore`; методы `State` (`current_access`, `load_access_candidate`, `access_error_code`, `publish_access_candidate`, `record_reload_failure`, `reload_secrets`) остались тонкими делегатами с прежними сигнатурами, поэтому `serve.rs`, `background.rs` и тесты не меняли контракт. В `tests.rs` обновлена единственная прямая запись `sm.access` на `AccessStore::from_snapshot`.
+- Проверки: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (data-plane 172 passed/2 ignored + остальные крейты ok), `git diff --check`. Протокол, CLI, конфигурация, таймауты и JSON-форматы не менялись.
