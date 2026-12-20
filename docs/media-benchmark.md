@@ -99,7 +99,7 @@ MTEVIL_MEDIA_BENCH_OUT_DIR=/tmp/opencode/mtevil-media-bench scripts/run_media_be
 | FD / задачи / alloc | FD 10→10 (peak 12), tasks 2→2 (peak 3), alloc 143605 Б / 254 ops |
 | Shutdown | serve 0.076 мс, child exit 3.00 мс |
 
-Примечание: в сохранённом JSON 600-с прогона поле `mock_bytes_sent` равно 0 из-за того, что счётчик mock DC снимался до завершения прогона; после исправления harness повторный 10-с validation-прогон (`media-soak-10s-validation.json`) показал корректные счётчики (client 100 007 936 Б, mock 100 073 472 Б) и integrity_ok=true. Клиентские 6 000 017 408 Б в 600-с прогоне проверены побайтно (integrity_ok=true).
+Примечание: в сохранённом JSON 600-с прогона поле `mock_bytes_sent` равно 0 из-за того, что счётчик mock DC снимался до завершения прогона; этот артефакт признан невалидным, заменён валидным 600-с прогоном на финальной версии (раздел 5.2) и перемещён в `docs/bench-results/invalid/media-soak-600s-mock-counter0.json`. После исправления harness контрольный 10-с validation-прогон (`media-soak-10s-validation.json`) также показал корректные счётчики (client 100 007 936 Б, mock 100 073 472 Б) и integrity_ok=true. Клиентские 6 000 017 408 Б в прежнем 600-с прогоне проверены побайтно (integrity_ok=true).
 
 ## 3. Симуляция плохого соединения (bad-network)
 
@@ -143,3 +143,89 @@ MTEVIL_MEDIA_BENCH_OUT_DIR=/tmp/opencode/mtevil-media-bench scripts/run_media_be
 | `video_pause_4mib_burst` | 8mib | 0/3 | 4194304 | 5320 / 6544 | 1.26 |
 
 Вывод и обоснование 4 МиБ — в `docs/performance-review.md` и `docs/evidence-log.md`.
+
+## 5. Финальный цикл: ME relay pause/resume/close и повторный soak (2026-12-20)
+
+После исправления P1 lifecycle-дефектов ME-сессий (`docs/final-validation.md`) все media suites перезапущены на финальной версии; сырые результаты обновлены в `docs/bench-results/`.
+
+### 5.1 ME relay длительная передача, пауза чтения, восстановление и закрытие
+
+Сценарий `me::tests::me_media_relay_pause_resume_and_close` (release, локальный mock ME, 256 МиБ, 4096 кадров по 64 КиБ, `SO_RCVBUF=64 КиБ`): клиент читает начальный burst 1 МиБ, затем не читает 1000 мс, пока upstream отправляет ещё 2 МиБ в пределах 4 МиБ бюджета очереди ME; затем чтение возобновляется, проверяется побайтовая целостность всех 256 МиБ, время восстановления, ровно один `RPC_CLOSE_EXT` на `conn_id`, `active_sessions=0`, `backpressure_drops=0`, `dropped_close_ext=0`, FD/tasks/alloc. Запуск:
+
+```bash
+MTEVIL_MEDIA_BENCH_OUT_DIR=/tmp/opencode/mtevil-media-bench scripts/run_media_bench.sh me-relay
+# размер по умолчанию 256 МиБ; переопределяется MTEVIL_ME_MEDIA_MIB
+```
+
+Результат:
+
+| Параметр | Значение |
+|---|---|
+| Сценарий | `me_media_relay_pause_resume_and_close` (ME relay через локальный mock ME) |
+| Объём | 256 МиБ, 4096 кадров × 65536 Б; получено 4096 кадров / 268,435,456 Б |
+| Целостность | integrity_ok=true, relay_finished=true, relay_error=session idle timeout после FIN (ожидаемое завершение) |
+| Пауза чтения / восстановление | pause_ms_requested=1000, pause_ms_actual=1000.60 мс, recovery_ms=0.0435 мс |
+| Время / скорость | 13014.7 мс (включая паузу), 19.67 МиБ/с |
+| RSS / FD / tasks | RSS 11128→14532 КиБ (delta 3404 КиБ); FD 17→14; tasks 9→8 |
+| Alloc | 3491495009 Б / 69789 ops, peak_live 18246920 Б |
+| Закрытие ME-сессии | close_ext_count=1 (ровно 1), backpressure_drops=0, dropped_close_ext=0, active_sessions_after=0 |
+
+### 5.2 Повторный soak 600 с при 80 Мбит/с (замена невалидного JSON)
+
+Прежний `docs/bench-results/media-soak-600s.json` содержал `mock_bytes_sent=0` (счётчик mock DC снимался до завершения прогона) и явно признан невалидным; он перемещён в `docs/bench-results/invalid/media-soak-600s-mock-counter0.json`. Новый полный 600-секундный прогон на финальной версии выполнен с `MTEVIL_MEDIA_SOAK_SECONDS=600 MTEVIL_MEDIA_SOAK_RATE_MBPS=80`; новый валидный `docs/bench-results/media-soak-600s.json` содержит ненулевой `mock_bytes_sent`:
+
+Полный 600-с прогон (release, mock DC, 80 Мбит/с): `continuous_soak_600s_80mbps` — 600.0 с, 6,000,017,408 Б (91,553 кадров), integrity_ok=true, errors=[], `mock_bytes_sent=6000082944` (nonzero), throughput 9.54 МиБ/с, TTFB 0.29 мс, RSS 11596→13064 КиБ (delta 1468 КиБ), FD 10→12→10, tasks 2→3→2, alloc 143645 Б / 254 ops, serve shutdown 0.062 мс. Прежний невалидный JSON с `mock_bytes_sent=0` заменён и перемещён в `docs/bench-results/invalid/`.
+
+### 5.3 Итоговые quick / standard / stress / bad-network
+
+
+#### Quick (финальный прогон)
+
+| Сценарий | Байты / integrity / completed | Throughput, МиБ/с | TTFB, мс | RSS delta, КиБ | FD / tasks after | Mock bytes | Alloc / shutdown |
+|---|---|---:|---:|---:|---|---:|---|
+| `stream_10mib` | 10485760 / true / true | 667.57 | 2.68 | 1280 | 10 / 2 | 10485760 | 148826 / 0.064 |
+| `parallel_4x10mib` | 4 клиентов, 41943040 Б, integrity=true, errors=[] | — | — | — | — / — | — | wall 15.1 мс |
+| `fast_and_slow_2fast_2slow` | 4 клиентов, 16777216 Б, integrity=true, errors=[] | — | — | — | — / — | — | wall 2066.6 мс |
+| `pause_resume_limited_buffer` | 8388608 / true / true | 9.82 | 3.40 | 1220 | 10 / 2 | 8388608 | 148966 / 0.073 |
+| `client_half_close_fin` | 10485760 / true / true | 610.60 | 3.27 | 1120 | 10 / 2 | 10485760 | 149428 / 0.071 |
+| `client_cancel_midstream` | 1048576 / true / false | 217.88 | 3.36 | 1284 | 10 / 2 | 5242880 | 143123 / 0.091 |
+| `server_stop_active_connections` | shutdown wall 3.46 мс; serve 0.254 мс; clients=1 | — | — | — | — / tasks_after=0 | — | — |
+
+#### Standard (финальный прогон)
+
+| Сценарий | Байты / integrity / completed | Throughput, МиБ/с | TTFB, мс | RSS delta, КиБ | FD / tasks after | Mock bytes | Alloc / shutdown |
+|---|---|---:|---:|---:|---|---:|---|
+| `stream_100mib` | 104857600 / true / true | 600.15 | 3.02 | 1340 | 10 / 2 | 104857600 | 148950 / 0.066 |
+| `parallel_4x100mib` | 4 клиентов, 419430400 Б, integrity=true, errors=[] | — | — | — | — / — | — | wall 167.2 мс |
+| `upstream_rate_20mib_80mbps` | 20971520 / true / true | 9.56 | 0.19 | 1284 | 10 / 2 | 20971520 | 149416 / 0.060 |
+| `client_rate_10mib_32mbps` | 10485760 / true / true | 3.84 | 2.98 | 1472 | 10 / 2 | 10485760 | 148938 / 0.069 |
+| `multi_pause_32mib_limited_buffer` | 33554432 / true / true | 20.57 | 2.99 | 1464 | 10 / 2 | 33554432 | 148854 / 0.062 |
+| `fast_and_slow_parallel_standard` | 6 клиентов, 25165824 Б, integrity=true, errors=[] | — | — | — | — / — | — | wall 2066.9 мс |
+
+#### Stress (финальный прогон)
+
+| Сценарий | Байты / integrity / completed | Throughput, МиБ/с | TTFB, мс | RSS delta, КиБ | FD / tasks after | Mock bytes | Alloc / shutdown |
+|---|---|---:|---:|---:|---|---:|---|
+| `stream_1gib` | 1073741824 / true / true | 1076.96 | 2.97 | 1400 | 10 / 2 | 1073741824 | 148978 / 0.055 |
+| `parallel_8x64mib` | 8 клиентов, 536870912 Б, integrity=true, errors=[] | — | — | — | — / — | — | wall 142.4 мс |
+| `parallel_4fast_8slow_2mib` | 12 клиентов, 25165824 Б, integrity=true, errors=[] | — | — | — | — / — | — | wall 2033.4 мс |
+| `pause_resume_64mib_limited_buffer` | 67108864 / true / true | 17.73 | 3.19 | 1280 | 10 / 2 | 67108864 | 148998 / 0.060 |
+| `client_cancel_64mib` | 2097152 / true / false | 332.16 | 3.00 | 1492 | 10 / 2 | 6750208 | 143003 / 0.093 |
+| `server_stop_active_stress_4clients` | shutdown wall 2.23 мс; serve 0.235 мс; clients=4 | — | — | — | — / tasks_after=0 | — | — |
+
+#### Bad-network (финальный прогон)
+
+| Сценарий | Байты / integrity | Total, мс | Throughput, МиБ/с | TTFB, мс | Handshake, мс | Stalls (count / мс) | Recovery, мс | Errors |
+|---|---|---:|---:|---:|---:|---|---:|---|
+| `rtt_20ms_4mib_50mbps` | 4194304 / true | 965.3 | 4.14 | 29.01 | 22.56 | 0 / 0.0 | — | [] |
+| `rtt_80ms_4mib_50mbps` | 4194304 / true | 1023.9 | 3.91 | 87.73 | 82.18 | 0 / 0.0 | — | [] |
+| `rtt_150ms_4mib_50mbps` | 4194304 / true | 1096.5 | 3.65 | 159.06 | 152.10 | 0 / 0.0 | — | [] |
+| `rtt_300ms_4mib_50mbps` | 4194304 / true | 1244.2 | 3.21 | 309.38 | 302.51 | 0 / 0.0 | — | [] |
+| `rate_1mbps_1mib_rtt80_jitter10` | 1048576 / true | 8465.0 | 0.12 | 264.40 | 74.11 | 0 / 0.0 | — | [] |
+| `rate_5mbps_2mib_rtt80_jitter10` | 2097152 / true | 3563.7 | 0.56 | 111.33 | 73.18 | 0 / 0.0 | — | [] |
+| `rate_20mbps_5mib_rtt80_jitter10` | 5242880 / true | 2511.4 | 1.99 | 94.35 | 74.10 | 0 / 0.0 | — | [] |
+| `rate_100mbps_10mib_rtt80_jitter10` | 10485760 / true | 1586.3 | 6.30 | 87.08 | 74.22 | 0 / 0.0 | — | [] |
+| `rtt150_jitter40_rate20_limited_buffer_pause` | 4194304 / true | 2107.6 | 1.90 | 164.80 | 116.58 | 0 / 0.0 | 0.04 | [] |
+| `slow_upstream_5mbps_2mib` | 2097152 / true | 3515.6 | 0.57 | 43.94 | 0.27 | 0 / 0.0 | — | [] |
+| `slow_downstream_5mbps_2mib` | 2097152 / true | 3517.4 | 0.57 | 71.41 | 41.81 | 0 / 0.0 | — | [] |
+| `temporary_upstream_outage_1500ms` | 4194304 / true | 3498.9 | 1.14 | 42.30 | 0.24 | 1 / 1508.9 | — | [] |

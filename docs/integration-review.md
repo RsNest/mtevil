@@ -104,3 +104,20 @@
 5. Интеграционные изменения (media/bad-network benchmark, Stage 5/6 исправления, docs) — из `integration/review-fixes`; при необходимости переносятся в соответствующие PR (#26/#27) или отдельным integration PR после ревью.
 
 Ни один PR не мержился и релиз не выпускался. Статусы PR на момент отчёта: #14, #26, #27, #28–#34 — **READY FOR REVIEW** (зелёный CI и локальные проверки; конфликты между независимыми ветками разрешены в `integration/review-fixes`).
+
+## 7. Финальный цикл ревью: P1 lifecycle ME-сессий (2026-12-20)
+
+Codex-ревью интеграции `1964146` выявило два P1-дефекта завершения ME-сессии: пропуск `RPC_CLOSE_EXT` при закрытом receiver и дублирование CLOSE при гонке локального закрытия с поздним overbudget. Оба воспроизведены тестами из `me-close-regression.patch` до исправления (`review_closed_rx`: 0 вместо 1; `review_late_overbudget`: 2 вместо 1; логи в `docs/bench-results/codex-review-before-fix.log`) и исправлены в `crates/me-pool/src/conn.rs` единой моделью владения: запись сессии атомарно удаляет ровно один участник под `sessions.lock()`, и только он инициирует единственный `RPC_CLOSE_EXT` вне lock. `MeSessionReceiver` получил `conn_id`/`Arc<ConnShared>` и `Drop`; `finish_local_session`/`finish_remote_session`/`drop_slow_session` разведены по семантике; `shutdown_shared` атомарно под тем же lock выставляет `alive=false` и очищает таблицу; `dropped_close_ext` учитывает только переполнение outbound-очереди.
+
+Коммиты поверх `1964146`:
+- `4b5edb9` `test(me): reproduce missing and duplicate close_ext`;
+- `d9d7846` `fix(me): make session termination idempotent and race-safe`;
+- `ee9483f` `test(me): cover concurrent session termination and shutdown races`;
+- `c1ea829` `test(media): add long-running ME relay pause/resume and close scenario`;
+- docs-коммит `docs: record final validation results`.
+
+Добавлено 15 сценариев жизненного цикла (таблица в `docs/final-validation.md`): rx-before-sender, sender-before-rx, одновременный drop rx/tx, close+backpressure, close+overbudget, remote+local close, shutdown+deliver, повторное закрытие, полная outbound-очередь, отмена async-задачи, QuickAck при полной очереди, close с накопленными payload, быстрая+медленная сессия, FIN с задержанным upstream, shutdown 1000 сессий. Конкурентные сценарии используют `Barrier`/`Notify`/scoped threads и выполняют по 1000 итераций; новые тесты применены к старой реализации `1964146` и дали 4 отказа (`docs/bench-results/new-tests-on-old-implementation.log`). Существующий тест `full_queue_returns_reserved_bytes_and_closed_receiver_does_not_underflow` обновлён: его прежняя проверка «нет CLOSE после закрытого receiver» фиксировала P1-дефект; теперь проверяется ровно один CLOSE с корректным `conn_id` и отсутствие дубля.
+
+Также добавлен ME relay media-сценарий `me_media_relay_pause_resume_and_close` (256 МиБ, пауза чтения 1 с с ограниченным буфером 64 КиБ и дополнительным burst 2 МиБ в пределах 4 МиБ бюджета, восстановление, ровно один CLOSE, проверка `active_sessions=0`, `backpressure_drops=0`, `dropped_close_ext=0`, FD/tasks/alloc). Скрипт `scripts/run_media_bench.sh` и ручной `workflow_dispatch` `media-bench.yml` получили suite `me-relay` и вход `me_media_mib`. Полные результаты, A/B/C-сравнение и проверки — в `docs/final-validation.md`, `docs/performance-review.md`, `docs/media-benchmark.md`, `docs/evidence-log.md` и `docs/bench-results/`.
+
+Обновлённые проверки и CI: P1-исправление и тесты синхронизированы в PR #27 тремя fast-forward cherry-pick коммитами (`68cff16`, `b280bf5`, `14d261b`) без force-push; финальная ветка `integration/review-fixes` и PR #27 отправлены в origin, полный CI запущен через `workflow_dispatch` на финальном HEAD (run id/URL и проверенный SHA — в итоговом отчёте). Локально прошли fmt, clippy, debug/release workspace tests (data-plane 172 passed / 13 ignored, me-pool 32 passed / 1 ignored, proto 20 passed / 1 ignored, chaos 5, egress 1, guard 4, harness 11), hygiene, CI scope 12 OK, deploy unit 81/81, deploy unittest 90 OK (9 Docker-skipped); Docker/audit/deny/fuzz и deploy smoke/integration/upgrade делегированы CI. Статус: READY FOR FINAL CODEX REVIEW; merge/release не выполнялись.

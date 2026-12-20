@@ -1,0 +1,185 @@
+{
+  "environment": {
+    "benchmark": "local isolated ME queue memory (fresh child process per run)",
+    "frames_sent": 65,
+    "mock_external_services": [
+      "loopback mock ME",
+      "loopback mock config HTTP"
+    ],
+    "note": "RSS delta is process RSS before sending replies minus after the 65th frame; the child process contains the ME runtime, in-process mock ME and test harness, so this is measured process impact rather than an exact queue allocation size",
+    "payload_sizes": [
+      4096,
+      16384,
+      65536
+    ],
+    "quantile_method": "nearest-rank (ceil(n*p/100)-1)",
+    "queue_cap_bytes": 4194304,
+    "queue_cap_frames": 64,
+    "runs": 3,
+    "warmup": true
+  },
+  "scenarios": [
+    {
+      "frames_sent": 65,
+      "payload_bytes": 4096,
+      "queue_cap_bytes": 4194304,
+      "queue_cap_frames": 64,
+      "raw_runs": [
+        {
+          "active_sessions": 0,
+          "backpressure_drops": 1,
+          "dropped_close_ext": 0,
+          "frames_sent": 65,
+          "payload_bytes": 4096,
+          "queue_cap_bytes": 4194304,
+          "queue_cap_frames": 64,
+          "rss_after_kb": 10980,
+          "rss_before_kb": 10512,
+          "rss_delta_kb": 468
+        },
+        {
+          "active_sessions": 0,
+          "backpressure_drops": 1,
+          "dropped_close_ext": 0,
+          "frames_sent": 65,
+          "payload_bytes": 4096,
+          "queue_cap_bytes": 4194304,
+          "queue_cap_frames": 64,
+          "rss_after_kb": 11080,
+          "rss_before_kb": 10500,
+          "rss_delta_kb": 580
+        },
+        {
+          "active_sessions": 0,
+          "backpressure_drops": 1,
+          "dropped_close_ext": 0,
+          "frames_sent": 65,
+          "payload_bytes": 4096,
+          "queue_cap_bytes": 4194304,
+          "queue_cap_frames": 64,
+          "rss_after_kb": 10956,
+          "rss_before_kb": 10388,
+          "rss_delta_kb": 568
+        }
+      ],
+      "rss_delta_kb": {
+        "max": 580.0,
+        "min": 468.0,
+        "p50": 568.0,
+        "p95": 580.0,
+        "p99": 580.0
+      },
+      "runs": 3,
+      "samples": 3,
+      "warmup": true
+    },
+    {
+      "frames_sent": 65,
+      "payload_bytes": 16384,
+      "queue_cap_bytes": 4194304,
+      "queue_cap_frames": 64,
+      "raw_runs": [
+        {
+          "active_sessions": 0,
+          "backpressure_drops": 1,
+          "dropped_close_ext": 0,
+          "frames_sent": 65,
+          "payload_bytes": 16384,
+          "queue_cap_bytes": 4194304,
+          "queue_cap_frames": 64,
+          "rss_after_kb": 12036,
+          "rss_before_kb": 10496,
+          "rss_delta_kb": 1540
+        },
+        {
+          "active_sessions": 0,
+          "backpressure_drops": 1,
+          "dropped_close_ext": 0,
+          "frames_sent": 65,
+          "payload_bytes": 16384,
+          "queue_cap_bytes": 4194304,
+          "queue_cap_frames": 64,
+          "rss_after_kb": 12512,
+          "rss_before_kb": 10472,
+          "rss_delta_kb": 2040
+        },
+        {
+          "active_sessions": 0,
+          "backpressure_drops": 1,
+          "dropped_close_ext": 0,
+          "frames_sent": 65,
+          "payload_bytes": 16384,
+          "queue_cap_bytes": 4194304,
+          "queue_cap_frames": 64,
+          "rss_after_kb": 12516,
+          "rss_before_kb": 10412,
+          "rss_delta_kb": 2104
+        }
+      ],
+      "rss_delta_kb": {
+        "max": 2104.0,
+        "min": 1540.0,
+        "p50": 2040.0,
+        "p95": 2104.0,
+        "p99": 2104.0
+      },
+      "runs": 3,
+      "samples": 3,
+      "warmup": true
+    },
+    {
+      "frames_sent": 65,
+      "payload_bytes": 65536,
+      "queue_cap_bytes": 4194304,
+      "queue_cap_frames": 64,
+      "raw_runs": [
+        {
+          "active_sessions": 0,
+          "backpressure_drops": 1,
+          "dropped_close_ext": 0,
+          "frames_sent": 65,
+          "payload_bytes": 65536,
+          "queue_cap_bytes": 4194304,
+          "queue_cap_frames": 64,
+          "rss_after_kb": 18684,
+          "rss_before_kb": 10584,
+          "rss_delta_kb": 8100
+        },
+        {
+          "active_sessions": 0,
+          "backpressure_drops": 1,
+          "dropped_close_ext": 0,
+          "frames_sent": 65,
+          "payload_bytes": 65536,
+          "queue_cap_bytes": 4194304,
+          "queue_cap_frames": 64,
+          "rss_after_kb": 17184,
+          "rss_before_kb": 10640,
+          "rss_delta_kb": 6544
+        },
+        {
+          "active_sessions": 0,
+          "backpressure_drops": 1,
+          "dropped_close_ext": 0,
+          "frames_sent": 65,
+          "payload_bytes": 65536,
+          "queue_cap_bytes": 4194304,
+          "queue_cap_frames": 64,
+          "rss_after_kb": 18352,
+          "rss_before_kb": 10520,
+          "rss_delta_kb": 7832
+        }
+      ],
+      "rss_delta_kb": {
+        "max": 8100.0,
+        "min": 6544.0,
+        "p50": 7832.0,
+        "p95": 8100.0,
+        "p99": 8100.0
+      },
+      "runs": 3,
+      "samples": 3,
+      "warmup": true
+    }
+  ]
+}
