@@ -1479,3 +1479,9 @@ wire-точность. Перебор высоких портов сгорает
 | Байтовый бюджет очередей ME | Не измерялся локально; текущая очередь ограничена 64 сообщениями на сессию и сбрасывает медленного клиента, но размер сообщения переменный | Нужен стенд с медленным и быстрым клиентом и замером RSS/отказов; код не менялся |
 
 Проверки: новый измерительный тест проходит; `cargo fmt --check`/clippy/workspace-тесты будут подтверждены в CI. Ограничение: один локальный прогон, без p50/p95/p99 и без реального ME-стенда; PR 7 (разделение модулей) в этот PR не входит.
+
+## 2026-12-20 · Stage 4 / PR 7 (шаг 2): вынос фоновых задач в background.rs
+
+- Новый `crates/data-plane/src/background.rs` содержит `spawn_users_reloader`, `spawn_stats_writer`, `spawn_stats_writer_with_io`, типы/константы runtime-stats (`RuntimeStatsIo`, `RuntimeStatsOutcome`, `RuntimeStatsLogEvent`, `RuntimeStatsReporter`, `write_runtime_stats_atomic*`, `next_stats_deadline`, пути/периоды) с явными импортами crate-зависимостей вместо `use super::*`.
+- `main.rs` использует явный `use background::{...}`; `tests.rs` импортирует используемые типы/функции из `crate::background` явно. Поведение reload (атомарный `AccessSnapshot`, `spawn_blocking`, `MissedTickBehavior::Skip`) и записи runtime-stats (один writer, пропуск тиков, ограниченная остановка, атомарная замена) не менялось.
+- Проверки: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (data-plane 172 passed/2 ignored + chaos 5 + egress 1 + guard 4 + harness 11 + me-pool 12/1 + proto 19/1), `git diff --check`. Протокол, CLI, конфигурация, таймауты и формат отчётов не менялись.
