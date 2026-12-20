@@ -771,6 +771,7 @@ async fn measure_proxy<F, Fut>(
     mut proxy: ProxyChild,
     base_metrics: Value,
     client_addr: SocketAddr,
+    mock: Option<&MockDc>,
     run: F,
 ) -> Result<(Value, Value)>
 where
@@ -823,8 +824,18 @@ where
         .and_then(Value::as_bool)
         .unwrap_or(false);
     ensure!(serve_ok, "proxy serve returned error: {summary}");
+    let mock_metrics = mock
+        .map(|mock| {
+            json!({
+                "mock_bytes_sent": mock.bytes_sent.load(Ordering::Relaxed),
+                "mock_connections": mock.connections.load(Ordering::Relaxed),
+                "mock_write_errors": mock.write_errors.load(Ordering::Relaxed),
+                "mock_active_at_end": mock.active.load(Ordering::Relaxed),
+            })
+        })
+        .unwrap_or_else(|| json!({}));
     let metrics = merge_json(
-        base_metrics,
+        merge_json(base_metrics, mock_metrics),
         json!({
             "rss_before_kb": rss_before,
             "rss_peak_kb": peak_rss,
@@ -857,7 +868,7 @@ where
         "mock_write_errors": mock.write_errors.load(Ordering::Relaxed),
         "mock_active_at_end": mock.active.load(Ordering::Relaxed),
     });
-    measure_proxy(proxy, base, proxy_addr, run).await
+    measure_proxy(proxy, base, proxy_addr, Some(&mock), run).await
 }
 
 async fn scenario_single(
@@ -1120,11 +1131,17 @@ async fn scenario_bad_network(
         "emulation": "user-space byte-stream shaper on loopback (latency, bounded BDP queue, token-bucket rate, pauses)",
         "network_namespace_available": network_namespace_probe(),
     });
-    let (client, server) = measure_proxy(proxy, base, client_target, |proxy_addr| async move {
-        let result = run_stream(proxy_addr, opts).await;
-        result.validate_success(expected)?;
-        Ok(result.to_json())
-    })
+    let (client, server) = measure_proxy(
+        proxy,
+        base,
+        client_target,
+        Some(&mock),
+        |proxy_addr| async move {
+            let result = run_stream(proxy_addr, opts).await;
+            result.validate_success(expected)?;
+            Ok(result.to_json())
+        },
+    )
     .await?;
     drop(client_shaper);
     drop(upstream_shaper);
