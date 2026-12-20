@@ -1729,3 +1729,10 @@ MTEVIL_BENCH_OUT_DIR=/tmp/opencode/mtevil-local-bench scripts/run_local_bench.sh
   - `python3 -m unittest discover -s deploy -p 'test_*.py'` — Ran 90 tests, OK (skipped=9: Docker-зависимые smoke/integration/upgrade локально без Docker);
   - `git diff --check` — ok.
 - Не выполнено локально: Docker build и deploy smoke/integration/upgrade (нет docker/podman), cargo audit/deny/fuzz smoke (нет cargo-audit/cargo-deny/cargo-fuzz и nightly). Эти проверки должны выполняться в GitHub Actions (полный CI на интеграционной ветке).
+
+## 2026-12-20 · Stage 9: финальные проверки интеграционной ветки и CI
+
+- Интеграционная ветка `integration/review-fixes` отправлена в origin; полный CI запущен через `workflow_dispatch` на SHA `d86874e` (docs/bench-results + media harness fix + все Stage 1–7 изменения): run 50611258844 — **success**, все jobs зелёные: Repository checks, CI scope & deploy unit (81), Format/Clippy/Tests (data-plane 172 passed/12 ignored, me-pool 16/1, proto 20/1, chaos 5, egress 1, guard 4, harness 11), Cargo Deny & Audit, Fuzz Smoke, Docker build & smoke runner, Deploy tests (smoke, integration, upgrade), CI result.
+- Обновлённые существующие PR и их CI: #14 `d435d78` run 50607972432 success; #26 `506ec0e` run 50607985644 success; #27 `36c3c77` run 50610103846 success; #28 `ef72aba` run 50605209492 success; #29 `4535625` run 50605327528 success; #30 `55f5740` run 50605429452 success; #31 `2d22578` run 50605654199 success; #32 `940d834` run 50605747970 success; #33 `07b43e9` run 50605896718 success; #34 `c0cc7c2` run 50606215400 success.
+- PR #14 дополнительно исправлен по ревью (см. раздел «Повторное ревью CI»); PR #26 — fail-closed benchmark запуск; PR #27 — 4 МиБ бюджет, двойное закрытие, матрица и тесты. Остальные PR Stage 4 остаются независимыми механическими изменениями с зелёным CI; их пересечения разрешены в интеграционной ветке.
+- Статусы PR для повторного Codex review: #14, #26, #27, #28–#34 — READY FOR REVIEW; merge/release не выполнялись.

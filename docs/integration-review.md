@@ -77,7 +77,25 @@
 
 ## 6. GitHub Actions и порядок merge
 
-Актуальные SHA и ссылки на запуски CI фиксируются после push интеграционной ветки (см. `docs/evidence-log.md`, раздел «Финальные проверки интеграционной ветки»). Порядок последующего merge после независимого ревью Codex:
+### Проверенные SHA и запуски CI
+
+| PR/ветка | HEAD SHA | CI запуск | Результат |
+|---|---|---|---|
+| #14 `perf/ci-optimization` | `d435d78a3b4a90a36099561eea972916c34db4dd` | https://github.com/RsNest/mtevil/actions/runs/50607972432 | success (все jobs, включая deploy smoke/integration/upgrade) |
+| #26 `perf/local-bench-suite` | `506ec0ec65cbfef40fd9dd593c9a98a5762d3e14` | https://github.com/RsNest/mtevil/actions/runs/50607985644 | success |
+| #27 `perf/me-queue-byte-budget` | `36c3c7796dbde8e1419c09c42806379d2f3afd3a` | https://github.com/RsNest/mtevil/actions/runs/50610103846 | success |
+| #28 `refactor/pr7-adr-boundaries` | `ef72aba3d89789bc3daf63a2ba487cc7752de2ae` | https://github.com/RsNest/mtevil/actions/runs/50605209492 | success |
+| #29 `refactor/pr7-background-tasks` | `4535625cdf6854fb9865f9effc0ed4abbbf86b00` | https://github.com/RsNest/mtevil/actions/runs/50605327528 | success |
+| #30 `refactor/pr7-access-module` | `55f574043bb0aeb3bdad5a6966f8f31420110a25` | https://github.com/RsNest/mtevil/actions/runs/50605429452 | success |
+| #31 `refactor/pr7-explicit-imports` | `2d2257855b0fb3d8cf731d02e27800ae8a095dd5` | https://github.com/RsNest/mtevil/actions/runs/50605654199 | success |
+| #32 `refactor/pr7-split-me-tests` | `940d8340cbed1747d5c26063b5790949968f6325` | https://github.com/RsNest/mtevil/actions/runs/50605747970 | success |
+| #33 `refactor/pr7-split-tests` | `07b43e9c4983d92b8678dfb2419d50997f9cb748` | https://github.com/RsNest/mtevil/actions/runs/50605896718 | success |
+| #34 `refactor/pr7-explicit-imports-core` | `c0cc7c2a5fde5d2366f039ac7a5d77eb5496953f` | https://github.com/RsNest/mtevil/actions/runs/50606215400 | success |
+| integration `integration/review-fixes` | `d86874e...` (см. git log ветки) | https://github.com/RsNest/mtevil/actions/runs/50611258844 | success: scope+deploy unit, Format/Clippy/Tests, security (audit/deny), fuzz smoke, Docker build, deploy smoke/integration/upgrade, CI result |
+
+Интеграционный запуск `50611258844` выполнен через `workflow_dispatch` на ветке `integration/review-fixes` и включает все обязательные jobs, в том числе те, что недоступны локально (Docker build, deploy smoke/integration/upgrade, cargo-audit/deny, fuzz smoke). После него добавлен только документационный коммит с фиксацией результатов; его CI-проверка указана в итоговом отчёте.
+
+Порядок последующего merge после независимого ревью Codex:
 
 1. #14 (CI) — самодостаточен; затем rebase остальных на новый `main`.
 2. #28 (ADR, docs) и #29 (background), #30 (access), #31/#34 (явные импорты) — после rebase на #14; #31 и #34 не пересекаются по файлам.
@@ -85,4 +103,4 @@
 4. #26 (local bench) и #27 (ME queue budget 4 МиБ, stacked на #26) — #27 после #26.
 5. Интеграционные изменения (media/bad-network benchmark, Stage 5/6 исправления, docs) — из `integration/review-fixes`; при необходимости переносятся в соответствующие PR (#26/#27) или отдельным integration PR после ревью.
 
-Ни один PR не мержился и релиз не выпускался. Статусы PR на момент отчёта: #14, #26, #27, #28–#34 — READY FOR REVIEW после зелёного CI и локальных проверок (см. итоговый отчёт).
+Ни один PR не мержился и релиз не выпускался. Статусы PR на момент отчёта: #14, #26, #27, #28–#34 — **READY FOR REVIEW** (зелёный CI и локальные проверки; конфликты между независимыми ветками разрешены в `integration/review-fixes`).
