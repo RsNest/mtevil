@@ -1325,3 +1325,5 @@ mod media_progress_tests {
         assert_eq!(snap["media_completed_bytes"], 66688);
     }
 }
+
+// CI scope probe (temporary PR)
