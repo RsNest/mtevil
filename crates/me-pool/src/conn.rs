@@ -852,10 +852,15 @@ async fn read_encrypted_frame<R: AsyncReadExt + Unpin>(
 mod queue_budget_tests {
     use super::*;
     use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::sync::Barrier;
     use tokio::sync::mpsc;
 
     fn test_shared() -> (Arc<ConnShared>, mpsc::Receiver<Vec<u8>>) {
-        let (out_tx, out_rx) = mpsc::channel(32);
+        test_shared_with_out_cap(32)
+    }
+
+    fn test_shared_with_out_cap(out_cap: usize) -> (Arc<ConnShared>, mpsc::Receiver<Vec<u8>>) {
+        let (out_tx, out_rx) = mpsc::channel(out_cap);
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let shared = Arc::new(ConnShared {
             sessions: Mutex::new(HashMap::new()),
@@ -888,6 +893,43 @@ mod queue_budget_tests {
 
     fn deliver(shared: &Arc<ConnShared>, conn_id: u64, event: MeInboundEvent) {
         deliver_session_event(shared, &shared.out_tx, conn_id, event);
+    }
+
+    fn take_all(out: &mut mpsc::Receiver<Vec<u8>>) -> Vec<Vec<u8>> {
+        std::iter::from_fn(|| out.try_recv().ok()).collect()
+    }
+
+    fn close_ext_id(message: &[u8]) -> Option<u64> {
+        if message.len() != 12 {
+            return None;
+        }
+        let op = u32::from_le_bytes(message[0..4].try_into().ok()?);
+        if op != crate::wire::RPC_CLOSE_EXT {
+            return None;
+        }
+        Some(u64::from_le_bytes(message[4..12].try_into().ok()?))
+    }
+
+    fn close_ids(messages: &[Vec<u8>]) -> Vec<u64> {
+        messages.iter().filter_map(|m| close_ext_id(m)).collect()
+    }
+
+    // Simulates the peer-side RPC_CLOSE_EXT table removal. The production remote
+    // handler and the old implementation both only remove the table entry.
+    fn remote_table_remove(shared: &Arc<ConnShared>, conn_id: u64) {
+        let mut map = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&conn_id);
+    }
+
+    impl MeSessionReceiver {
+        fn try_recv_for_test(&mut self) -> Option<MeInboundEvent> {
+            let event = self.rx.try_recv().ok()?;
+            let bytes = inbound_event_bytes(&event);
+            if bytes > 0 {
+                self.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            }
+            Some(event)
+        }
     }
 
     #[test]
@@ -1060,6 +1102,492 @@ mod queue_budget_tests {
         tx.close();
         drop_slow_session(&shared, &shared.out_tx, id);
         assert_eq!(std::iter::from_fn(|| out.try_recv().ok()).count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn closed_rx_before_sender_sends_exactly_one_close() -> Result<()> {
+        let (shared, mut out) = test_shared();
+        let conn = connection(&shared);
+        for with_delivery in [false, true] {
+            let sess = conn.open_session_with_budget(None, MeClientProto::Abridged, None, 128)?;
+            let id = sess.conn_id();
+            let (rx, tx) = sess.into_split();
+            drop(rx);
+            if with_delivery {
+                deliver(&shared, id, MeInboundEvent::Payload(vec![7; 64]));
+            }
+            tx.close();
+            let messages = take_all(&mut out);
+            ensure!(
+                messages.len() == 1,
+                "expected one close_ext, got {messages:?}"
+            );
+            ensure!(close_ext_id(&messages[0]) == Some(id));
+            ensure!(conn.active_sessions() == 0);
+            ensure!(conn.backpressure_drops() == 0);
+            ensure!(conn.dropped_close_ext() == 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sender_close_before_receiver_drop_sends_exactly_one_close() -> Result<()> {
+        let (shared, mut out) = test_shared();
+        let conn = connection(&shared);
+        let sess = conn.open_session_with_budget(None, MeClientProto::Abridged, None, 128)?;
+        let id = sess.conn_id();
+        let (rx, tx) = sess.into_split();
+        tx.close();
+        deliver(&shared, id, MeInboundEvent::Payload(vec![3; 32]));
+        drop(rx);
+        let messages = take_all(&mut out);
+        ensure!(messages.len() == 1);
+        ensure!(close_ext_id(&messages[0]) == Some(id));
+        ensure!(conn.active_sessions() == 0);
+        Ok(())
+    }
+
+    #[test]
+    fn simultaneous_sender_and_receiver_drop_1000_iterations() -> Result<()> {
+        let (shared, mut out) = test_shared_with_out_cap(8);
+        let conn = connection(&shared);
+        for _ in 0..1000 {
+            let sess = conn.open_session_with_budget(None, MeClientProto::Abridged, None, 128)?;
+            let id = sess.conn_id();
+            let (rx, tx) = sess.into_split();
+            let barrier = Arc::new(Barrier::new(2));
+            let b1 = barrier.clone();
+            let b2 = barrier;
+            std::thread::scope(|scope| -> Result<()> {
+                let h1 = scope.spawn(move || {
+                    b1.wait();
+                    drop(rx);
+                });
+                let h2 = scope.spawn(move || {
+                    b2.wait();
+                    drop(tx);
+                });
+                h1.join().map_err(|_| anyhow::anyhow!("rx drop panicked"))?;
+                h2.join().map_err(|_| anyhow::anyhow!("tx drop panicked"))?;
+                Ok(())
+            })?;
+            let messages = take_all(&mut out);
+            ensure!(
+                messages.len() == 1,
+                "iteration close count {}",
+                messages.len()
+            );
+            ensure!(close_ext_id(&messages[0]) == Some(id));
+            ensure!(conn.active_sessions() == 0);
+        }
+        ensure!(conn.backpressure_drops() == 0);
+        ensure!(conn.dropped_close_ext() == 0);
+        Ok(())
+    }
+
+    #[test]
+    fn local_close_and_backpressure_race_is_idempotent_1000_iterations() -> Result<()> {
+        let (shared, mut out) = test_shared_with_out_cap(8);
+        let conn = connection(&shared);
+        for _ in 0..1000 {
+            let sess = conn.open_session_with_budget(None, MeClientProto::Abridged, None, 128)?;
+            let id = sess.conn_id();
+            for i in 0..SESSION_INBOUND_QUEUE_CAP {
+                deliver(&shared, id, MeInboundEvent::QuickAck(i as u32));
+            }
+            let (rx, tx) = sess.into_split();
+            let queued = queued_bytes(&shared, id);
+            let drops_before = conn.backpressure_drops();
+            let barrier = Arc::new(Barrier::new(2));
+            let b1 = barrier.clone();
+            let b2 = barrier;
+            let shared_deliver = shared.clone();
+            std::thread::scope(|scope| -> Result<()> {
+                let h1 = scope.spawn(move || {
+                    b1.wait();
+                    deliver(&shared_deliver, id, MeInboundEvent::Payload(vec![1; 4]));
+                });
+                let h2 = scope.spawn(move || {
+                    b2.wait();
+                    tx.close();
+                });
+                h1.join().map_err(|_| anyhow::anyhow!("deliver panicked"))?;
+                h2.join().map_err(|_| anyhow::anyhow!("close panicked"))?;
+                Ok(())
+            })?;
+            let messages = take_all(&mut out);
+            ensure!(
+                messages.len() == 1,
+                "iteration close count {}",
+                messages.len()
+            );
+            ensure!(close_ext_id(&messages[0]) == Some(id));
+            ensure!(conn.active_sessions() == 0);
+            let drops = conn.backpressure_drops() - drops_before;
+            ensure!(drops <= 1);
+            ensure!(queued.load(Ordering::Relaxed) == 0);
+            drop(rx);
+            ensure!(out.try_recv().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_close_and_byte_budget_overflow_race_is_idempotent_1000_iterations() -> Result<()> {
+        let (shared, mut out) = test_shared_with_out_cap(8);
+        let conn = connection(&shared);
+        for _ in 0..1000 {
+            let sess = conn.open_session_with_budget(None, MeClientProto::Abridged, None, 8)?;
+            let id = sess.conn_id();
+            let (mut rx, tx) = sess.into_split();
+            let queued = queued_bytes(&shared, id);
+            deliver(&shared, id, MeInboundEvent::Payload(vec![2; 4]));
+            deliver(&shared, id, MeInboundEvent::Payload(vec![3; 4]));
+            ensure!(queued.load(Ordering::Relaxed) == 8);
+            let drops_before = conn.backpressure_drops();
+            let barrier = Arc::new(Barrier::new(2));
+            let b1 = barrier.clone();
+            let b2 = barrier;
+            let shared_deliver = shared.clone();
+            std::thread::scope(|scope| -> Result<()> {
+                let h1 = scope.spawn(move || {
+                    b1.wait();
+                    deliver(&shared_deliver, id, MeInboundEvent::Payload(vec![4; 8]));
+                });
+                let h2 = scope.spawn(move || {
+                    b2.wait();
+                    tx.close();
+                });
+                h1.join().map_err(|_| anyhow::anyhow!("deliver panicked"))?;
+                h2.join().map_err(|_| anyhow::anyhow!("close panicked"))?;
+                Ok(())
+            })?;
+            let messages = take_all(&mut out);
+            ensure!(
+                messages.len() == 1,
+                "iteration close count {}",
+                messages.len()
+            );
+            ensure!(close_ext_id(&messages[0]) == Some(id));
+            ensure!(conn.active_sessions() == 0);
+            let drops = conn.backpressure_drops() - drops_before;
+            ensure!(drops <= 1);
+            ensure!(queued.load(Ordering::Relaxed) == 8);
+            let first = rx.try_recv_for_test().context("queued payload 1 missing")?;
+            let second = rx.try_recv_for_test().context("queued payload 2 missing")?;
+            ensure!(matches!(first, MeInboundEvent::Payload(p) if p.len() == 4));
+            ensure!(matches!(second, MeInboundEvent::Payload(p) if p.len() == 4));
+            ensure!(queued.load(Ordering::Relaxed) == 0);
+            drop(rx);
+            ensure!(out.try_recv().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn remote_close_never_echoes_and_races_with_local_close_1000_iterations() -> Result<()> {
+        let (shared, mut out) = test_shared_with_out_cap(8);
+        let conn = connection(&shared);
+        // Remote wins deterministically: no CLOSE_EXT is echoed back.
+        let remote_first =
+            conn.open_session_with_budget(None, MeClientProto::Abridged, None, 128)?;
+        let remote_id = remote_first.conn_id();
+        let (rx, tx) = remote_first.into_split();
+        remote_table_remove(&shared, remote_id);
+        tx.close();
+        drop(rx);
+        ensure!(conn.active_sessions() == 0);
+        ensure!(take_all(&mut out).is_empty());
+
+        // Local wins deterministically: exactly one CLOSE_EXT, remote removal is a no-op.
+        let local_first =
+            conn.open_session_with_budget(None, MeClientProto::Abridged, None, 128)?;
+        let local_id = local_first.conn_id();
+        let (rx, tx) = local_first.into_split();
+        tx.close();
+        remote_table_remove(&shared, local_id);
+        drop(rx);
+        let messages = take_all(&mut out);
+        ensure!(messages.len() == 1);
+        ensure!(close_ext_id(&messages[0]) == Some(local_id));
+
+        for _ in 0..1000 {
+            let sess = conn.open_session_with_budget(None, MeClientProto::Abridged, None, 128)?;
+            let id = sess.conn_id();
+            let (rx, tx) = sess.into_split();
+            let barrier = Arc::new(Barrier::new(2));
+            let b1 = barrier.clone();
+            let b2 = barrier;
+            let shared_remote = shared.clone();
+            std::thread::scope(|scope| -> Result<()> {
+                let h1 = scope.spawn(move || {
+                    b1.wait();
+                    remote_table_remove(&shared_remote, id);
+                });
+                let h2 = scope.spawn(move || {
+                    b2.wait();
+                    tx.close();
+                });
+                h1.join()
+                    .map_err(|_| anyhow::anyhow!("remote close panicked"))?;
+                h2.join()
+                    .map_err(|_| anyhow::anyhow!("local close panicked"))?;
+                Ok(())
+            })?;
+            let messages = take_all(&mut out);
+            ensure!(messages.len() <= 1);
+            if let Some(message) = messages.first() {
+                ensure!(close_ext_id(message) == Some(id));
+            }
+            ensure!(conn.active_sessions() == 0);
+            drop(rx);
+            ensure!(out.try_recv().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_race_with_delivery_is_silent_and_blocks_new_sessions_1000_iterations() -> Result<()>
+    {
+        for _ in 0..1000 {
+            let (shared, mut out) = test_shared_with_out_cap(8);
+            let conn = connection(&shared);
+            let sess = conn.open_session_with_budget(None, MeClientProto::Abridged, None, 8)?;
+            let id = sess.conn_id();
+            let (mut rx, tx) = sess.into_split();
+            let barrier = Arc::new(Barrier::new(2));
+            let b1 = barrier.clone();
+            let b2 = barrier;
+            let shared_shutdown = shared.clone();
+            let shared_deliver = shared.clone();
+            std::thread::scope(|scope| -> Result<()> {
+                let h1 = scope.spawn(move || {
+                    b1.wait();
+                    shutdown_shared(&shared_shutdown);
+                });
+                let h2 = scope.spawn(move || {
+                    b2.wait();
+                    deliver(&shared_deliver, id, MeInboundEvent::Payload(vec![5; 4]));
+                });
+                h1.join()
+                    .map_err(|_| anyhow::anyhow!("shutdown panicked"))?;
+                h2.join().map_err(|_| anyhow::anyhow!("deliver panicked"))?;
+                Ok(())
+            })?;
+            ensure!(!conn.is_alive());
+            ensure!(conn.active_sessions() == 0);
+            ensure!(conn
+                .open_session(None, MeClientProto::Abridged, None)
+                .is_err());
+            // Drain any event delivered just before shutdown; no CLOSE_EXT is emitted.
+            let _ = rx.try_recv_for_test();
+            tx.close();
+            drop(rx);
+            ensure!(take_all(&mut out).is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_termination_paths_are_idempotent() -> Result<()> {
+        let (shared, mut out) = test_shared();
+        let conn = connection(&shared);
+        let sess = conn.open_session_with_budget(None, MeClientProto::Abridged, None, 128)?;
+        let id = sess.conn_id();
+        let (rx, tx) = sess.into_split();
+        deliver(&shared, id, MeInboundEvent::Payload(vec![9; 16]));
+        tx.close();
+        remote_table_remove(&shared, id);
+        deliver(&shared, id, MeInboundEvent::Payload(vec![10; 16]));
+        drop(rx);
+        shutdown_shared(&shared);
+        let messages = take_all(&mut out);
+        ensure!(messages.len() == 1);
+        ensure!(close_ext_id(&messages[0]) == Some(id));
+        ensure!(conn.backpressure_drops() == 0);
+        ensure!(conn.active_sessions() == 0);
+        Ok(())
+    }
+
+    #[test]
+    fn full_outbound_queue_counts_dropped_close_without_blocking() -> Result<()> {
+        let (shared, mut out) = test_shared_with_out_cap(2);
+        let conn = connection(&shared);
+        for marker in [1u8, 2u8] {
+            shared
+                .out_tx
+                .try_send(vec![marker])
+                .map_err(|_| anyhow::anyhow!("fill out queue"))?;
+        }
+        let sess = conn.open_session_with_budget(None, MeClientProto::Abridged, None, 128)?;
+        sess.close();
+        ensure!(conn.active_sessions() == 0);
+        ensure!(conn.dropped_close_ext() == 1);
+        ensure!(conn.backpressure_drops() == 0);
+        let messages = take_all(&mut out);
+        ensure!(messages.len() == 2);
+        ensure!(messages.iter().all(|m| m.len() == 1));
+
+        // Backpressure drop with a full outbound queue increments both counters.
+        for marker in [3u8, 4u8] {
+            shared
+                .out_tx
+                .try_send(vec![marker])
+                .map_err(|_| anyhow::anyhow!("refill out queue"))?;
+        }
+        let sess2 = conn.open_session_with_budget(None, MeClientProto::Abridged, None, 128)?;
+        let id2 = sess2.conn_id();
+        drop_slow_session(&shared, &shared.out_tx, id2);
+        ensure!(conn.active_sessions() == 0);
+        ensure!(conn.backpressure_drops() == 1);
+        ensure!(conn.dropped_close_ext() == 2);
+        let messages = take_all(&mut out);
+        ensure!(messages.len() == 2);
+        ensure!(messages.iter().all(|m| m.len() == 1));
+        Ok(())
+    }
+
+    #[test]
+    fn quick_ack_at_frame_cap_and_byte_budget() -> Result<()> {
+        let (shared, mut out) = test_shared();
+        let conn = connection(&shared);
+        let sess = conn.open_session_with_budget(None, MeClientProto::Abridged, None, 8)?;
+        let id = sess.conn_id();
+        let queued = queued_bytes(&shared, id);
+        for i in 0..16 {
+            deliver(&shared, id, MeInboundEvent::QuickAck(i));
+        }
+        deliver(&shared, id, MeInboundEvent::Payload(vec![1; 4]));
+        deliver(&shared, id, MeInboundEvent::Payload(vec![2; 4]));
+        ensure!(queued.load(Ordering::Relaxed) == 8);
+        // QuickAck consumes zero payload bytes even when the byte budget is full.
+        deliver(&shared, id, MeInboundEvent::QuickAck(99));
+        ensure!(queued.load(Ordering::Relaxed) == 8);
+        ensure!(conn.active_sessions() == 1);
+
+        let sess2 = conn.open_session_with_budget(None, MeClientProto::Abridged, None, 128)?;
+        let id2 = sess2.conn_id();
+        for i in 0..SESSION_INBOUND_QUEUE_CAP {
+            deliver(&shared, id2, MeInboundEvent::QuickAck(i as u32));
+        }
+        // A 65th QuickAck hits the frame cap despite zero byte usage.
+        deliver(&shared, id2, MeInboundEvent::QuickAck(1000));
+        ensure!(conn.active_sessions() == 1);
+        ensure!(conn.backpressure_drops() == 1);
+        let messages = take_all(&mut out);
+        ensure!(messages.len() == 1);
+        ensure!(close_ext_id(&messages[0]) == Some(id2));
+        sess.close();
+        let messages = take_all(&mut out);
+        ensure!(messages.len() == 1);
+        ensure!(close_ext_id(&messages[0]) == Some(id));
+        ensure!(conn.active_sessions() == 0);
+        Ok(())
+    }
+
+    #[test]
+    fn close_with_accumulated_payloads_drains_and_emits_one_close() -> Result<()> {
+        let (shared, mut out) = test_shared();
+        let conn = connection(&shared);
+        let sess = conn.open_session_with_budget(None, MeClientProto::Abridged, None, 128)?;
+        let id = sess.conn_id();
+        let (mut rx, tx) = sess.into_split();
+        let queued = queued_bytes(&shared, id);
+        for marker in 0..4u8 {
+            deliver(&shared, id, MeInboundEvent::Payload(vec![marker; 16]));
+        }
+        ensure!(queued.load(Ordering::Relaxed) == 64);
+        tx.close();
+        let messages = take_all(&mut out);
+        ensure!(messages.len() == 1);
+        ensure!(close_ext_id(&messages[0]) == Some(id));
+        ensure!(conn.active_sessions() == 0);
+        ensure!(queued.load(Ordering::Relaxed) == 64);
+        for marker in 0..4u8 {
+            let event = rx
+                .try_recv_for_test()
+                .context("accumulated payload missing")?;
+            ensure!(matches!(event, MeInboundEvent::Payload(p) if p == vec![marker; 16]));
+        }
+        ensure!(queued.load(Ordering::Relaxed) == 0);
+        drop(rx);
+        ensure!(out.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fast_session_unaffected_by_slow_backpressure_drop() -> Result<()> {
+        let (shared, mut out) = test_shared_with_out_cap(8);
+        let conn = connection(&shared);
+        let slow = conn.open_session_with_budget(None, MeClientProto::Abridged, None, 16)?;
+        let slow_id = slow.conn_id();
+        let mut fast = conn.open_session_with_budget(None, MeClientProto::Abridged, None, 128)?;
+        let fast_id = fast.conn_id();
+        let fast_queued = queued_bytes(&shared, fast_id);
+        deliver(&shared, slow_id, MeInboundEvent::Payload(vec![1; 16]));
+        deliver(&shared, slow_id, MeInboundEvent::Payload(vec![2; 1]));
+        ensure!(conn.backpressure_drops() == 1);
+        ensure!(conn.active_sessions() == 1);
+        deliver(&shared, fast_id, MeInboundEvent::Payload(vec![3; 32]));
+        ensure!(fast_queued.load(Ordering::Relaxed) == 32);
+        let event = fast
+            .try_recv_for_test()
+            .context("fast session payload missing")?;
+        ensure!(matches!(event, MeInboundEvent::Payload(p) if p == vec![3; 32]));
+        ensure!(fast_queued.load(Ordering::Relaxed) == 0);
+        fast.close();
+        drop(slow);
+        let messages = take_all(&mut out);
+        let ids = close_ids(&messages);
+        ensure!(ids == vec![slow_id, fast_id]);
+        ensure!(conn.active_sessions() == 0);
+        Ok(())
+    }
+
+    #[test]
+    fn many_sessions_close_once_with_correct_ids_and_shutdown_is_silent() -> Result<()> {
+        let (shared, mut out) = test_shared_with_out_cap(1200);
+        let conn = connection(&shared);
+        let mut ids = Vec::new();
+        let mut sessions = Vec::new();
+        for _ in 0..1000 {
+            let sess = conn.open_session_with_budget(None, MeClientProto::Abridged, None, 128)?;
+            ids.push(sess.conn_id());
+            sessions.push(sess);
+        }
+        ensure!(conn.active_sessions() == 1000);
+        for sess in sessions {
+            sess.close();
+        }
+        ensure!(conn.active_sessions() == 0);
+        let messages = take_all(&mut out);
+        let closed = close_ids(&messages);
+        ensure!(closed.len() == 1000);
+        ensure!(closed == ids);
+        ensure!(conn.backpressure_drops() == 0);
+        ensure!(conn.dropped_close_ext() == 0);
+
+        let mut sessions = Vec::new();
+        for _ in 0..1000 {
+            sessions.push(conn.open_session_with_budget(
+                None,
+                MeClientProto::Abridged,
+                None,
+                128,
+            )?);
+        }
+        ensure!(conn.active_sessions() == 1000);
+        shutdown_shared(&shared);
+        ensure!(!conn.is_alive());
+        ensure!(conn.active_sessions() == 0);
+        ensure!(conn
+            .open_session(None, MeClientProto::Abridged, None)
+            .is_err());
+        for sess in sessions {
+            sess.close();
+        }
+        ensure!(take_all(&mut out).is_empty());
         Ok(())
     }
 }
