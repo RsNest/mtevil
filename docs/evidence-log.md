@@ -1479,3 +1479,10 @@ wire-точность. Перебор высоких портов сгорает
 | Байтовый бюджет очередей ME | Не измерялся локально; текущая очередь ограничена 64 сообщениями на сессию и сбрасывает медленного клиента, но размер сообщения переменный | Нужен стенд с медленным и быстрым клиентом и замером RSS/отказов; код не менялся |
 
 Проверки: новый измерительный тест проходит; `cargo fmt --check`/clippy/workspace-тесты будут подтверждены в CI. Ограничение: один локальный прогон, без p50/p95/p99 и без реального ME-стенда; PR 7 (разделение модулей) в этот PR не входит.
+
+## 2026-12-20 · Stage 4 / PR 7 (шаг 6): разнесение tests.rs по тематическим модулям
+
+- `crates/data-plane/src/tests.rs` (8 365 строк) оставлен корнем с общими локальными стендами (`fixture`, `secret`, `hello`, `fragmented`, `state`, `proxy`, `cover_mock`, `closed_port`, `read_record`, `flight`, `roundtrip`) и 13 тематическими подмодулями в `crates/data-plane/src/tests/`:
+  `handshake.rs`, `direct.rs`, `edge.rs`, `reload.rs`, `runtime_stats.rs`, `telemetry_alerts.rs`, `routing.rs`, `egress_health.rs`, `perf.rs`, `platform.rs`, `hedge_egress.rs`, `ws_ack.rs`, `fin_media.rs`.
+- Сверка набора тестов до/после: 125 тестов до и 125 после, пропавших/добавленных нет; пути тестов изменились на `tests::<topic>::<name>` (в CI и скриптах фильтров по старым именам нет). Общие тестовые хелперы `ShortWriter`/`ZeroAfterWriter`/`ResetAfterWriter`/`media_zero`/`prometheus_metric_value` доступны через `crate::tests` re-export, чтобы `me.rs`-тесты не меняли импорт.
+- Проверки: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (data-plane 172 passed/2 ignored + остальные крейты ok), `git diff --check`. Код тестов не менялся (кроме форматирования), ни один тест не отключён; протокол/CLI/конфигурация/таймауты не менялись.
