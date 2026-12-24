@@ -69,7 +69,7 @@ const MAX_WS_WRITE_CHUNK: usize = 16 * 1024;
 /// Maximum idle lifetime of a pre-warmed WebSocket connection in the pool.
 const WARM_CONN_MAX_IDLE: Duration = Duration::from_secs(45);
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct WsEndpoint {
     pub tls: bool,
     pub host: String,
@@ -107,6 +107,12 @@ impl WsEndpoint {
     pub fn redacted_label(&self) -> String {
         let scheme = if self.tls { "wss" } else { "ws" };
         format!("{scheme}://{}:{}/***", self.bracketed_host(), self.port)
+    }
+}
+
+impl fmt::Debug for WsEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.redacted_label())
     }
 }
 
@@ -286,7 +292,7 @@ impl FromStr for EgressEndpoint {
                         .context("invalid query parameter in WebSocket egress URL")?;
                     ensure!(
                         k == "connect",
-                        "unsupported query parameter '{k}' in WebSocket egress URL (only ?connect=IP:PORT is supported)"
+                        "unsupported query parameter in WebSocket egress URL (only ?connect=IP:PORT is supported)"
                     );
                     let sa: SocketAddr = v
                         .parse()
@@ -420,6 +426,7 @@ pub(crate) struct WsStream<S> {
     rx_app: Vec<u8>,
     rx_app_pos: usize,
     rx_eof: bool,
+    rx_fragmented: bool,
     tx_buf: Vec<u8>,
     tx_pos: usize,
     staged_input_len: usize,
@@ -437,6 +444,7 @@ impl<S> WsStream<S> {
             rx_app: Vec::new(),
             rx_app_pos: 0,
             rx_eof: false,
+            rx_fragmented: false,
             tx_buf: Vec::with_capacity(MAX_WS_WRITE_CHUNK + 16),
             tx_pos: 0,
             staged_input_len: 0,
@@ -500,8 +508,16 @@ impl<S> WsStream<S> {
         let mask_key = hdr.mask_key;
         let total_len = hdr.total_len;
         match opcode {
-            // Continuation (0x0), Text (0x1), Binary (0x2)
-            0x0..=0x2 => {
+            // ADR-005 carries binary data only. Deliver fragments as a stream
+            // without buffering an entire message. Control frames may interleave.
+            0x0 | 0x2 => {
+                if (opcode == 0x0) != self.rx_fragmented {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "invalid WebSocket continuation sequence",
+                    ));
+                }
+                self.rx_fragmented = !hdr.fin;
                 if self.rx_app_pos >= self.rx_app.len() {
                     self.rx_app.clear();
                     self.rx_app_pos = 0;
@@ -518,6 +534,12 @@ impl<S> WsStream<S> {
             }
             // Close (0x8)
             0x8 => {
+                if self.rx_fragmented {
+                    return Err(std::io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "WebSocket closed during fragmented message",
+                    ));
+                }
                 self.rx_eof = true;
             }
             // Ping (0x9)
@@ -624,10 +646,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                 Poll::Ready(Ok(())) => {
                     let filled = rbuf.filled();
                     if filled.is_empty() {
-                        if this.rx_raw_pos < this.rx_raw.len() {
+                        if this.rx_fragmented || this.rx_raw_pos < this.rx_raw.len() {
                             return Poll::Ready(Err(std::io::Error::new(
                                 ErrorKind::UnexpectedEof,
-                                "truncated WebSocket frame before EOF",
+                                "truncated WebSocket message before EOF",
                             )));
                         }
                         this.rx_eof = true;
@@ -828,9 +850,10 @@ pub(crate) async fn client_ws_upgrade<S: AsyncRead + AsyncWrite + Unpin>(
 pub(crate) async fn dial_ws_endpoint(
     ep: &WsEndpoint,
     tls_connector: Option<&tokio_native_tls::TlsConnector>,
+    retry_tcp: bool,
 ) -> Result<WsStream<MaybeTlsStream>> {
     let target = ep.dial_target();
-    let tcp = TcpStream::connect(&target)
+    let tcp = crate::connect::dial_tcp(retry_tcp, || TcpStream::connect(&target))
         .await
         .with_context(|| format!("connecting to WS egress {}", ep.redacted_label()))?;
     configure_tcp_socket(&tcp)?;
@@ -866,22 +889,10 @@ pub(crate) async fn server_ws_accept(
             Ok(Some(req)) => break req,
             Ok(None) => {}
             Err(err) => {
-                let msg = err.to_string();
-                if msg.contains("non-UTF8") {
-                    let _ = edge
-                        .write_all(
-                            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        )
-                        .await;
-                    let _ = edge.shutdown().await;
-                } else if msg.contains("method") || msg.contains("target") {
-                    let _ = edge
-                        .write_all(
-                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        )
-                        .await;
-                    let _ = edge.shutdown().await;
-                }
+                let _ = edge.write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ).await;
+                let _ = edge.shutdown().await;
                 return Err(err);
             }
         }
@@ -910,7 +921,7 @@ pub(crate) async fn server_ws_accept(
 
     let Some(key_b64) = parsed.ws_key.filter(|_| parsed.has_upgrade_websocket) else {
         let resp =
-            b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            b"HTTP/1.1 426 Upgrade Required\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let _ = edge.write_all(resp).await;
         let _ = edge.shutdown().await;
         bail!("missing WebSocket Upgrade headers on egress");
@@ -1030,7 +1041,7 @@ impl WsWarmPool {
     pub(crate) fn spawn_replenishers(
         self: &Arc<Self>,
         state: Arc<State>,
-        mut stop_rx: tokio::sync::watch::Receiver<bool>,
+        stop_rx: tokio::sync::watch::Receiver<bool>,
     ) -> Vec<tokio::task::JoinHandle<()>> {
         if self.target_per_node == 0 {
             return Vec::new();
@@ -1042,6 +1053,7 @@ impl WsWarmPool {
             let st = state.clone();
             let mut rx = stop_rx.clone();
             handles.push(tokio::spawn(async move {
+                let mut failures = 0u32;
                 loop {
                     if *rx.borrow() {
                         break;
@@ -1071,13 +1083,19 @@ impl WsWarmPool {
 
                     if missing > 0 && !in_cooldown {
                         let dial_budget = st.handshake.min(Duration::from_secs(5));
-                        match timeout(
-                            dial_budget,
-                            dial_ws_endpoint(&slot.endpoint, Some(&pool.tls_connector)),
-                        )
-                        .await
-                        {
+                        let result = tokio::select! {
+                            biased;
+                            changed = rx.changed() => {
+                                if changed.is_err() || *rx.borrow() { break; }
+                                continue;
+                            }
+                            result = timeout(dial_budget, dial_ws_endpoint(
+                                &slot.endpoint, Some(&pool.tls_connector), false
+                            )) => result,
+                        };
+                        match result {
                             Ok(Ok(ws_conn)) => {
+                                failures = 0;
                                 let mut q = slot.idle.lock().unwrap_or_else(|e| e.into_inner());
                                 if q.len() < pool.target_per_node {
                                     q.push_back((ws_conn, Instant::now()));
@@ -1085,10 +1103,13 @@ impl WsWarmPool {
                                 continue;
                             }
                             _ => {
-                                // Back off briefly on background pre-warm failure.
+                                failures = failures.saturating_add(1);
+                                let delay = mtevil_egress::compute_egress_cooldown(
+                                    Duration::from_secs(2), Duration::from_secs(30), failures,
+                                );
                                 tokio::select! {
-                                    _ = rx.changed() => if *rx.borrow() { break; },
-                                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                                    changed = rx.changed() => if changed.is_err() || *rx.borrow() { break; },
+                                    () = tokio::time::sleep(delay) => {}
                                 }
                                 continue;
                             }
@@ -1096,8 +1117,8 @@ impl WsWarmPool {
                     }
 
                     tokio::select! {
-                        _ = rx.changed() => {
-                            if *rx.borrow() {
+                        changed = rx.changed() => {
+                            if changed.is_err() || *rx.borrow() {
                                 break;
                             }
                         }
@@ -1107,8 +1128,6 @@ impl WsWarmPool {
                 }
             }));
         }
-        // Silence unused mut warning if slots is empty.
-        let _ = &mut stop_rx;
         handles
     }
 }
@@ -1141,6 +1160,8 @@ mod ws_tests {
 
         let wss_ov: EgressEndpoint =
             "wss://[2001:db8::1]:8443/ws/sec_1?connect=127.0.0.1:18443".parse()?;
+        assert!(!format!("{wss_ov:?}").contains("sec_1"));
+        assert!(!format!("{wss_ov:?}").contains("127.0.0.1"));
         assert_eq!(wss_ov.port(), 8443);
         assert_eq!(wss_ov.redacted_label(), "wss://[2001:db8::1]:8443/***");
         let serialized = serde_json::to_string(&wss_ov)?;
@@ -1161,6 +1182,49 @@ mod ws_tests {
                 bad.parse::<EgressEndpoint>().is_err(),
                 "expected error for {bad}"
             );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ws_binary_stream_rejects_invalid_fragment_sequences() -> Result<()> {
+        for (frames, kind) in [
+            (&[0x80, 1, 42][..], ErrorKind::InvalidData),
+            (&[0x81, 1, 42], ErrorKind::InvalidData),
+            (&[0x02, 0, 0x82, 1, 42], ErrorKind::InvalidData),
+            (&[0x02, 0, 0x8a, 0, 0x02, 0], ErrorKind::InvalidData),
+            (&[0x02, 0, 0x00, 0], ErrorKind::UnexpectedEof),
+            (&[0x02, 0, 0x88, 0], ErrorKind::UnexpectedEof),
+        ] {
+            let mut stream = WsStream::new(tokio::io::empty(), true, frames.to_vec());
+            let mut out = Vec::new();
+            let result = stream.read_to_end(&mut out).await;
+            assert_eq!(result.err().map(|e| e.kind()), Some(kind), "{frames:?}");
+            assert!(out.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ws_control_frames_preserve_binary_fragment_state() -> Result<()> {
+        for client in [true, false] {
+            let mut raw = Vec::new();
+            for (opcode, payload) in [
+                (0x02, b"a"),
+                (0x89, b"?"),
+                (0x00, b"b"),
+                (0x8a, b"!"),
+                (0x80, b"c"),
+                (0x82, b"d"),
+            ] {
+                let start = raw.len();
+                WsStream::<tokio::io::Empty>::encode_frame_into(&mut raw, opcode, payload, !client);
+                raw[start] = opcode;
+            }
+            let mut stream = WsStream::new(tokio::io::empty(), client, raw);
+            let mut out = Vec::new();
+            stream.read_to_end(&mut out).await?;
+            assert_eq!(out, b"abcd");
         }
         Ok(())
     }
@@ -1738,7 +1802,7 @@ mod ws_tests {
                 for _ in 0..SESSIONS_PER_WORKER {
                     let mut stream = match pool.pop_warm(0) {
                         Some(s) => s,
-                        None => dial_ws_endpoint(&ep, None).await?,
+                        None => dial_ws_endpoint(&ep, None, false).await?,
                     };
                     stream.write_all(b"ok").await?;
                     let mut ack = [0u8; 2];

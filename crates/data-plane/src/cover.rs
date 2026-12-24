@@ -249,6 +249,7 @@ async fn connect_candidates<T, F: std::future::Future<Output = std::io::Result<T
     let deadline = Instant::now() + budget;
     let mut last_err: Option<anyhow::Error> = None;
 
+    let single_target = candidates.len() == 1;
     let mut candidates = candidates.into_iter();
     while let Some(addr) = candidates.next() {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -263,7 +264,12 @@ async fn connect_candidates<T, F: std::future::Future<Output = std::io::Result<T
         } else {
             remaining / 2
         };
-        match timeout(attempt, connect(addr)).await {
+        match timeout(
+            attempt,
+            crate::connect::dial_tcp(single_target, || connect(addr)),
+        )
+        .await
+        {
             Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(err)) => {
                 if addr.is_ipv6() && !addr.ip().is_loopback() && is_ipv6_route_error(&err) {
@@ -321,7 +327,15 @@ pub(crate) async fn cover_with_drain(
     mut drain_rx: DrainRx,
 ) -> Result<()> {
     let t_conn = Instant::now();
-    let mut upstream = match connect_cover_stream(&state.cover_resolver, state.handshake).await {
+    let connected = tokio::select! {
+        biased;
+        () = wait_for_drain(&mut drain_rx) => {
+            graceful_fin_close(client, state.drain / 2).await;
+            return Ok(());
+        }
+        result = connect_cover_stream(&state.cover_resolver, state.handshake) => result,
+    };
+    let mut upstream = match connected {
         Ok(stream) => stream,
         Err(err) => {
             // Avoid instant (<1 ms) empty closes on ECONNREFUSED / empty DNS cache.
@@ -341,7 +355,17 @@ pub(crate) async fn cover_with_drain(
     };
 
     // INV-01: first backend write commits cover; never reconsider the protocol.
-    if let Err(err) = write_cover_prefix(&mut upstream, &raw, state.handshake).await {
+    let written = tokio::select! {
+        biased;
+        () = wait_for_drain(&mut drain_rx) => {
+            // A partial prefix must never be retried on another connection.
+            drop(upstream);
+            graceful_fin_close(client, state.drain / 2).await;
+            return Ok(());
+        }
+        result = write_cover_prefix(&mut upstream, &raw, state.handshake) => result,
+    };
+    if let Err(err) = written {
         graceful_fin_close(client, Duration::from_millis(150)).await;
         return Err(err);
     }
@@ -674,6 +698,24 @@ mod tests {
                 .map(std::io::Error::kind),
             Some(std::io::ErrorKind::BrokenPipe)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn drain_before_cover_does_not_open_backend_or_forward_prefix() -> Result<()> {
+        let backend = TcpListener::bind("127.0.0.1:0").await?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut peer = TcpStream::connect(listener.local_addr()?).await?;
+        peer.shutdown().await?;
+        let (mut client, _) = listener.accept().await?;
+        let state = crate::tests::state(backend.local_addr()?, "127.0.0.1:1".parse()?);
+        let (_tx, rx) = tokio::sync::watch::channel(true);
+        let permits = state.cover_permits.available_permits();
+        bounded_cover(&mut client, b"prefix".to_vec(), &state, 1, rx).await?;
+        assert_eq!(state.cover_permits.available_permits(), permits);
+        assert!(timeout(Duration::from_millis(100), backend.accept())
+            .await
+            .is_err());
         Ok(())
     }
 

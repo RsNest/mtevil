@@ -448,7 +448,9 @@ impl MeConnection {
             active_tasks,
         });
 
-        let (mut rd, mut wr) = stream.into_split();
+        let (rd, mut wr) = stream.into_split();
+        // Keep read-ahead across frames instead of issuing a syscall per 16-byte block.
+        let mut rd = tokio::io::BufReader::new(rd);
         let (pong_tx, mut pong_rx) = mpsc::channel::<i64>(8);
 
         // Writer task: serializes seq_no = 0, 1, 2, ... and encrypts with continuous AES-256-CBC.

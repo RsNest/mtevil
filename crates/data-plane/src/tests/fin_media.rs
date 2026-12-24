@@ -1759,3 +1759,48 @@ async fn counted_copy_resume_after_pause_counts_read_gap_once_without_slow_write
     assert_eq!(counters.media_write_failures.load(Relaxed), 0);
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn tcp_retry_is_transient_only_bounded_and_within_original_deadline() -> Result<()> {
+    use std::io::ErrorKind;
+    for (single, kind, expected) in [
+        (true, ErrorKind::ConnectionRefused, 2),
+        (true, ErrorKind::ConnectionReset, 2),
+        (true, ErrorKind::PermissionDenied, 1),
+        (false, ErrorKind::ConnectionRefused, 1),
+    ] {
+        let start = Instant::now();
+        let mut calls = 0;
+        let result = connect::dial_tcp(single, || {
+            calls += 1;
+            std::future::ready(Err::<(), _>(kind.into()))
+        })
+        .await;
+        assert_eq!(result.err().map(|e| e.kind()), Some(kind));
+        assert_eq!(calls, expected);
+        if expected == 2 {
+            assert!((40..=60).contains(&start.elapsed().as_millis()));
+        } else {
+            assert_eq!(start.elapsed(), Duration::ZERO);
+        }
+    }
+
+    let mut calls = 0;
+    let mut transient = || {
+        calls += 1;
+        std::future::ready(if calls == 1 {
+            Err(ErrorKind::ConnectionRefused.into())
+        } else {
+            Ok(42)
+        })
+    };
+    assert_eq!(connect::dial_tcp(true, &mut transient).await?, 42);
+    calls = 0;
+    let attempt = connect::dial_tcp(true, || {
+        calls += 1;
+        std::future::ready(Err::<(), _>(ErrorKind::ConnectionReset.into()))
+    });
+    assert!(timeout(Duration::from_millis(10), attempt).await.is_err());
+    assert_eq!(calls, 1);
+    Ok(())
+}
