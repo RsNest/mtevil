@@ -4396,8 +4396,7 @@ def doctor_report(deploy_dir: Path, *, all_dcs: bool = False, media: int | None 
 
     # Allowlist numbers only. Probe errors and raw container output can contain private details.
     stats = read_container_runtime_stats(base, svc) or {}
-    report = {"role": role, "https": None, "certificate_days": None,
-              "me": _me_summary(role, cfg, stats)}
+    report = {"role": role, "https": None, "certificate_days": None}
     stats_age_ms = runtime_stats_age_ms(stats)
     stats_stale = stats_age_ms is not None and stats_age_ms > RUNTIME_STATS_STALE_AFTER_MS
     if stats_stale:
@@ -4418,10 +4417,16 @@ def doctor_report(deploy_dir: Path, *, all_dcs: bool = False, media: int | None 
             else:
                 time.sleep(media)
             after = read_container_runtime_stats(base, svc)
-            report["media"] = observed_window(stats, checkpoint, after)
-            stats = after or {}
+            age = runtime_stats_age_ms(after)
+            if age is not None and age > RUNTIME_STATS_STALE_AFTER_MS:
+                report["stats_stale_ms"] = age
+                report["media"] = {"error": "stale_stats"}
+            else:
+                report["media"] = observed_window(stats, checkpoint, after)
+            stats = {} if report["media"].get("error") == "stale_stats" else (after or {})
         else:
             report["media"] = {"error": "missing_stats"}
+    report["me"] = _me_summary(role, cfg, stats)
     report["counters"] = {k: stats[k] for k in DOCTOR_COUNTERS if type(stats.get(k)) is int}
     bind = str(saved.get("MTEVIL_BIND") or "")
     port = str(saved.get("MTEVIL_PORT") or "")

@@ -447,7 +447,8 @@ class RuntimeStatsFreshnessTests(unittest.TestCase):
         now_ms = int(setup.time.time() * 1000)
         stale = {"role": "direct", "started_unix_ms": now_ms - 120000,
                  "ts_unix_ms": now_ms - 60000, "downstream_tx_bytes": 10,
-                 "upstream_rx_bytes": 20, "failed_sessions": 4}
+                 "upstream_rx_bytes": 20, "failed_sessions": 4,
+                 "me": {"enabled": True, "mode": "mtv4"}}
         saved = {"config": {"role": "direct", "sni": "private.example.org"}, "MTEVIL_PORT": "443"}
         with tempfile.TemporaryDirectory() as d, patch.multiple(
             setup, load_existing_defaults=Mock(return_value=saved),
@@ -460,6 +461,7 @@ class RuntimeStatsFreshnessTests(unittest.TestCase):
             (Path(d) / "compose.yaml").touch()
             report = setup.doctor_report(Path(d))
             self.assertEqual(report["counters"], {})
+            self.assertEqual(report["me"], {"enabled": False, "mode": "disabled"})
             self.assertGreaterEqual(report["stats_stale_ms"], 60000)
             self.assertNotIn("media", report)
             joined = " ".join(report["recommendations"])
@@ -476,6 +478,24 @@ class RuntimeStatsFreshnessTests(unittest.TestCase):
             data = json.loads(out.getvalue())
             self.assertGreaterEqual(data["stats_stale_ms"], 60000)
             self.assertNotIn("private", out.getvalue())
+
+    def test_media_rejects_frozen_and_expired_final_sample(self):
+        first = dict(started_unix_ms=1000, ts_unix_ms=10000, failed_sessions=1)
+        for timestamp, end_time in ((10000, 13), (11000, 20)):
+            last = dict(first, ts_unix_ms=timestamp, me={"enabled": True, "mode": "mtv4"})
+            with self.subTest(timestamp=timestamp), tempfile.TemporaryDirectory() as d, patch.multiple(
+                setup, load_existing_defaults=Mock(return_value={"config": {"role": "direct"}}),
+                compose_service=Mock(return_value="proxy"),
+                run=Mock(return_value=Mock(returncode=0, stdout="cid")),
+                read_container_runtime_stats=Mock(side_effect=[first, last]),
+                run_telegram_probe=Mock(return_value=Mock(returncode=0, stdout='{"status":"ok","dc":2}')),
+            ), patch.object(setup.time, "sleep"), patch.object(setup.time, "time", side_effect=[10, end_time]), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                (Path(d) / "compose.yaml").touch()
+                report = setup.doctor_report(Path(d), media=3)
+                self.assertEqual(report["media"], {"error": "stale_stats"})
+                self.assertEqual(report["counters"], {})
+                self.assertFalse(report["me"]["enabled"])
 
     def test_fresh_runtime_stats_is_not_marked_stale(self):
         now_ms = int(setup.time.time() * 1000)
