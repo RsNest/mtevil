@@ -79,6 +79,7 @@ pub struct ClientHelloIncompleteSample {
 
 #[derive(Default)]
 pub struct Counters {
+    pub(crate) admission: crate::admission::Admission,
     pub(crate) flow: Option<crate::flow::Flow>,
     pub next: AtomicU64,
     pub active: AtomicU64,

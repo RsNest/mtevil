@@ -125,7 +125,12 @@ pub(crate) fn write_runtime_stats_atomic_with_io(
         }
     }
     let me_snap = me.map(me::MeRuntime::telemetry_snapshot);
-    let val = counters.snapshot_json_with_me(role, me_snap.as_ref());
+    let mut val = counters.snapshot_json_with_me(role, me_snap.as_ref());
+    if role == "egress" {
+        let (draining, active) = counters.admission.refresh(path, counters.ensure_started());
+        val["draining"] = serde_json::Value::from(draining);
+        val["active_relays"] = serde_json::Value::from(active);
+    }
     let encoded = serde_json::to_string(&val)?;
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     io.publish(path, &tmp, encoded.as_bytes())

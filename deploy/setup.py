@@ -3424,11 +3424,52 @@ def resolve_allow_prerelease(flag: bool = False) -> bool:
     fail(f"Неизвестный канал обновлений MTEVIL_CHANNEL='{ch}' (допустимо: stable или prerelease).")
 
 
+def update_after_drain(base, svc, seconds, apply_update):
+    """Stop admitting new relays on this egress generation, then wait for zero."""
+    def sample():
+        data = read_container_runtime_stats(base, svc) or {}
+        age = runtime_stats_age_ms(data)
+        if (data.get("role") != "egress" or age is None or age > RUNTIME_STATS_STALE_AFTER_MS
+                or not valid_count(data.get("started_unix_ms")) or not data["started_unix_ms"]
+                or not valid_count(data.get("active_relays")) or type(data.get("draining")) is not bool):
+            return None
+        return data
+
+    first = sample()
+    if not first or first["draining"]:
+        print(err_text("Нужен работающий egress со свежей статистикой и поддержкой --drain."), file=sys.stderr)
+        return 1
+    generation = first["started_unix_ms"]
+    marker = f"/var/lib/mtevil-replay/drain-{generation}"
+    cmd = base + ["exec", "-T", svc]
+    deadline = time.monotonic() + seconds
+    if run(cmd + ["/bin/mkdir", marker], check=False).returncode:
+        print(err_text("Не удалось начать ожидание. Проверьте параллельные обновления."), file=sys.stderr)
+        return 1
+    try:
+        print("Новые подключения требуют другого выхода. Жду завершения активных потоков.", flush=True)
+        while time.monotonic() < deadline:
+            current = sample()
+            if not current or current["started_unix_ms"] != generation:
+                print(err_text("Нет свежей статистики исходного процесса. Перезапуск отменён."), file=sys.stderr)
+                return 1
+            if (current["draining"] and not current["active_relays"]
+                    and current["ts_unix_ms"] > first["ts_unix_ms"] and time.monotonic() < deadline):
+                return apply_update()
+            time.sleep(1)
+        print(err_text("Время ожидания истекло. Контейнер не перезапускался."), file=sys.stderr)
+        return 1
+    finally:
+        if run(cmd + ["/bin/rmdir", marker], check=False).returncode:
+            print(warn_text("Проверьте маркер ожидания. Ограничение истекает через 15 минут."), file=sys.stderr)
+
+
 def run_update_command(
     deploy_dir: Path,
     target_version_override: str | None = None,
     *,
     reexec: bool = False,
+    drain: int | None = None,
     allow_prerelease: bool = False,
     proxy_protocol_allow_from: list[str] | None = None,
 ) -> int:
@@ -3476,6 +3517,11 @@ def run_update_command(
 
     if parse_semver_tag(target_version) is None:
         print(err_text(f"Недопустимый тег релиза: {target_version}"), file=sys.stderr)
+        return 1
+
+    if drain is not None and (role != "egress" or not 5 <= drain <= 600
+                              or parse_semver_tag(target_version)[:2] < (0, 7)):
+        print(err_text("--drain требует egress, целевую версию от 0.7 и ожидание от 5 до 600 секунд."), file=sys.stderr)
         return 1
 
     target_image = explicit_image or f"ghcr.io/{repo_lower}:{target_version}"
@@ -3534,6 +3580,8 @@ def run_update_command(
             target_version,
             "--reexec",
         ]
+        if drain is not None:
+            reexec_argv.extend(["--drain", str(drain)])
         if explicit_image:
             reexec_argv.extend(["--image", explicit_image])
         if proxy_protocol_allow_from:
@@ -3646,62 +3694,68 @@ def run_update_command(
         )
         return 1
 
-    # Save rollback snapshot of the currently working version, image tag, and config before modifying anything.
-    try:
-        save_rollback_snapshot(
-            deploy_dir,
-            project,
-            cur_version,
-            cur_image_ref,
-            cur_image_id,
-            cur_digest,
-        )
-        if orig_cfg_bytes_before_pp is not None:
-            (deploy_dir / "config.json.rollback").write_bytes(orig_cfg_bytes_before_pp)
-    except Exception as exc:
-        print(err_text(str(exc)), file=sys.stderr)
-        return 1
-
-    strip_legacy_default_mss(cfg_file)
-    migrated_v02 = migrate_compose_and_replay_on_update(deploy_dir, cfg_file, compose_file)
-    orig_env_text = env_file.read_text(encoding="utf-8", errors="ignore")
-    env_file.write_text(set_env_image(orig_env_text, target_image), encoding="utf-8")
-
-    base = compose_cmd(deploy_dir, project)
-    if migrated_v02:
-        copy_legacy_replay_bin_to_replay_volume(base)
-    up_proc = run(base + ["up", "-d", "--no-build", "--force-recreate", compose_service(base)], check=False)
-    if up_proc.returncode != 0:
-        detail = (up_proc.stderr or up_proc.stdout or "").strip()
-        print(err_text(f"Не удалось запустить новый контейнер ({target_version}): {detail}"), file=sys.stderr)
-        print(warn_text("Автоматический возврат предыдущей рабочей версии..."), file=sys.stderr)
-        perform_rollback(deploy_dir, auto_from_failed_update=True, verify_e2e=True, probe_image_hint=target_image)
-        return 1
-
-    try:
-        wait_healthy(base)
-    except TimeoutError:
-        print(err_text(f"Новый контейнер ({target_version}) не перешёл в статус healthy за 45 секунд."), file=sys.stderr)
-        print_failed_container_logs(base)
-        print(warn_text("Автоматический возврат предыдущей рабочей версии..."), file=sys.stderr)
-        perform_rollback(deploy_dir, auto_from_failed_update=True, verify_e2e=True, probe_image_hint=target_image)
-        return 1
-
-    if os.environ.get("MTEVIL_SKIP_E2E_PROBE") != "1":
-        print("Сквозная проверка прохождения запроса к Telegram через обновлённый прокси...")
-        e2e_ok, e2e_detail = verify_telegram_e2e(base, attempts=3, delay_s=2.0, fallback_probe_image=target_image)
-        if not e2e_ok:
-            print(
-                err_text(f"Сквозная проверка Telegram не прошла 3 раза подряд ({target_version}): {e2e_detail}"),
-                file=sys.stderr,
+    def activate():
+        # Save rollback snapshot of the currently working version, image tag, and config before modifying anything.
+        try:
+            save_rollback_snapshot(
+                deploy_dir,
+                project,
+                cur_version,
+                cur_image_ref,
+                cur_image_id,
+                cur_digest,
             )
+            if orig_cfg_bytes_before_pp is not None:
+                (deploy_dir / "config.json.rollback").write_bytes(orig_cfg_bytes_before_pp)
+        except Exception as exc:
+            print(err_text(str(exc)), file=sys.stderr)
+            return 1
+
+        strip_legacy_default_mss(cfg_file)
+        migrated_v02 = migrate_compose_and_replay_on_update(deploy_dir, cfg_file, compose_file)
+        orig_env_text = env_file.read_text(encoding="utf-8", errors="ignore")
+        env_file.write_text(set_env_image(orig_env_text, target_image), encoding="utf-8")
+
+        base = compose_cmd(deploy_dir, project)
+        if migrated_v02:
+            copy_legacy_replay_bin_to_replay_volume(base)
+        up_proc = run(base + ["up", "-d", "--no-build", "--force-recreate", compose_service(base)], check=False)
+        if up_proc.returncode != 0:
+            detail = (up_proc.stderr or up_proc.stdout or "").strip()
+            print(err_text(f"Не удалось запустить новый контейнер ({target_version}): {detail}"), file=sys.stderr)
             print(warn_text("Автоматический возврат предыдущей рабочей версии..."), file=sys.stderr)
             perform_rollback(deploy_dir, auto_from_failed_update=True, verify_e2e=True, probe_image_hint=target_image)
             return 1
-        print(ok_text(f"Сквозная проверка Telegram пройдена ({e2e_detail})."))
 
-    print(ok_text(f"Обновление завершено: работает версия {target_version} (контейнер исправен)."))
-    return 0
+        try:
+            wait_healthy(base)
+        except TimeoutError:
+            print(err_text(f"Новый контейнер ({target_version}) не перешёл в статус healthy за 45 секунд."), file=sys.stderr)
+            print_failed_container_logs(base)
+            print(warn_text("Автоматический возврат предыдущей рабочей версии..."), file=sys.stderr)
+            perform_rollback(deploy_dir, auto_from_failed_update=True, verify_e2e=True, probe_image_hint=target_image)
+            return 1
+
+        if os.environ.get("MTEVIL_SKIP_E2E_PROBE") != "1":
+            print("Сквозная проверка прохождения запроса к Telegram через обновлённый прокси...")
+            e2e_ok, e2e_detail = verify_telegram_e2e(base, attempts=3, delay_s=2.0, fallback_probe_image=target_image)
+            if not e2e_ok:
+                print(
+                    err_text(f"Сквозная проверка Telegram не прошла 3 раза подряд ({target_version}): {e2e_detail}"),
+                    file=sys.stderr,
+                )
+                print(warn_text("Автоматический возврат предыдущей рабочей версии..."), file=sys.stderr)
+                perform_rollback(deploy_dir, auto_from_failed_update=True, verify_e2e=True, probe_image_hint=target_image)
+                return 1
+            print(ok_text(f"Сквозная проверка Telegram пройдена ({e2e_detail})."))
+
+        print(ok_text(f"Обновление завершено: работает версия {target_version} (контейнер исправен)."))
+        return 0
+
+    if drain is None:
+        return activate()
+    live = compose_cmd(deploy_dir, project)
+    return update_after_drain(live, compose_service(live), drain, activate)
 
 
 def format_bytes_ru(num_bytes: int | float | None) -> str:
@@ -6315,6 +6369,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Use Docker host networking (for Linux hosts with policy-routed mesh/VPN egress)",
     )
+    parser.add_argument("--drain", type=int, help="Seconds to wait for active egress relays before update")
     parser.add_argument("--version", type=str, default=None, help="Target release version override for update")
     parser.add_argument("--prerelease", action="store_true", help="Allow selecting alpha/beta/rc prereleases in update")
     parser.add_argument("--reexec", action="store_true", help=argparse.SUPPRESS)
@@ -6339,6 +6394,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Trusted source CIDR(s) allowed to send PROXY protocol v2 headers (comma-separated or repeatable)",
     )
     args = parser.parse_args(argv)
+    if args.drain is not None and args.command != "update":
+        parser.error("--drain используется только с update")
     if args.compare:
         if args.command != "doctor" or args.media is not None or args.all_dcs:
             parser.error("--compare используется отдельно от --media и --all-dcs в команде doctor")
@@ -6366,6 +6423,7 @@ def main(argv: list[str] | None = None) -> int:
                 deploy_dir,
                 target_version_override=args.version,
                 reexec=args.reexec,
+                drain=args.drain,
                 allow_prerelease=args.prerelease,
                 proxy_protocol_allow_from=cli_pp_allow_from,
             )

@@ -30,6 +30,7 @@ mod telemetry;
 use serde_json::json;
 
 mod access;
+mod admission;
 mod alerts;
 #[cfg(test)]
 mod alloc_profile;

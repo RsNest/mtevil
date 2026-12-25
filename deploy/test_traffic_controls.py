@@ -70,3 +70,32 @@ class TrafficControls(unittest.TestCase):
         cfg = json.loads(self.path.read_text())
         self.assertNotIn("egress_mptcp", cfg)
         self.assertEqual(cfg["flow_mbps"], 90)
+
+    def test_drain_waits_for_confirmed_cutoff(self):
+        import time
+        now = int(time.time() * 1000)
+        first = dict(role="egress", started_unix_ms=42, ts_unix_ms=now-20,
+                     draining=False, active_relays=0)
+        for last, expected in [(dict(draining=True, active_relays=0), 0),
+                               (dict(started_unix_ms=43), 1), (dict(ts_unix_ms=1), 1)]:
+            data = [first, dict(first, draining=True, active_relays=1), dict(first, **last)]
+            if expected == 0:
+                data[-1]["ts_unix_ms"] = now
+            apply = Mock(return_value=0)
+            run = Mock(return_value=Mock(returncode=0))
+            with patch.object(setup, "run", run), patch.object(setup.time, "sleep"), patch.object(
+                    setup, "read_container_runtime_stats", side_effect=data):
+                self.assertEqual(setup.update_after_drain(["compose"], "proxy", 5, apply), expected)
+                self.assertEqual(apply.call_count, int(expected == 0))
+                self.assertEqual(run.call_args.args[0][-2:], ["/bin/rmdir", "/var/lib/mtevil-replay/drain-42"])
+
+    def test_drain_timeout_never_recreates(self):
+        import time
+        stats = dict(role="egress", started_unix_ms=4, ts_unix_ms=int(time.time()*1000),
+                     draining=False, active_relays=8)
+        apply = Mock()
+        with patch.object(setup, "run", return_value=Mock(returncode=0)), patch.object(
+                setup, "read_container_runtime_stats", return_value=stats), patch.object(
+                setup.time, "monotonic", side_effect=[1, 7]):
+            self.assertEqual(setup.update_after_drain([], "proxy", 5, apply), 1)
+        apply.assert_not_called()
