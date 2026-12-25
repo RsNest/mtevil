@@ -37,6 +37,11 @@ class ScopeTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(select([path]), set())
 
+    def test_pr_summary_runs_only_mandatory_python_checks(self):
+        paths = [".github/announce_pr.py", "scripts/test_community.py"]
+        self.assertEqual(select(paths), set())
+        self.assertEqual(select(paths + ["deploy/install.sh"]), FULL_DEPLOY)
+
     def test_rust_crate_categories(self):
         for path, expected in {
             "crates/data-plane/src/main.rs": SENSITIVE_DEPLOY,

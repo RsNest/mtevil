@@ -40,6 +40,18 @@ class CommunityTests(unittest.TestCase):
         self.assertLess(len(self.message("- " + "copy " * 12000)["text"]), 1000)
         self.assertEqual(pr.changes("## Проверки\n- cargo test"), [])
 
+    def test_prose(self):
+        self.assertEqual(pr.changes("## Что изменилось\nУскорили запуск.\n## Тесты\n- private"), ["Ускорили запуск."])
+
+    def test_pin_diagnostic(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+
+        error = HTTPError("url", 400, "", {}, BytesIO(b'{"description":"No rights: dummy"}'))
+        with patch.object(release, "urlopen", side_effect=error):
+            self.assertEqual(release.pin_telegram_message("dummy", "group", "53"),
+                             (False, "Telegram HTTP 400 (No rights: [redacted])"))
+
     def test_telegram_delivery(self):
         with patch.object(release, "urlopen") as post:
             reply = post.return_value.__enter__.return_value

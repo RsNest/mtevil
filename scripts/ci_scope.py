@@ -49,6 +49,9 @@ def _full_ci() -> set[str]:
 def select(paths) -> set[str]:
     jobs: set[str] = set()
     for path in paths:
+        # These run in the mandatory Python checks on every push/PR.
+        if path in {".github/announce_pr.py", "scripts/test_community.py"}:
+            continue
         if path in RELEASE_PATHS or path.startswith(".github/workflows/"):
             return _full_ci()
         if path.startswith(("docs/", ".github/ISSUE_TEMPLATE/")) or path in DOC_PATHS:
