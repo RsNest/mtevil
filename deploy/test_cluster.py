@@ -14,10 +14,10 @@ class Cluster(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         (self.root / "config.json").write_text(json.dumps({
-            "role": "edge", "egress_upstreams": ["127.0.0.1:1234", "127.0.0.1:2345"]}))
+            "role": "edge", "egress_upstreams": ["127.0.0.1:1234", "127.0.0.2:2345"]}))
         self.inventory = self.root / "cluster.json"
         self.hosts = ["eu1", "eu2"]
-        self.reports = {h: dict(version="v0.6.0", instance=str(i)*24, active=i, draining=False)
+        self.reports = {h: dict(version="v0.6.0", instance=str(i)*24, address=f"127.0.0.{i+1}", active=i, draining=False)
                         for i, h in enumerate(self.hosts)}
         self.updates = []
 

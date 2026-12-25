@@ -264,6 +264,14 @@ pub(crate) async fn monitor_edge_egress(state: Arc<State>, period: Duration) {
                 // Alerts reflect the tested route. Only a transport failure
                 // should open the breaker for unrelated DCs on this node.
                 available[idx] = outcome == BackgroundProbeOutcome::PositiveAck;
+                if available[idx] && state.strategy() == EgressStrategy::Smart {
+                    state
+                        .counters
+                        .routes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .recovered(probe_dc, idx);
+                }
                 EgressHealth::apply_background_probe(
                     &state.egress_health,
                     idx,
@@ -282,10 +290,8 @@ pub(crate) async fn monitor_edge_egress(state: Arc<State>, period: Duration) {
         };
         let route = match available.iter().position(|ok| *ok) {
             None => EdgeRouteState::AllDown,
-            Some(0) if state.egress_strategy == EgressStrategy::Ordered => {
-                EdgeRouteState::PrimaryOk
-            }
-            Some(idx) if state.egress_strategy == EgressStrategy::Ordered => {
+            Some(0) if state.strategy() == EgressStrategy::Ordered => EdgeRouteState::PrimaryOk,
+            Some(idx) if state.strategy() == EgressStrategy::Ordered => {
                 EdgeRouteState::FailoverBackup(idx)
             }
             Some(_) => {
@@ -306,7 +312,7 @@ pub(crate) async fn monitor_edge_egress(state: Arc<State>, period: Duration) {
                 route,
                 &state.egress_upstreams,
                 "background_egress_probe_dc2".to_string(),
-                state.egress_strategy,
+                state.strategy(),
                 None,
             ) {
                 emit_edge_route_alert(&state, event);

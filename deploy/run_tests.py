@@ -43,6 +43,7 @@ SUITE_TESTS = {
         "test_setup.SetupValidationTests.test_linux_real_wss_egress_and_shared443_e2e",
     ),
     "upgrade": (
+        "test_setup.SetupValidationTests.test_linux_real_v060_traffic_upgrade",
         "test_setup.SetupValidationTests.test_linux_real_v040_to_head_update_matrix_and_rollback",
         "test_setup.SetupValidationTests.test_linux_real_v041_to_head_direct_split_and_rollback",
         "test_setup.SetupValidationTests.test_linux_real_two_image_rollback_restores_image_id_and_telegram",

@@ -29,7 +29,11 @@ pub(crate) fn spawn_users_reloader(
             }
             let current_secrets = state.current_access().secrets.clone();
             let load_cfg = cfg.clone();
+            let live = state.clone();
             let loaded = tokio::task::spawn_blocking(move || {
+                if live.load_traffic(&load_cfg).is_err() {
+                    live.record_reload_failure("traffic_policy");
+                }
                 State::load_access_candidate(&load_cfg, current_secrets)
             })
             .await;

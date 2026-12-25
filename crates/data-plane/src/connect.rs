@@ -848,12 +848,12 @@ pub(crate) async fn dial_egress_candidate(
     let record_ack = || {
         let elapsed = t0.elapsed();
         EgressHealth::record_ack_latency(&state.egress_health, idx, elapsed);
-        if state.egress_strategy == EgressStrategy::Smart {
+        if state.strategy() == EgressStrategy::Smart {
             state
-                .egress_health
+                .counters
+                .routes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .routes
                 .observe(dc_id, is_mtv4, idx, elapsed);
         }
     };
@@ -992,7 +992,7 @@ pub(crate) async fn dial_egress_candidate(
         }
     });
 
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         res = attempt => match res {
             Ok(inner) => inner,
@@ -1009,7 +1009,21 @@ pub(crate) async fn dial_egress_candidate(
             }
         },
         () = &mut node_down => Err(EgressAttemptErr::SignaledDown(anyhow::anyhow!("egress_node_signaled_down"))),
+    };
+    if state.strategy() != EgressStrategy::Smart {
+        return result;
     }
+    let routes = &state.counters.routes;
+    routes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .outcome(dc_id, is_mtv4, idx, result.is_ok());
+    result.map(|stream| {
+        UpstreamStream::Measured(
+            Box::new(stream),
+            crate::smart::Transfer::new(routes.clone(), dc_id, is_mtv4, idx),
+        )
+    })
 }
 
 pub(crate) fn finalize_egress_success(
@@ -1065,7 +1079,7 @@ pub(crate) fn finalize_egress_success(
         next_state,
         &state.egress_upstreams,
         reason,
-        state.egress_strategy,
+        state.strategy(),
         active_override,
     ) {
         emit_edge_route_alert(state, ev);
@@ -1181,7 +1195,7 @@ async fn connect_egress_with_mode(
         EgressDialMode::FramedMe { .. } => "egress_me",
     };
     let count = state.egress_upstreams.len();
-    let start = match state.egress_strategy {
+    let start = match state.strategy() {
         EgressStrategy::Ordered | EgressStrategy::Smart => 0,
         EgressStrategy::RoundRobin => state.egress_rr.fetch_add(1, Relaxed),
     };
@@ -1190,12 +1204,12 @@ async fn connect_egress_with_mode(
         .min(Duration::from_secs(2));
     let dc_abs = dc_id.abs();
     let dc_key = dc_id;
-    let ranking = (state.egress_strategy == EgressStrategy::Smart).then(|| {
+    let ranking = (state.strategy() == EgressStrategy::Smart).then(|| {
         state
-            .egress_health
+            .counters
+            .routes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .routes
             .order(
                 dc_id,
                 matches!(mode, EgressDialMode::FramedMe { .. }),
@@ -1207,7 +1221,7 @@ async fn connect_egress_with_mode(
             .as_ref()
             .map_or_else(|| start.wrapping_add(offset) % count, |r| r[offset])
     };
-    let ordered = state.egress_strategy == EgressStrategy::Ordered;
+    let ordered = state.strategy() == EgressStrategy::Ordered;
     timeout(state.handshake, async {
         let mut last_err: Option<anyhow::Error> = None;
         let mut attempted_any = false;
@@ -1217,7 +1231,7 @@ async fn connect_egress_with_mode(
         while offset < count {
             let idx = candidate(offset);
             offset += 1;
-            if is_mtv4 && is_mtv4_in_cooldown(state, idx, Instant::now()) {
+            if state.paused(idx) || is_mtv4 && is_mtv4_in_cooldown(state, idx, Instant::now()) {
                 continue;
             }
             let Some(claim) =
@@ -1262,7 +1276,9 @@ async fn connect_egress_with_mode(
                 while offset < count {
                     let cand_idx = candidate(offset);
                     offset += 1;
-                    if is_mtv4 && is_mtv4_in_cooldown(state, cand_idx, Instant::now()) {
+                    if state.paused(cand_idx)
+                        || is_mtv4 && is_mtv4_in_cooldown(state, cand_idx, Instant::now())
+                    {
                         continue;
                     }
                     if let Some(c2) = EgressHealth::try_claim(
@@ -1422,7 +1438,9 @@ async fn connect_egress_with_mode(
             notified.as_mut().enable();
 
             if let Some((idx, claim)) =
-                EgressHealth::try_claim_forced_soonest(&state.egress_health, count, dc_key)
+                EgressHealth::claim_available(&state.egress_health, count, dc_key, |idx| {
+                    !state.paused(idx)
+                })
             {
                 let _notify_guard = NotifyOnDrop(&state.egress_probe_notify);
                 let forced_per_try =
@@ -1458,6 +1476,9 @@ async fn connect_egress_with_mode(
 
                     for offset in 0..count {
                         let idx = if ordered { offset } else { candidate(offset) };
+                        if state.paused(idx) {
+                            continue;
+                        }
                         let Some(claim) = EgressHealth::try_claim(
                             &state.egress_health,
                             idx,
@@ -1502,7 +1523,7 @@ async fn connect_egress_with_mode(
             EdgeRouteState::AllDown,
             &state.egress_upstreams,
             format!("{err:#}"),
-            state.egress_strategy,
+            state.strategy(),
             None,
         ) {
             emit_edge_route_alert(state, ev);

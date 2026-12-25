@@ -390,6 +390,32 @@ struct State {
 }
 
 impl State {
+    fn strategy(&self) -> EgressStrategy {
+        self.counters
+            .flow
+            .as_ref()
+            .and_then(|f| f.strategy())
+            .unwrap_or(self.egress_strategy)
+    }
+    fn paused(&self, i: usize) -> bool {
+        self.counters.flow.as_ref().is_some_and(|f| f.paused(i))
+    }
+    fn live_diagnostics(&self) -> bool {
+        self.counters
+            .flow
+            .as_ref()
+            .and_then(|f| f.diagnostics())
+            .unwrap_or(self.diagnostics)
+    }
+    fn load_traffic(&self, cfg: &Config) -> anyhow::Result<()> {
+        if let Some(dir) = cfg.users_file.as_deref().and_then(|p| p.parent()) {
+            if let Some(flow) = &self.counters.flow {
+                flow.reload(dir, self.egress_upstreams.len())?;
+            }
+        }
+        Ok(())
+    }
+
     fn is_trusted_proxy_peer(&self, ip: IpAddr) -> bool {
         config::is_canonical_loopback(ip)
             || self
@@ -1015,6 +1041,13 @@ async fn async_main() -> Result<()> {
     let proxy_protocol_allow_from = config.parsed_proxy_protocol_allow_from()?;
     let egress_count = config.egress_upstreams.len();
     let counters = Arc::new(telemetry::Counters::with_flow(config.flow_mbps));
+    if let Some(dir) = config.users_file.as_deref().and_then(|p| p.parent()) {
+        if let Some(flow) = &counters.flow {
+            if flow.reload(dir, egress_count).is_err() {
+                eprintln!("Ignoring invalid traffic policy");
+            }
+        }
+    }
     counters.ensure_started();
     let alerts_file = std::env::var_os("MTEVIL_ALERTS_FILE")
         .map(PathBuf::from)

@@ -4645,6 +4645,10 @@ class SetupValidationTests(unittest.TestCase):
     def test_linux_real_v041_to_head_direct_split_and_rollback(self):
         self._run_update_matrix("v0.4.1")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux Docker host")
+    def test_linux_real_v060_traffic_upgrade(self):
+        self._run_update_matrix("v0.6.0")
+
     def _run_update_matrix(self, base_tag: str):
         import hashlib
         import http.server
@@ -4669,7 +4673,7 @@ class SetupValidationTests(unittest.TestCase):
         base_setup_bytes = subprocess.check_output(["git", "show", f"{base_tag}:deploy/setup.py"], cwd=str(repo_root))
         base_ctl_bytes = subprocess.check_output(["git", "show", f"{base_tag}:deploy/mtevilctl"], cwd=str(repo_root))
 
-        if base_tag == "v0.4.1":
+        if base_tag in ("v0.4.1", "v0.6.0"):
             expected = subprocess.check_output(["git", "rev-parse", base_tag + "^{commit}"], cwd=repo_root, text=True).strip()
             revision = setup.run(["docker", "image", "inspect", "--format", '{{index .Config.Labels "org.opencontainers.image.revision"}}', base_img]).stdout.strip()
             self.assertEqual(revision, expected, "base image revision differs from release tag")
@@ -4683,10 +4687,10 @@ class SetupValidationTests(unittest.TestCase):
             f"{hashlib.sha256(head_ctl_bytes).hexdigest()}  mtevilctl\n"
         ).encode("utf-8")
         assets_map = {
-            "/download/v0.4.2/install.sh": head_inst_bytes,
-            "/download/v0.4.2/setup.py": head_setup_bytes,
-            "/download/v0.4.2/mtevilctl": head_ctl_bytes,
-            "/download/v0.4.2/SHA256SUMS": sha_lines,
+            "/download/v0.7.0/install.sh": head_inst_bytes,
+            "/download/v0.7.0/setup.py": head_setup_bytes,
+            "/download/v0.7.0/mtevilctl": head_ctl_bytes,
+            "/download/v0.7.0/SHA256SUMS": sha_lines,
         }
         class _RelHandler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
@@ -4712,10 +4716,10 @@ class SetupValidationTests(unittest.TestCase):
 
         rel_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RelHandler)
         rel_port = rel_srv.server_address[1]
-        dl_base = f"http://{rel_srv.server_address[0]}:{rel_port}/download/v0.4.2"
+        dl_base = f"http://{rel_srv.server_address[0]}:{rel_port}/download/v0.7.0"
         releases_payload = setup.json.dumps([
             {
-                "tag_name": "v0.4.2",
+                "tag_name": "v0.7.0",
                 "draft": False,
                 "prerelease": False,
                 "assets": [
@@ -4791,6 +4795,8 @@ class SetupValidationTests(unittest.TestCase):
                 + extra_env
             )
             (d / ".env").write_text(env_body, encoding="utf-8")
+            if base_tag == "v0.6.0" and role in ("direct", "edge"):
+                cfg_dict["users_file"] = "/var/lib/mtevil/users.json"
             (d / "config.json").write_text(setup.json.dumps(cfg_dict, indent=2) + "\n", encoding="utf-8")
             base = setup.compose_cmd(d, proj)
             active_bases.append(base)
@@ -4888,6 +4894,14 @@ class SetupValidationTests(unittest.TestCase):
                 self.assertEqual(r_up.returncode, 0, msg="controller step failed: r_up")
                 self.assertEqual(setup.inspect_current_deployment(d_dir, proj_dir, head_img)[0], head_id)
                 probe(base_dir, "direct", "HEAD")
+                if base_tag == "v0.6.0":
+                    cid = setup.run(base_dir + ["ps", "-q", setup.compose_service(base_dir)]).stdout.strip()
+                    self.assertTrue(cid)
+                    for args in [("flow", "auto", "90"), ("flow", "off")]:
+                        changed = run_ctl(d_dir, *args)
+                        self.assertEqual(changed.returncode, 0, changed.stderr)
+                        self.assertEqual(setup.run(base_dir + ["ps", "-q", setup.compose_service(base_dir)]).stdout.strip(), cid)
+                    probe(base_dir, "direct", "after live policy")
                 r_rb = run_ctl(d_dir, "rollback")
                 self.assertEqual(r_rb.returncode, 0, msg="controller step failed: r_rb")
                 self.assertEqual(setup.inspect_current_deployment(d_dir, proj_dir, base_img)[0], base_id)
@@ -4955,7 +4969,7 @@ class SetupValidationTests(unittest.TestCase):
                 probe(base_ed, "split", "rollback")
                 print(f"UPDATE_MATRIX_RESULT | split (edge->egress) | {base_tag}=PASS | update=PASS | rollback=PASS", flush=True)
 
-                if base_tag == "v0.4.1":
+                if base_tag in ("v0.4.1", "v0.6.0"):
                     return  # Remaining cases exercise the v0.4.0 proxy protocol migration.
 
                 # --- 3. SHARED-443 LOOPBACK (base -> HEAD -> rollback) ---

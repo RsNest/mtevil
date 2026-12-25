@@ -52,6 +52,12 @@ python3 deploy/setup.py
 
 Если ваш домен обслуживается `Caddy` или `nginx` на порту `443` (либо порт `443` свободен и вы запускаете автономный режим `mtevilctl setup --webproxy --managed-caddy`), мастер поддерживает режим **`webproxy`** (`mtevilctl setup --webproxy` или пункт **4**): рядом с `mtevil` поднимается sidecar-контейнер `telegramdesktop/tproxy-server`, а поддерживающие протокол клиенты Telegram подключаются по ссылкам `https://t.me/webproxy?...` / `tg://webproxy?...` через встроенный браузерный движок (настоящий `TLS 1.3`, `HTTP/2` и `WebSocket`) с маршрутизацией потока в `mtevil` (`direct`, `edge → egress` или `ME`). Для одиночных зарубежных VPS также доступен профиль `--cdn` (за Cloudflare), а для деления порта `:443` с `Xray` / `nginx stream` — режим `mtevilctl setup --shared-443` (пункт **5**). Инструкция и ограничения — в [deploy/README.md](deploy/README.md#режим-webproxy-telegram-web-proxy-через-tproxy-server-за-caddynginx), [ADR-004](docs/adr/004-webproxy-and-live-sessions.md) и [ADR-005](docs/adr/005-wss-egress-and-turnkey-443.md).
 
+## Как распределить канал между пользователями
+
+Когда несколько человек одновременно скачивают файлы, включите Flow и выдайте каждому свою ссылку. На сервере с отдачей 100 Мбит/с начните с `mtevilctl flow auto 90`. Пользователь с двадцатью загрузками получит ту же долю очереди, что и пользователь с одной загрузкой при равных весах и постоянном спросе. Посмотрите результат через `mtevilctl watch`. Для отмены выполните `mtevilctl flow off`.
+
+[Как работает Flow, что измеряет Smart и какие настройки можно менять без перезапуска](deploy/README.md#распределение-трафика-с-версии-070)
+
 ## Как обновиться и управлять прокси
 
 В каталог установки (`~/mtevil/mtevilctl`, а также в `~/.local/bin/mtevilctl` или `/usr/local/bin/mtevilctl`) устанавливается утилита `mtevilctl`. Обновление запускается вручную; сам выход нового релиза не перезапускает работающие VPS. При замене контейнера активные звонки и загрузки могут прерваться.
@@ -65,6 +71,11 @@ mtevilctl users add phone        # Добавить пользователя и 
 mtevilctl check                  # Проверить прокси (doctor)
 mtevilctl watch                  # Смотреть скорость (traffic --live)
 mtevilctl flow                   # Посмотреть общий лимит отдачи (direct и edge)
+mtevilctl history                # Нагрузка по минутам за последний час
+mtevilctl users weight phone 2   # Двойной вес пользователя phone при включённом Flow
+mtevilctl schedule 04:30         # Ждать минуту простоя в получасовом окне (direct или edge)
+mtevilctl routes strategy smart  # Оценивать качество выходов на edge
+mtevilctl routes quality         # Посмотреть свежие оценки по DC
 mtevilctl routes                 # Выходные узлы (egress list)
 mtevilctl status                 # Текущая версия, роль, SNI, состояние контейнера, время работы и версия для отката
 mtevilctl link                   # Показать текущую ссылку для подключения (--sni <домен>, --user <имя>, --all)

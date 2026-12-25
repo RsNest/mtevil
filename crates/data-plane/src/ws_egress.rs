@@ -726,6 +726,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
 }
 
 pub(crate) enum UpstreamStream {
+    Measured(Box<UpstreamStream>, crate::smart::Transfer),
     Tcp(TcpStream),
     Ws(Box<WsStream<MaybeTlsStream>>),
 }
@@ -735,6 +736,7 @@ impl UpstreamStream {
         match self {
             Self::Tcp(tcp) => tcp,
             Self::Ws(ws) => ws.inner_ref().tcp_ref(),
+            Self::Measured(s, _) => s.tcp_ref(),
         }
     }
 }
@@ -748,6 +750,16 @@ impl AsyncRead for UpstreamStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
             Self::Ws(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::Measured(s, m) => {
+                let before = buf.filled().len();
+                let result = Pin::new(s.as_mut()).poll_read(cx, buf);
+                if result.is_pending() {
+                    m.wait();
+                } else {
+                    m.received(buf.filled().len() - before);
+                }
+                result
+            }
         }
     }
 }
@@ -761,6 +773,13 @@ impl AsyncWrite for UpstreamStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
             Self::Ws(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            Self::Measured(s, m) => {
+                let r = Pin::new(s.as_mut()).poll_write(cx, buf);
+                if matches!(r,Poll::Ready(Ok(n)) if n>0) {
+                    m.sent();
+                }
+                r
+            }
         }
     }
 
@@ -768,6 +787,7 @@ impl AsyncWrite for UpstreamStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_flush(cx),
             Self::Ws(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Self::Measured(s, _) => Pin::new(s.as_mut()).poll_flush(cx),
         }
     }
 
@@ -775,6 +795,7 @@ impl AsyncWrite for UpstreamStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
             Self::Ws(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Self::Measured(s, _) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
     }
 }

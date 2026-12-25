@@ -79,6 +79,7 @@ pub struct ClientHelloIncompleteSample {
 
 #[derive(Default)]
 pub struct Counters {
+    pub(crate) routes: crate::smart::Shared,
     pub(crate) admission: crate::admission::Admission,
     pub(crate) flow: Option<crate::flow::Flow>,
     pub next: AtomicU64,
@@ -136,7 +137,7 @@ pub struct Counters {
 impl Counters {
     pub(crate) fn with_flow(mbps: u32) -> Self {
         Self {
-            flow: (mbps != 0).then(|| crate::flow::Flow::new(mbps)),
+            flow: Some(crate::flow::Flow::new(mbps)),
             ..Self::default()
         }
     }
@@ -301,7 +302,18 @@ impl Counters {
                 .unwrap_or(Value::Null),
             "me": me_json,
         });
+        snapshot["route_quality"] = self
+            .routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .report();
         if let Some(flow) = &self.flow {
+            flow.snapshot(
+                &mut snapshot,
+                now_unix_ms,
+                self.downstream_tx_bytes.load(Ordering::Relaxed),
+                self.downstream_rx_bytes.load(Ordering::Relaxed),
+            );
             snapshot["flow_mbps"] = Value::from(flow.mbps());
             snapshot["flow_waits"] = Value::from(flow.waits.load(Ordering::Relaxed));
         }

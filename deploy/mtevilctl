@@ -43,7 +43,9 @@ mtevilctl — управление прокси
   traffic          Показать объём трафика
   watch            Смотреть скорость в реальном времени (Ctrl+C для выхода)
   routes           Посмотреть выходные узлы
-  flow             Показать общий лимит отдачи
+  flow auto 90     Подстраивать отдачу в пределах 90 Мбит/с
+  history          Трафик за последний час
+  routes quality   Качество маршрутов Smart
 
 Обслуживание
   setup            Настроить прокси
@@ -72,7 +74,7 @@ show_help() {
   case "$topic" in
     "") overview; return ;;
     all) ;;
-    user|egress|cluster|multipath|flow|doctor|traffic|status|update|rollback|link|sni|adtag|tuning|setup) ;;
+    user|egress|cluster|multipath|history|diagnostics|schedule|flow|doctor|traffic|status|update|rollback|link|sni|adtag|tuning|setup) ;;
     *) echo "Нет такой команды. Список команд — mtevilctl help" >&2; return 2 ;;
   esac
   awk -v topic="$topic" '
@@ -103,7 +105,7 @@ show_help() {
   mtevilctl egress del <адр>  Удалить узел egress из списка (на узле edge)
   mtevilctl egress hedge <мс> Задать задержку хеджирования egress_hedge_ms в мс (например, 250; 0 — выкл)
   mtevilctl egress strategy <ordered|round-robin|smart>
-                              Выбор выхода для новых подключений (перезапуск)
+                              Выбор выхода для новых подключений
   mtevilctl egress check      Выполнить проверку check-egress всех настроенных узлов выхода
   mtevilctl cluster           Состояние выходов через SSH
   mtevilctl cluster join eu1  Добавить SSH-узел в локальный список
@@ -113,8 +115,16 @@ show_help() {
   mtevilctl multipath on      Включить для TCP между узлами (перезапуск)
   mtevilctl multipath off     Вернуть стандартный TCP (перезапуск)
   mtevilctl flow              Показать общий лимит отдачи клиентам
-  mtevilctl flow 90           Ограничить отдачу до 90 Мбит/с (перезапуск)
-  mtevilctl flow off          Убрать лимит (перезапуск)
+  mtevilctl flow auto [90]    Подстраивать скорость до заданного предела
+  mtevilctl user weight bob 2 Дать пользователю двойной вес в очереди Flow
+  mtevilctl history           История отдачи и загрузки по минутам
+  mtevilctl diagnostics on    Включить подробные замеры для новых сеансов (off выключает)
+  mtevilctl schedule 04:30    Дождаться минуты простоя в получасовом окне
+  mtevilctl egress quality    Оценки Smart по выходам и DC
+  mtevilctl egress pause 2    Приостановить новые подключения через выход 2
+  mtevilctl egress resume 2   Снова использовать выход 2
+  mtevilctl flow 90           Ограничить отдачу до 90 Мбит/с
+  mtevilctl flow off          Убрать лимит
   mtevilctl tuning            [experimental] Показать или настроить параметры TCP MSS (--handshake-mss <88..1460|off>, --bulk-mss <88..1460|off>)
   mtevilctl setup             Запустить интерактивный мастер перенастройки (--self-steal, --webproxy [--managed-caddy|--cdn experimental], --shared-443; псевдоним: reconfigure)
   mtevilctl update            Обновить контейнер до свежего стабильного релиза (--proxy-protocol-allow-from <CIDR>)
@@ -142,7 +152,7 @@ original="$1"
 shift
 CMD="$(canonical "$original")"
 case "$CMD" in
-  status|doctor|update|rollback|traffic|link|sni|user|adtag|egress|cluster|multipath|flow|tuning|setup)
+  status|doctor|update|rollback|traffic|link|sni|user|adtag|egress|cluster|multipath|history|diagnostics|schedule|flow|tuning|setup)
     for arg in "$@"; do
       if [[ "$arg" == "-h" || "$arg" == "--help" ]]; then
         show_help "$CMD"
