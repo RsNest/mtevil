@@ -37,6 +37,11 @@ class ScopeTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(select([path]), set())
 
+    def test_pr_summary_runs_only_mandatory_python_checks(self):
+        paths = [".github/announce_pr.py", "scripts/test_community.py"]
+        self.assertEqual(select(paths), set())
+        self.assertEqual(select(paths + ["deploy/install.sh"]), FULL_DEPLOY)
+
     def test_rust_crate_categories(self):
         for path, expected in {
             "crates/data-plane/src/main.rs": SENSITIVE_DEPLOY,
@@ -174,6 +179,14 @@ class ScopeTests(unittest.TestCase):
             select(["README.md", "crates/proto/src/wire.rs"]),
             CORE,
         )
+
+    def test_tag_always_builds_full_matrix_even_for_docs(self):
+        with patch.dict("os.environ", GITHUB_EVENT_NAME="push", GITHUB_REF_TYPE="tag", BASE_SHA="abc"):
+            with patch("ci_scope.subprocess.run") as diff:
+                selected = scope()
+                diff.assert_not_called()
+        self.assertEqual(selected, set(ALL))
+        self.assertEqual(deploy_matrix(selected), ["smoke", "integration", "upgrade"])
 
     def test_fallback(self):
         for event, base in (

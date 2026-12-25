@@ -7,6 +7,10 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    outputs:
+      image_id:
+        description: Docker image tested by the deploy matrix
+        value: ${{ jobs.docker.outputs.image_id }}
   schedule:
     - cron: "23 2 * * *"
 
@@ -36,7 +40,7 @@ jobs:
         with:
           fetch-depth: 0
       - run: python3 scripts/check_repo_hygiene.py
-      - run: python3 -m unittest discover -s scripts -p 'test_ci_scope.py'
+      - run: python3 -m unittest discover -s scripts -p 'test_*.py'
       - id: paths
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -117,9 +121,6 @@ jobs:
 
       - name: Run fuzz targets
         run: |
-          if ! command -v cargo-fuzz >/dev/null 2>&1; then
-            cargo install cargo-fuzz --locked
-          fi
           # Compile once before parallel runs to avoid contention on Cargo's build lock.
           cargo +nightly fuzz build --target x86_64-unknown-linux-gnu
           targets=$(cargo +nightly fuzz list)
@@ -128,6 +129,8 @@ jobs:
           echo "$targets"
           # Each target owns its corpus. Propagate any failed worker via xargs.
           # 6 parallel workers keep 11 targets within two 60s waves on a 4-vCPU runner.
+          # The child shell expands $1 for each target.
+          # shellcheck disable=SC2016
           printf '%s\n' "$targets" | xargs -P 6 -n 1 bash -c '
             echo "=== Fuzzing $1 (60s) ==="
             exec cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$1" -- -max_total_time=60
@@ -137,6 +140,8 @@ jobs:
     needs: scope
     if: needs.scope.outputs.docker == 'true'
     name: Docker build & smoke runner
+    outputs:
+      image_id: ${{ steps.image.outputs.id }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -150,10 +155,17 @@ jobs:
         with:
           context: .
           tags: mtevil:ci
+          build-args: |
+            MTEVIL_VERSION=${{ github.ref_type == 'tag' && github.ref_name || '0.1.0-dev' }}
+            MTEVIL_REVISION=${{ github.sha }}
           push: false
           load: true
           cache-from: type=gha
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}
+
+      - name: Record local image ID
+        id: image
+        run: echo "id=$(docker image inspect --format '{{.Id}}' mtevil:ci)" >> "$GITHUB_OUTPUT"
 
       - name: Save image for parallel deploy suites
         if: needs.scope.outputs.deploy_matrix != '[]'
@@ -166,7 +178,8 @@ jobs:
           name: mtevil-image
           path: /tmp/mtevil-image.tar.gz
           compression-level: 0
-          retention-days: 1
+          retention-days: 3
+          overwrite: true
           if-no-files-found: error
 
       - name: Run selected deploy smoke suite (inline smoke-only scope)
@@ -198,7 +211,11 @@ jobs:
           path: /tmp/mtevil-image
 
       - name: Load deploy image
-        run: gunzip -c /tmp/mtevil-image/mtevil-image.tar.gz | docker load
+        env:
+          EXPECTED_ID: ${{ needs.docker.outputs.image_id }}
+        run: |
+          docker load -i /tmp/mtevil-image/mtevil-image.tar.gz
+          test "$(docker image inspect --format '{{.Id}}' mtevil:ci)" = "$EXPECTED_ID"
 
       - name: Run deploy suite ${{ matrix.suite }}
         env:
@@ -253,7 +270,7 @@ jobs:
               got = jobs[job]["result"]
               if got != wanted:
                   raise SystemExit(f"{job}: selected={selected} expected={wanted} got={got}")
-          if deploy_selected:
+          if deploy_selected or outs["deploy_upgrade"] == "true" or outs["deploy_integration"] == "true":
               expected_suites = {s for s in ("smoke", "integration", "upgrade") if outs[f"deploy_{s}"] == "true"}
               if set(matrix) != expected_suites:
                   raise SystemExit(f"deploy matrix mismatch: matrix={matrix} expected={sorted(expected_suites)}")

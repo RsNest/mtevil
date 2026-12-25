@@ -1,0 +1,29 @@
+name: Community PR
+on:
+  pull_request_target:
+    types: [opened]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    if: github.repository == 'RsNest/mtevil' && !github.event.repository.private && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      # Only the trusted base script. Never check out, build or execute PR code.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/announce_pr.py
+            .github/announce_release.py
+          sparse-checkout-cone-mode: false
+      - name: Post summary to General
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID || '@mtevil_chat' }}
+        run: python3 .github/announce_pr.py

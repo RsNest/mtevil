@@ -125,7 +125,24 @@ def telegram_payload(chat, thread_id, text, release_url):
 
 
 def send_telegram(token, chat, thread_id, text, release_url):
-    payload = telegram_payload(chat, thread_id, text, release_url)
+    return send_payload(token, telegram_payload(chat, thread_id, text, release_url))
+
+
+def telegram_error(error, token):
+    # Telegram returns the same HTTP status for several unrelated failures.
+    status = f"Telegram HTTP {error.code}"
+    try:
+        data = json.loads(error.read(4096))
+    except (OSError, ValueError):
+        return status
+    description = data.get("description") if isinstance(data, dict) else None
+    if not isinstance(description, str):
+        return status
+    detail = " ".join(description.replace(token, "[redacted]").split())[:160]
+    return f"{status} ({detail})"
+
+
+def send_payload(token, payload):
     request = Request(
         f"https://api.telegram.org/bot{token}/sendMessage",
         data=json.dumps(payload).encode("utf-8"),
@@ -137,11 +154,14 @@ def send_telegram(token, chat, thread_id, text, release_url):
             result = json.load(response)
     except HTTPError as error:
         delivery = "rejected" if 400 <= error.code < 500 else "unknown"
-        return delivery, f"Telegram HTTP {error.code}"
+        return delivery, telegram_error(error, token)
     except (URLError, OSError, ValueError):
         return "unknown", "Telegram transport or response error"
     if isinstance(result, dict) and result.get("ok") is True:
-        return "sent", str(result["result"]["message_id"])
+        message = result.get("result")
+        if isinstance(message, dict) and type(message.get("message_id")) is int:
+            return "sent", str(message["message_id"])
+        return "unknown", "Missing Telegram message ID"
     if isinstance(result, dict) and result.get("ok") is False:
         return "rejected", f"Telegram API {result.get('error_code', 'error')}"
     return "unknown", "Unexpected Telegram response"
@@ -164,7 +184,7 @@ def pin_telegram_message(token, chat, message_id):
         with urlopen(request, timeout=20) as response:
             result = json.load(response)
     except HTTPError as error:
-        return False, f"Telegram HTTP {error.code}"
+        return False, telegram_error(error, token)
     except (URLError, OSError, ValueError):
         return False, "Telegram transport or response error"
     if isinstance(result, dict) and result.get("ok") is True:

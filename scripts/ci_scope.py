@@ -38,7 +38,7 @@ RELEASE_PATHS = frozenset({
     ".github/workflows/release.yml",
 })
 DOC_PATHS = frozenset({
-    "README.md", "deploy/README.md", "task.md", ".gitignore",
+    ".github/pull_request_template.md", "CONTRIBUTING.md", "README.md", "deploy/README.md", "task.md", ".gitignore",
 })
 
 
@@ -49,6 +49,9 @@ def _full_ci() -> set[str]:
 def select(paths) -> set[str]:
     jobs: set[str] = set()
     for path in paths:
+        # These run in the mandatory Python checks on every push/PR.
+        if path in {".github/announce_pr.py", "scripts/test_community.py"}:
+            continue
         if path in RELEASE_PATHS or path.startswith(".github/workflows/"):
             return _full_ci()
         if path.startswith(("docs/", ".github/ISSUE_TEMPLATE/")) or path in DOC_PATHS:
@@ -97,6 +100,9 @@ def deploy_matrix(selected) -> list[str]:
 
 def scope() -> set[str]:
     event = os.environ.get("GITHUB_EVENT_NAME")
+    # A reusable workflow sees its caller's push event, even for an existing tag.
+    if os.environ.get("GITHUB_REF_TYPE") == "tag":
+        return _full_ci()
     if event not in {"pull_request", "push"}:
         return _full_ci()
     # PR checkout is the synthetic merge commit. Compare against its base parent.
