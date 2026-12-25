@@ -64,6 +64,7 @@ mtevilctl users                  # Список пользователей (user
 mtevilctl users add phone        # Добавить пользователя и показать ссылку
 mtevilctl check                  # Проверить прокси (doctor)
 mtevilctl watch                  # Смотреть скорость (traffic --live)
+mtevilctl flow                   # Посмотреть общий лимит отдачи (direct и edge)
 mtevilctl routes                 # Выходные узлы (egress list)
 mtevilctl status                 # Текущая версия, роль, SNI, состояние контейнера, время работы и версия для отката
 mtevilctl link                   # Показать текущую ссылку для подключения (--sni <домен>, --user <имя>, --all)

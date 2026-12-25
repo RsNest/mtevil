@@ -78,6 +78,23 @@ def _save_legacy_config(cfg_file: Path, backup: Path, data: dict) -> None:
     replace_config(cfg_file, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode())
 
 
+def prepare_legacy_traffic(path: Path, version: str | None) -> None:
+    target = parse_semver_tag(version or "")
+    if not target or target[:2] >= (0, 6) or not path.is_file():
+        return
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        return
+    if "flow_mbps" not in data and data.get("egress_strategy") != "smart":
+        return
+    data.pop("flow_mbps", None)
+    if data.get("egress_strategy") == "smart":
+        data["egress_strategy"] = "ordered"
+    backup = path.with_name("config.json.pre-traffic-downgrade")
+    _save_legacy_config(path, backup, data)
+    print(f"Для {version} отключены новые настройки трафика. Копия сохранена в {backup.name}.")
+
+
 def strip_proxy_protocol_allow_from_for_legacy_version(
     cfg_file: Path, target_version: str | None
 ) -> tuple[bool, Path | None]:
@@ -2224,13 +2241,14 @@ def choose_egress_strategy(default_strategy: str = "ordered") -> str:
     print("\nСтратегия распределения новых подключений между узлами egress:")
     print("  1. ordered     — сначала основной egress; при сбое — резервные по порядку")
     print("  2. round-robin — равномерно по кругу между всеми egress")
-    default_strat = "2" if default_strategy == "round-robin" else "1"
-    mapping = {"1": "ordered", "ordered": "ordered", "2": "round-robin", "round-robin": "round-robin"}
+    print("  3. smart       — выбирать выход по времени подключения к каждому DC")
+    default_strat = {"smart": "3", "round-robin": "2"}.get(default_strategy, "1")
+    mapping = {"1": "ordered", "ordered": "ordered", "2": "round-robin", "round-robin": "round-robin", "smart": "smart", "3": "smart"}
     while True:
-        strat_choice = ask("Стратегия [1/2]", default_strat).lower()
+        strat_choice = ask("Стратегия [1/2/3]", default_strat).lower()
         if strat_choice in mapping:
             return mapping[strat_choice]
-        print("Некорректный выбор: введите 1 (ordered) или 2 (round-robin).")
+        print("Некорректный выбор: введите 1 (ordered), 2 (round-robin) или 3 (smart).")
 
 
 def format_status_command(deploy_dir: Path) -> str:
@@ -3332,6 +3350,7 @@ def perform_rollback(
         shutil.copyfile(deploy_dir / f"{name}.rollback", deploy_dir / name)
 
     try:
+        prepare_legacy_traffic(deploy_dir / "config.json", target_version)
         stripped, backup_path = strip_me_block_for_legacy_version(
             deploy_dir / "config.json", target_version
         )
@@ -3522,8 +3541,9 @@ def run_update_command(
     # checksum and syntax checks, immediately before handing off to them.
     original = None
     try:
-        if not version_supports_proxy_protocol_allow_from(target_version):
+        if cfg_file.is_file():
             original = cfg_file.read_bytes()
+        prepare_legacy_traffic(cfg_file, target_version)
         stripped_me, me_backup = strip_me_block_for_legacy_version(cfg_file, target_version)
         if stripped_me and me_backup is not None:
             print(
@@ -4566,6 +4586,8 @@ def run_status_command(deploy_dir: Path) -> int:
         else:
             print(f"  Порт и сеть:       {bind_val}:{port_val} ({net_mode_label})")
     if role in ("direct", "edge"):
+        if saved_cfg.get("flow_mbps"):
+            print(f"  Отдача клиентам:   до {saved_cfg['flow_mbps']} Мбит/с суммарно")
         cur_sni = str(saved_cfg.get("sni") or "").strip()
         if cur_sni:
             extra_snis = [s for s in read_allowed_snis_from_volume(base) if s != cur_sni.lower()]
@@ -4744,6 +4766,10 @@ def render_traffic_snapshot(
         ])
         return "\n".join(lines)
 
+    if valid_count(stats.get("flow_mbps")) and stats["flow_mbps"]:
+        lines.append(f"  Отдача клиентам:   до {stats['flow_mbps']} Мбит/с суммарно")
+        if valid_count(stats.get("flow_waits")):
+            lines.append(f"  Пауз при выдаче:   {stats['flow_waits']} по лимиту скорости")
     active = stats.get("active_sessions")
     completed = stats.get("completed_sessions")
     failed = stats.get("failed_sessions")
@@ -6004,8 +6030,8 @@ def run_egress_command(
         return 0
 
     if act == "strategy":
-        if target not in ("ordered", "round-robin"):
-            print(err_text("Укажите стратегию: mtevilctl egress strategy <ordered|round-robin>"), file=sys.stderr)
+        if target not in ("ordered", "round-robin", "smart"):
+            print(err_text("Укажите стратегию: mtevilctl egress strategy <ordered|round-robin|smart>"), file=sys.stderr)
             return 1
         new_cfg = copy.deepcopy(saved_cfg)
         new_cfg["egress_strategy"] = target
@@ -6038,11 +6064,58 @@ def run_egress_command(
 
     print(
         err_text(
-            f"Неизвестное действие '{action}'. Используйте: list, add <адрес>, del <адрес>, strategy <ordered|round-robin>, hedge <мс> или check."
+            f"Неизвестное действие '{action}'. Используйте: list, add <адрес>, del <адрес>, strategy <ordered|round-robin|smart>, hedge <мс> или check."
         ),
         file=sys.stderr,
     )
     return 1
+
+
+def run_flow_command(deploy_dir: Path, args: list[str]) -> int:
+    path = deploy_dir / "config.json"
+    if not path.is_file():
+        print(err_text(f"Нет конфигурации в {deploy_dir}."), file=sys.stderr)
+        return 1
+    try:
+        original = path.read_text(encoding="utf-8")
+        cfg = json.loads(original)
+        if not isinstance(cfg, dict):
+            raise ValueError
+    except (OSError, ValueError):
+        print(err_text("Не удалось прочитать config.json."), file=sys.stderr)
+        return 1
+    role = cfg.get("role", "direct")
+    if role == "egress":
+        print("Настройте отдачу на входном сервере (direct или edge).", file=sys.stderr)
+        return 1
+    if not args:
+        rate = cfg.get("flow_mbps", 0)
+        print(f"Общая отдача клиентам до {rate} Мбит/с." if rate else "Отдача клиентам без ограничения.")
+        return 0
+    if len(args) != 1 or (args[0] != "off" and not re.fullmatch(r"[1-9][0-9]{0,3}|10000", args[0])):
+        print("Используйте mtevilctl flow <1–10000 Мбит/с|off>.", file=sys.stderr)
+        return 2
+    rate = 0 if args[0] == "off" else int(args[0])
+    if cfg.get("flow_mbps", 0) == rate:
+        return run_flow_command(deploy_dir, [])
+    if not all((deploy_dir / name).is_file() for name in (".env", "compose.yaml")):
+        print(err_text(f"Существующая установка не найдена в {deploy_dir}."), file=sys.stderr)
+        return 1
+    if rate:
+        cfg["flow_mbps"] = rate
+    else:
+        cfg.pop("flow_mbps", None)
+    check_prerequisites()
+    saved = load_existing_defaults(deploy_dir)
+    project = str(saved.get("MTEVIL_PROJECT") or f"mtevil-{role}")
+    base = compose_cmd(deploy_dir, project)
+    print("Применение настроек пересоздаст запущенный контейнер.")
+    ok, msg = _apply_updated_config_safely(deploy_dir, base, compose_service(base), path, original, cfg)
+    if not ok:
+        print(err_text(msg), file=sys.stderr)
+        return 1
+    print(ok_text(msg))
+    return 0
 
 
 def run_tuning_command(
@@ -6150,6 +6223,7 @@ def main(argv: list[str] | None = None) -> int:
             "adtag",
             "egress",
             "tuning",
+            "flow",
         ),
         default="wizard",
         help="Action to perform: wizard (default), setup, status, doctor, update, rollback, traffic, link, sni, user, adtag, egress, tuning",
@@ -6262,7 +6336,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     repo_root = Path(__file__).resolve().parent.parent
-    if args.command in ("status", "doctor", "update", "rollback", "traffic", "traf", "link", "sni", "user", "adtag", "egress", "tuning"):
+    if args.command in ("status", "doctor", "update", "rollback", "traffic", "traf", "link", "sni", "user", "adtag", "egress", "tuning", "flow"):
         deploy_dir = (args.dir or default_deploy_dir(repo_root)).resolve()
         if args.command == "doctor":
             return run_doctor_command(deploy_dir, args.json, all_dcs=args.all_dcs, media=args.media)
@@ -6302,6 +6376,8 @@ def main(argv: list[str] | None = None) -> int:
             sub_action = args.extra[0] if len(args.extra) >= 1 else "list"
             sub_val = args.extra[1] if len(args.extra) >= 2 else None
             return run_egress_command(deploy_dir, sub_action, sub_val, force=args.force)
+        if args.command == "flow":
+            return run_flow_command(deploy_dir, args.extra)
         if args.command == "tuning":
             return run_tuning_command(
                 deploy_dir,
@@ -7053,7 +7129,7 @@ def main(argv: list[str] | None = None) -> int:
                 upstreams.append(
                     ask_validated("Резервный адрес egress (IP:port или wss://host/path)", validate_egress_upstream)
                 )
-            default_strat = "round-robin" if saved_cfg.get("egress_strategy") == "round-robin" else "ordered"
+            default_strat = str(saved_cfg.get("egress_strategy") or "ordered")
             strategy = choose_egress_strategy(default_strat)
             config_data = {
                 "role": "edge",
@@ -7191,6 +7267,8 @@ def main(argv: list[str] | None = None) -> int:
             f"MTEVIL_TPROXY_ADMIN={tproxy_admin_ep}\n"
             + (f"MTEVIL_TPROXY_IMAGE={tproxy_image_override}\n" if tproxy_image_override else "")
         )
+    if config_data.get("role") != "egress" and saved_cfg.get("flow_mbps"):
+        config_data["flow_mbps"] = saved_cfg["flow_mbps"]
     cfg_text = json.dumps(config_data, indent=2) + "\n"
 
     cand_base = compose_cmd(deploy_dir, project, "compose.candidate.yaml", ".env.candidate")
