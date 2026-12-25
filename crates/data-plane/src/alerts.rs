@@ -233,6 +233,7 @@ pub(crate) async fn monitor_edge_egress(state: Arc<State>, period: Duration) {
         for (idx, endpoint) in state.egress_upstreams.iter().cloned().enumerate() {
             let token = state.egress_token;
             let use_mtv3 = state.egress_use_mtv3;
+            let multipath = state.egress_mptcp;
             let tls_conn = state.ws_pool.as_ref().map(|p| p.tls_connector().clone());
             probes.spawn(async move {
                 let limit = Duration::from_secs(4);
@@ -244,6 +245,7 @@ pub(crate) async fn monitor_edge_egress(state: Arc<State>, period: Duration) {
                         &token,
                         limit,
                         use_mtv3,
+                        multipath,
                         tls_conn.as_ref(),
                     ),
                 )

@@ -95,6 +95,7 @@ pub(crate) fn state(cover: SocketAddr, dc: SocketAddr) -> Arc<State> {
             config::default_egress_probe_degraded_interval_secs(),
         ),
         egress_hedge_ms: config::default_egress_hedge_ms(),
+        egress_mptcp: false,
         egress_use_mtv3: false,
         client_hello: Duration::from_millis(150),
         handshake: Duration::from_millis(150),

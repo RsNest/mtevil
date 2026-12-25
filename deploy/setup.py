@@ -80,16 +80,19 @@ def _save_legacy_config(cfg_file: Path, backup: Path, data: dict) -> None:
 
 def prepare_legacy_traffic(path: Path, version: str | None) -> None:
     target = parse_semver_tag(version or "")
-    if not target or target[:2] >= (0, 6) or not path.is_file():
+    if not target or target[:2] >= (0, 7) or not path.is_file():
         return
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         return
-    if "flow_mbps" not in data and data.get("egress_strategy") != "smart":
+    original = data.copy()
+    data.pop("egress_mptcp", None)
+    if target[:2] < (0, 6):
+        data.pop("flow_mbps", None)
+        if data.get("egress_strategy") == "smart":
+            data["egress_strategy"] = "ordered"
+    if data == original:
         return
-    data.pop("flow_mbps", None)
-    if data.get("egress_strategy") == "smart":
-        data["egress_strategy"] = "ordered"
     backup = path.with_name("config.json.pre-traffic-downgrade")
     _save_legacy_config(path, backup, data)
     print(f"Для {version} отключены новые настройки трафика. Копия сохранена в {backup.name}.")
@@ -6071,7 +6074,7 @@ def run_egress_command(
     return 1
 
 
-def run_flow_command(deploy_dir: Path, args: list[str]) -> int:
+def run_transport_command(deploy_dir: Path, command: str, args: list[str]) -> int:
     path = deploy_dir / "config.json"
     if not path.is_file():
         print(err_text(f"Нет конфигурации в {deploy_dir}."), file=sys.stderr)
@@ -6085,26 +6088,41 @@ def run_flow_command(deploy_dir: Path, args: list[str]) -> int:
         print(err_text("Не удалось прочитать config.json."), file=sys.stderr)
         return 1
     role = cfg.get("role", "direct")
-    if role == "egress":
-        print("Настройте отдачу на входном сервере (direct или edge).", file=sys.stderr)
-        return 1
-    if not args:
-        rate = cfg.get("flow_mbps", 0)
-        print(f"Общая отдача клиентам до {rate} Мбит/с." if rate else "Отдача клиентам без ограничения.")
+    multipath = command == "multipath"
+    field = "egress_mptcp" if multipath else "flow_mbps"
+    current = cfg.get(field, False if multipath else 0)
+    if multipath:
+        if role != "egress" and not any("://" not in u for u in cfg.get("egress_upstreams", [])):
+            print("Multipath применим к egress и edge с TCP-выходом.", file=sys.stderr)
+            return 1
+        if not args:
+            print("Multipath TCP включён в конфигурации." if current else "Multipath TCP выключен.")
+            return 0
+        if args not in (["on"], ["off"]):
+            print("Используйте mtevilctl multipath on или off.", file=sys.stderr)
+            return 2
+        value = args[0] == "on"
+    else:
+        if role == "egress":
+            print("Настройте отдачу на входном сервере (direct или edge).", file=sys.stderr)
+            return 1
+        if not args:
+            print(f"Общая отдача клиентам до {current} Мбит/с." if current else "Отдача клиентам без ограничения.")
+            return 0
+        if len(args) != 1 or (args[0] != "off" and not re.fullmatch(r"[1-9][0-9]{0,3}|10000", args[0])):
+            print("Используйте mtevilctl flow <1–10000 Мбит/с|off>.", file=sys.stderr)
+            return 2
+        value = 0 if args[0] == "off" else int(args[0])
+    if current == value:
+        print("Настройка уже действует в конфигурации.")
         return 0
-    if len(args) != 1 or (args[0] != "off" and not re.fullmatch(r"[1-9][0-9]{0,3}|10000", args[0])):
-        print("Используйте mtevilctl flow <1–10000 Мбит/с|off>.", file=sys.stderr)
-        return 2
-    rate = 0 if args[0] == "off" else int(args[0])
-    if cfg.get("flow_mbps", 0) == rate:
-        return run_flow_command(deploy_dir, [])
+    if value:
+        cfg[field] = value
+    else:
+        cfg.pop(field, None)
     if not all((deploy_dir / name).is_file() for name in (".env", "compose.yaml")):
         print(err_text(f"Существующая установка не найдена в {deploy_dir}."), file=sys.stderr)
         return 1
-    if rate:
-        cfg["flow_mbps"] = rate
-    else:
-        cfg.pop("flow_mbps", None)
     check_prerequisites()
     saved = load_existing_defaults(deploy_dir)
     project = str(saved.get("MTEVIL_PROJECT") or f"mtevil-{role}")
@@ -6224,6 +6242,7 @@ def main(argv: list[str] | None = None) -> int:
             "egress",
             "tuning",
             "flow",
+            "multipath",
         ),
         default="wizard",
         help="Action to perform: wizard (default), setup, status, doctor, update, rollback, traffic, link, sni, user, adtag, egress, tuning",
@@ -6336,7 +6355,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     repo_root = Path(__file__).resolve().parent.parent
-    if args.command in ("status", "doctor", "update", "rollback", "traffic", "traf", "link", "sni", "user", "adtag", "egress", "tuning", "flow"):
+    if args.command in ("status", "doctor", "update", "rollback", "traffic", "traf", "link", "sni", "user", "adtag", "egress", "tuning", "flow", "multipath"):
         deploy_dir = (args.dir or default_deploy_dir(repo_root)).resolve()
         if args.command == "doctor":
             return run_doctor_command(deploy_dir, args.json, all_dcs=args.all_dcs, media=args.media)
@@ -6376,8 +6395,8 @@ def main(argv: list[str] | None = None) -> int:
             sub_action = args.extra[0] if len(args.extra) >= 1 else "list"
             sub_val = args.extra[1] if len(args.extra) >= 2 else None
             return run_egress_command(deploy_dir, sub_action, sub_val, force=args.force)
-        if args.command == "flow":
-            return run_flow_command(deploy_dir, args.extra)
+        if args.command in ("flow", "multipath"):
+            return run_transport_command(deploy_dir, args.command, args.extra)
         if args.command == "tuning":
             return run_tuning_command(
                 deploy_dir,
@@ -7267,6 +7286,11 @@ def main(argv: list[str] | None = None) -> int:
             f"MTEVIL_TPROXY_ADMIN={tproxy_admin_ep}\n"
             + (f"MTEVIL_TPROXY_IMAGE={tproxy_image_override}\n" if tproxy_image_override else "")
         )
+    if saved_cfg.get("egress_mptcp") and (config_data.get("role") == "egress"
+            or any("://" not in u for u in config_data.get("egress_upstreams", []))):
+        config_data["egress_mptcp"] = True
+    else:
+        config_data.pop("egress_mptcp", None)
     if config_data.get("role") != "egress" and saved_cfg.get("flow_mbps"):
         config_data["flow_mbps"] = saved_cfg["flow_mbps"]
     cfg_text = json.dumps(config_data, indent=2) + "\n"

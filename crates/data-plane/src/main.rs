@@ -40,6 +40,7 @@ mod egress_health;
 mod egress_server;
 mod flow;
 mod me;
+mod multipath;
 mod relay;
 mod serve;
 mod smart;
@@ -314,6 +315,7 @@ impl Args {
             egress_accept_legacy: self
                 .egress_accept_legacy
                 .unwrap_or_else(config::default_egress_accept_legacy),
+            egress_mptcp: false,
             egress_use_mtv3: self
                 .egress_use_mtv3
                 .unwrap_or_else(config::default_egress_use_mtv3),
@@ -367,6 +369,7 @@ struct State {
     egress_probe_interval: Duration,
     egress_probe_degraded_interval: Duration,
     egress_hedge_ms: u64,
+    egress_mptcp: bool,
     egress_use_mtv3: bool,
     client_hello: Duration,
     handshake: Duration,
@@ -730,6 +733,7 @@ async fn async_main() -> Result<()> {
                         &token,
                         per_try,
                         config.egress_use_mtv3,
+                        config.egress_mptcp,
                         tls_conn.as_ref(),
                     )
                     .await;
@@ -848,7 +852,7 @@ async fn async_main() -> Result<()> {
             configured_fd_reserve(&config),
         )?;
         let allow_from = config.parsed_egress_allow_from()?;
-        let listener = bind_listener(config.listen, None)?;
+        let listener = serve::bind_transport(config.listen, None, config.egress_mptcp)?;
         let local_addr = listener.local_addr()?;
         if !config::is_loopback_or_private_ip(local_addr.ip()) {
             telemetry::event(
@@ -1074,6 +1078,7 @@ async fn async_main() -> Result<()> {
             config.egress_probe_degraded_interval_secs,
         ),
         egress_hedge_ms: config.egress_hedge_ms,
+        egress_mptcp: config.egress_mptcp,
         egress_use_mtv3: config.egress_use_mtv3,
         client_hello: Duration::from_secs(config.client_hello_timeout_secs),
         handshake: Duration::from_secs(config.handshake_timeout_secs),

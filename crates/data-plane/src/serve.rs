@@ -542,10 +542,17 @@ pub(crate) async fn connection_with_peer_and_drain(
 }
 
 pub(crate) fn bind_listener(addr: SocketAddr, client_mss: Option<u16>) -> Result<TcpListener> {
-    let domain = socket2::Domain::for_address(addr);
-    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    bind_transport(addr, client_mss, false)
+}
+
+pub(crate) fn bind_transport(
+    addr: SocketAddr,
+    client_mss: Option<u16>,
+    multipath: bool,
+) -> Result<TcpListener> {
+    let socket = crate::multipath::socket(addr, multipath)?;
     socket.set_reuse_address(true)?;
-    socket.set_nonblocking(true)?;
+
     #[cfg(target_os = "linux")]
     if let Some(mss) = client_mss {
         socket

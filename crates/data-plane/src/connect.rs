@@ -66,7 +66,7 @@ pub(crate) async fn probe_egress_endpoint(
     limit: Duration,
 ) -> EgressProbe {
     let ep = addr.into();
-    probe_egress_endpoint_proto(&ep, dc_id, token, limit, false, None).await
+    probe_egress_endpoint_proto(&ep, dc_id, token, limit, false, false, None).await
 }
 
 pub(crate) async fn probe_egress_endpoint_proto(
@@ -75,28 +75,31 @@ pub(crate) async fn probe_egress_endpoint_proto(
     token: &[u8; 16],
     limit: Duration,
     use_mtv3: bool,
+    multipath: bool,
     tls_connector: Option<&tokio_native_tls::TlsConnector>,
 ) -> EgressProbe {
     let mut stream: UpstreamStream = match endpoint {
-        EgressEndpoint::Tcp(addr) => match timeout(limit, TcpStream::connect(addr)).await {
-            Ok(Ok(s)) => UpstreamStream::Tcp(s),
-            Ok(Err(err)) => {
-                return EgressProbe {
-                    tcp_reachable: false,
-                    token_status: "unknown",
-                    dc_reachable: false,
-                    detail: format!("tcp_connect_failed: {err}"),
-                };
+        EgressEndpoint::Tcp(addr) => {
+            match timeout(limit, crate::multipath::dial(*addr, multipath)).await {
+                Ok(Ok(s)) => UpstreamStream::Tcp(s),
+                Ok(Err(err)) => {
+                    return EgressProbe {
+                        tcp_reachable: false,
+                        token_status: "unknown",
+                        dc_reachable: false,
+                        detail: format!("tcp_connect_failed: {err}"),
+                    };
+                }
+                Err(_) => {
+                    return EgressProbe {
+                        tcp_reachable: false,
+                        token_status: "unknown",
+                        dc_reachable: false,
+                        detail: "tcp_connect_timeout".to_string(),
+                    };
+                }
             }
-            Err(_) => {
-                return EgressProbe {
-                    tcp_reachable: false,
-                    token_status: "unknown",
-                    dc_reachable: false,
-                    detail: "tcp_connect_timeout".to_string(),
-                };
-            }
-        },
+        }
         EgressEndpoint::Ws(ws_ep) => {
             match timeout(limit, dial_ws_endpoint(ws_ep, tls_connector, false)).await {
                 Ok(Ok(ws)) => UpstreamStream::Ws(Box::new(ws)),
@@ -264,7 +267,7 @@ pub(crate) async fn probe_telegram_e2e(
         if cfg.role == Role::Egress {
             let token = cfg.egress_token()?;
             let mut dc = wire::dc_transport()?;
-            let mut stream = TcpStream::connect(addr)
+            let mut stream = crate::multipath::dial(addr,cfg.egress_mptcp)
                 .await
                 .with_context(|| format!("connecting to egress {addr}"))?;
             let preface =
@@ -400,6 +403,7 @@ pub(crate) fn default_media_override_map() -> HashMap<i16, Vec<SocketAddr>> {
         egress_probe_degraded_interval_secs: config::default_egress_probe_degraded_interval_secs(),
         egress_hedge_ms: config::default_egress_hedge_ms(),
         egress_accept_legacy: config::default_egress_accept_legacy(),
+        egress_mptcp: false,
         egress_use_mtv3: config::default_egress_use_mtv3(),
         egress_allow_from: Vec::new(),
         egress_max_failed_per_ip: config::default_egress_max_failed_per_ip(),
@@ -909,7 +913,7 @@ pub(crate) async fn dial_egress_candidate(
         let mut upstream = match endpoint {
             EgressEndpoint::Tcp(addr) => {
                 let tcp = dial_tcp(state.egress_upstreams.len() == 1, || {
-                    TcpStream::connect(addr)
+                    crate::multipath::dial(*addr, state.egress_mptcp)
                 })
                 .await
                 .map_err(|e| EgressAttemptErr::Node(e.into()))?;

@@ -222,6 +222,7 @@ async fn users_hot_reload_add_and_delete_during_active_download() -> Result<()> 
         egress_probe_degraded_interval_secs: config::default_egress_probe_degraded_interval_secs(),
         egress_hedge_ms: config::default_egress_hedge_ms(),
         egress_accept_legacy: config::default_egress_accept_legacy(),
+        egress_mptcp: false,
         egress_use_mtv3: config::default_egress_use_mtv3(),
         egress_allow_from: Vec::new(),
         egress_max_failed_per_ip: config::default_egress_max_failed_per_ip(),

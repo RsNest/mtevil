@@ -142,6 +142,8 @@ pub struct NamedSecret {
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
+    pub egress_mptcp: bool,
+    #[serde(default)]
     pub flow_mbps: u32,
     #[serde(default)]
     pub role: Role,
@@ -492,6 +494,23 @@ impl Config {
         Ok(config)
     }
     pub fn validate(&self) -> Result<()> {
+        if self.egress_mptcp {
+            ensure!(
+                self.role == Role::Egress || self.egress_upstreams.iter().any(|ep| !ep.is_ws()),
+                "egress_mptcp requires egress or a TCP upstream"
+            );
+            if self.role == Role::Egress {
+                crate::multipath::socket(self.listen, true)
+                    .context("egress_mptcp listener unavailable")?;
+            } else {
+                for ep in &self.egress_upstreams {
+                    if let crate::ws_egress::EgressEndpoint::Tcp(addr) = ep {
+                        crate::multipath::socket(*addr, true)
+                            .context("egress_mptcp unavailable")?;
+                    }
+                }
+            }
+        }
         ensure!(
             (1..=4096).contains(&self.max_connections),
             "max-connections must be 1..4096"
