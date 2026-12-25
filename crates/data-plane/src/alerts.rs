@@ -13,16 +13,16 @@ pub(crate) fn format_edge_alert_message(ev: &EdgeAlertEvent) -> String {
     if ev.reason == "background_egress_probe_dc2" {
         return match ev.next {
             EdgeRouteState::PrimaryOk => {
-                "Фоновая проверка DC2: доступность egress восстановилась.".into()
+                "Фоновая проверка маршрутов Telegram — доступность egress восстановилась.".into()
             }
             EdgeRouteState::FailoverBackup(_) => format!(
-                "Фоновая проверка DC2: основной egress ({}) недоступен, резервный отвечает.",
+                "Фоновая проверка маршрутов Telegram — основной egress ({}) недоступен, резервный отвечает.",
                 ev.primary
             ),
             EdgeRouteState::Degraded { healthy, total } => {
-                format!("Фоновая проверка DC2: доступно egress {healthy} из {total}.")
+                format!("Фоновая проверка маршрутов Telegram — доступно egress {healthy} из {total}.")
             }
-            EdgeRouteState::AllDown => "Фоновая проверка DC2: все egress недоступны.".into(),
+            EdgeRouteState::AllDown => "Фоновая проверка маршрутов Telegram — все egress недоступны.".into(),
         };
     }
     match ev.next {
@@ -255,13 +255,12 @@ pub(crate) async fn monitor_edge_egress(state: Arc<State>, period: Duration) {
             });
         }
         let mut available = vec![false; state.egress_upstreams.len()];
-        let mut any_degraded = false;
+
         while let Some(result) = probes.join_next().await {
             if let Ok((idx, outcome)) = result {
-                available[idx] = outcome != BackgroundProbeOutcome::TransportFailure;
-                if outcome != BackgroundProbeOutcome::PositiveAck {
-                    any_degraded = true;
-                }
+                // Alerts reflect the tested route. Only a transport failure
+                // should open the breaker for unrelated DCs on this node.
+                available[idx] = outcome == BackgroundProbeOutcome::PositiveAck;
                 EgressHealth::apply_background_probe(
                     &state.egress_health,
                     idx,
@@ -272,7 +271,7 @@ pub(crate) async fn monitor_edge_egress(state: Arc<State>, period: Duration) {
                 );
             }
         }
-        let any_down = any_degraded || available.iter().any(|ok| !*ok);
+        let any_down = available.iter().any(|ok| !*ok);
         next_wait = if any_down {
             state.egress_probe_degraded_interval.min(period)
         } else {

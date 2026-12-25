@@ -205,6 +205,19 @@ async fn background_egress_alerts_without_client_traffic() -> Result<()> {
         }
     };
     wait_for_route(EdgeRouteState::FailoverBackup(1)).await?;
+    {
+        let health = cfg.egress_health.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(health.nodes[0].until.is_none());
+        assert!(!health.node_failed[0]);
+        assert!(health
+            .dc_slots
+            .get(&(0, 2))
+            .is_some_and(|s| s.until.is_some()));
+        assert!(health
+            .dc_slots
+            .get(&(0, 4))
+            .is_some_and(|s| s.until.is_some()));
+    }
     primary_up.store(true, std::sync::atomic::Ordering::Relaxed);
     wait_for_route(EdgeRouteState::PrimaryOk).await?;
 
