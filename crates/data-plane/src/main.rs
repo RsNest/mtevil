@@ -42,6 +42,7 @@ mod flow;
 mod me;
 mod relay;
 mod serve;
+mod smart;
 mod ws_egress;
 
 use access::{access_lock, AccessCandidate, AccessSnapshot};
@@ -1150,6 +1151,7 @@ async fn async_main() -> Result<()> {
             "egress_upstreams":state.egress_upstreams.len(),
             "egress_strategy":match state.egress_strategy {
                 EgressStrategy::RoundRobin => "round-robin",
+                EgressStrategy::Smart => "smart",
                 EgressStrategy::Ordered => "ordered",
             },
             "test_only":true

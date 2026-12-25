@@ -824,6 +824,18 @@ pub(crate) async fn dial_egress_candidate(
     let preface_written = std::sync::atomic::AtomicBool::new(false);
     let is_mtv4 = matches!(mode, EgressDialMode::FramedMe { .. });
 
+    let record_ack = || {
+        let elapsed = t0.elapsed();
+        EgressHealth::record_ack_latency(&state.egress_health, idx, elapsed);
+        if state.egress_strategy == EgressStrategy::Smart {
+            state
+                .egress_health
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .routes
+                .observe(dc_id, is_mtv4, idx, elapsed);
+        }
+    };
     let attempt = timeout(per_try, async {
         // Each socket gets its own handshake, including after a stale warm
         // connection whose preface may already have reached the replay cache.
@@ -860,11 +872,7 @@ pub(crate) async fn dial_egress_candidate(
                     Ok(ack_byte) => {
                         state.counters.upstream_rx_bytes.fetch_add(1, Relaxed);
                         if ack_byte == EGRESS_ACK_OK {
-                            EgressHealth::record_ack_latency(
-                                &state.egress_health,
-                                idx,
-                                t0.elapsed(),
-                            );
+                            record_ack();
                             if is_mtv4 {
                                 clear_mtv4_cooldown(state, idx);
                             }
@@ -941,7 +949,7 @@ pub(crate) async fn dial_egress_candidate(
             .upstream_rx_bytes
             .fetch_add(ack.len() as u64, Relaxed);
         if ack[0] == EGRESS_ACK_OK {
-            EgressHealth::record_ack_latency(&state.egress_health, idx, t0.elapsed());
+            record_ack();
             if is_mtv4 {
                 clear_mtv4_cooldown(state, idx);
             }
@@ -1153,7 +1161,7 @@ async fn connect_egress_with_mode(
     };
     let count = state.egress_upstreams.len();
     let start = match state.egress_strategy {
-        EgressStrategy::Ordered => 0,
+        EgressStrategy::Ordered | EgressStrategy::Smart => 0,
         EgressStrategy::RoundRobin => state.egress_rr.fetch_add(1, Relaxed),
     };
     let max_per_try = (state.handshake / (count as u32).max(1))
@@ -1161,6 +1169,23 @@ async fn connect_egress_with_mode(
         .min(Duration::from_secs(2));
     let dc_abs = dc_id.abs();
     let dc_key = dc_id;
+    let ranking = (state.egress_strategy == EgressStrategy::Smart).then(|| {
+        state
+            .egress_health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .routes
+            .order(
+                dc_id,
+                matches!(mode, EgressDialMode::FramedMe { .. }),
+                count,
+            )
+    });
+    let candidate = |offset: usize| {
+        ranking
+            .as_ref()
+            .map_or_else(|| start.wrapping_add(offset) % count, |r| r[offset])
+    };
     let ordered = state.egress_strategy == EgressStrategy::Ordered;
     timeout(state.handshake, async {
         let mut last_err: Option<anyhow::Error> = None;
@@ -1169,7 +1194,7 @@ async fn connect_egress_with_mode(
         let is_mtv4 = matches!(mode, EgressDialMode::FramedMe { .. });
         let mut offset = 0;
         while offset < count {
-            let idx = (start + offset) % count;
+            let idx = candidate(offset);
             offset += 1;
             if is_mtv4 && is_mtv4_in_cooldown(state, idx, Instant::now()) {
                 continue;
@@ -1214,7 +1239,7 @@ async fn connect_egress_with_mode(
                 // Primary did not ACK within hedge_delay: claim next available candidate for hedge (at most 1 per conn).
                 let mut backup_claim = None;
                 while offset < count {
-                    let cand_idx = (start + offset) % count;
+                    let cand_idx = candidate(offset);
                     offset += 1;
                     if is_mtv4 && is_mtv4_in_cooldown(state, cand_idx, Instant::now()) {
                         continue;
@@ -1411,11 +1436,7 @@ async fn connect_egress_with_mode(
                     let permit = RECOVERY_DIALS.acquire().await?;
 
                     for offset in 0..count {
-                        let idx = if ordered {
-                            offset
-                        } else {
-                            (start + offset) % count
-                        };
+                        let idx = if ordered { offset } else { candidate(offset) };
                         let Some(claim) = EgressHealth::try_claim(
                             &state.egress_health,
                             idx,

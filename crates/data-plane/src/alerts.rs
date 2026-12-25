@@ -47,6 +47,7 @@ pub(crate) fn format_edge_alert_message(ev: &EdgeAlertEvent) -> String {
                 "Основной egress ({}) восстановился — трафик вернулся на основной выход.",
                 ev.primary
             ),
+            EgressStrategy::Smart => "Все узлы egress снова доступны в режиме smart.".to_string(),
             EgressStrategy::RoundRobin => {
                 "Все узлы egress снова доступны в режиме round-robin.".to_string()
             }

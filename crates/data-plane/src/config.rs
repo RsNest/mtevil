@@ -129,6 +129,7 @@ pub enum Role {
 pub enum EgressStrategy {
     #[default]
     RoundRobin,
+    Smart,
     Ordered,
 }
 
