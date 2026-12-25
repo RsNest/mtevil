@@ -76,3 +76,44 @@ private
         self.assertEqual(fields["message_thread_id"], b"22")
         self.assertEqual(json.loads(fields["reply_markup"]), payload["reply_markup"])
         self.assertNotIn("text", fields)
+
+
+class ReleaseDestinationTests(unittest.TestCase):
+    def test_partial_delivery_and_retry(self):
+        from unittest.mock import patch
+        release = {"id": 1, "body": "notes", "html_url": "https://github.com/RsNest/mtevil"}
+        def api(endpoint, payload=None):
+            if payload:
+                release.update(payload)
+            return release.copy()
+
+        calls = []
+        def send(token, payload, *, photo, receipt):
+            calls.append(payload)
+            if len(calls) == 2:
+                return "rejected", "test rejection"
+            receipt.update(photo=[{}], caption="v0.6.0", message_thread_id=payload.get("message_thread_id"))
+            return "sent", "123"
+
+        env = dict(TELEGRAM_BOT_TOKEN="test", TELEGRAM_CHAT_ID="@mtevil_chat",
+                   TELEGRAM_MESSAGE_THREAD_ID="22", GITHUB_REPOSITORY="RsNest/mtevil")
+        with patch.dict(bot.os.environ, env), patch.object(bot, "github_api", api), \
+                patch.object(bot, "send_payload", send), \
+                patch.object(bot, "pin_telegram_message", return_value=(True, "")) as pin:
+            self.assertEqual(bot.announce_all("v0.6.0"), 1)
+            self.assertIn("@mtevil_chat/22", release["body"])
+            self.assertNotIn("/General", release["body"])
+            self.assertEqual(bot.announce_all("v0.6.0"), 0)
+            self.assertEqual(bot.announce_all("v0.6.0"), 0)
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(calls[0]["message_thread_id"], 22)
+            for payload in calls[1:]:
+                self.assertNotIn("message_thread_id", payload)
+                self.assertEqual(payload["text"], calls[0]["text"])
+            pin.assert_called_once()
+
+    def test_preview_stays_in_release_topic(self):
+        from unittest.mock import patch
+        with patch.object(bot, "main", return_value=0) as send:
+            bot.announce_all("v0.6.1-rc.1")
+            send.assert_called_once_with("v0.6.1-rc.1")

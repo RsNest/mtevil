@@ -109,7 +109,7 @@ def build_message(tag, release):
 def telegram_payload(chat, thread_id, text, release_url):
     return {
         "chat_id": chat,
-        "message_thread_id": thread_id,
+        **({"message_thread_id": thread_id} if thread_id is not None else {}),
         "text": text,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
@@ -215,7 +215,16 @@ def pin_telegram_message(token, chat, message_id):
     return False, "Unexpected Telegram response"
 
 
-def main(tag):
+def announce_all(tag):
+    status = main(tag)
+    if "-" not in tag:
+        # Reload release metadata so each destination keeps its own delivery marker.
+        general_status = main(tag, general=True)
+        return status or general_status
+    return status
+
+
+def main(tag, *, general=False):
     if not RELEASE_TAG.fullmatch(tag):
         print("Telegram announcements cover SemVer release and pre-release tags only.")
         return 0
@@ -228,8 +237,9 @@ def main(tag):
     if not re.fullmatch(r"@[A-Za-z0-9_]+|-\d+", chat) or not topic.isascii() or not topic.isdecimal() or int(topic) <= 1:
         print("::error::Set TELEGRAM_CHAT_ID and TELEGRAM_MESSAGE_THREAD_ID to a forum group and its release topic.")
         return 1
-    thread_id = int(topic)
-    marker = f"<!-- mtevil-telegram-announced {chat}/{thread_id} -->"
+    thread_id = None if general else int(topic)
+    destination = "General" if general else str(thread_id)
+    marker = f"<!-- mtevil-telegram-announced {chat}/{destination} -->"
     releases = f"repos/{os.environ['GITHUB_REPOSITORY']}/releases"
     release = github_api(f"{releases}/tags/{tag}")
     if release.get("draft"):
@@ -237,7 +247,7 @@ def main(tag):
         return 1
     body = release.get("body") or ""
     if marker in body:
-        print(f"Skipping {tag}: announcement already attempted in this Telegram topic.")
+        print(f"Skipping {tag}: announcement already attempted in Telegram topic {destination}.")
         return 0
 
     text = build_message(tag, release)
@@ -256,14 +266,16 @@ def main(tag):
         payload = telegram_payload(chat, thread_id, text, release["html_url"])
         delivery, detail = send_payload(token, payload, photo=photo, receipt=receipt)
         if delivery == "sent":
-            if (not receipt.get("photo") or receipt.get("message_thread_id") != thread_id
+            actual = receipt.get("message_thread_id")
+            matches = actual in (None, 1) if general else actual == thread_id
+            if (not receipt.get("photo") or not matches
                     or tag not in receipt.get("caption", "")):
                 print(f"::error::Check Telegram photo receipt for message {detail} before retrying.")
                 return 1
-            print(f"Verified Telegram photo, caption and topic {thread_id} for {tag}.")
+            print(f"Verified Telegram photo, caption and topic {destination} for {tag}.")
     if delivery == "sent":
-        print(f"Announced {tag} in Telegram topic {thread_id} (message {detail}).")
-        if "-" not in tag:
+        print(f"Announced {tag} in Telegram topic {destination} (message {detail}).")
+        if not general and "-" not in tag:
             pinned, pin_detail = pin_telegram_message(token, chat, detail)
             if pinned:
                 print(f"Pinned release message {detail} in {chat}.")
@@ -279,4 +291,4 @@ def main(tag):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1]))
+    sys.exit(announce_all(sys.argv[1]))
