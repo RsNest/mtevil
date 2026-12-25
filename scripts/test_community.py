@@ -60,3 +60,38 @@ class CommunityTests(unittest.TestCase):
             self.assertNotIn("message_thread_id", json.loads(post.call_args.args[0].data))
             reply.read.return_value = b'{"ok":true}'
             self.assertEqual(release.send_payload("dummy", self.message())[0], "unknown")
+
+
+class DeliveryTests(unittest.TestCase):
+    def setUp(self):
+        self.pull = {"number": 38, "state": "open", "base": {"ref": "main", "repo": {"full_name": "RsNest/mtevil"}},
+                     "head": {"repo": {"id": 42}, "ref": "fix"}, "user": {"login": "dev"},
+                     "draft": False, "title": "Config & update", "body": "- Preserve settings"}
+        self.run = {"pull_requests": [{"number": 38}], "head_repository": {"id": 42, "owner": {"login": "dev"}},
+                    "head_branch": "fix"}
+        self.event = {"workflow_run": self.run}
+
+    def test_normal_announcement_stays(self):
+        with patch.object(pr, "github_api", return_value=self.pull), \
+                patch.object(pr, "send_payload", return_value=("sent", "123")) as send, \
+                patch.object(pr, "delete_test_message") as remove:
+            pr.announce(self.event, "dummy", "chat", False)
+            self.assertNotIn("disable_notification", send.call_args.args[1])
+            remove.assert_not_called()
+
+    def test_fork_and_wrong_head(self):
+        self.run["pull_requests"] = []
+        with patch.object(pr, "github_api", side_effect=[[self.pull], self.pull]):
+            self.assertEqual(pr.resolve_pr(self.event, False)["number"], 38)
+        self.run["head_repository"]["id"] = 99
+        with patch.object(pr, "github_api", side_effect=[[self.pull], self.pull]), self.assertRaises(SystemExit):
+            pr.resolve_pr(self.event, False)
+
+    def test_manual_removes_own_message_even_on_mismatch(self):
+        self.run["display_title"] = "Verify PR 38"
+        with patch.object(pr, "github_api", return_value=self.pull), \
+                patch.object(release, "urlopen") as post, patch.object(pr, "delete_test_message") as remove:
+            post.return_value.__enter__.return_value.read.return_value = b'{"ok":true,"result":{"message_id":124,"text":"wrong"}}'
+            with self.assertRaises(SystemExit):
+                pr.announce(self.event, "dummy", "chat", True)
+            remove.assert_called_once_with("dummy", "chat", 124)

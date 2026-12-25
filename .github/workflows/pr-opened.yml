@@ -1,0 +1,18 @@
+name: PR opened
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Test with an open PR, verify delivery and delete the test message"
+        required: true
+        type: number
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('Verify PR {0}', inputs.pr_number) || format('PR {0}', github.event.number) }}
+permissions: {}
+jobs:
+  signal:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "PR opened"
