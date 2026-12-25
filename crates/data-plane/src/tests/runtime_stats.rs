@@ -655,3 +655,57 @@ async fn runtime_stats_file_tracks_edge_and_egress_byte_counters() -> Result<()>
     timeout(Duration::from_secs(2), egress_task).await???;
     Ok(())
 }
+
+#[tokio::test]
+async fn maintenance_preserves_live_relay_and_rejects_next_before_dc_dial() -> Result<()> {
+    let dc = TcpListener::bind("127.0.0.1:0").await?;
+    let token = [0x33; 16];
+    let l = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = l.local_addr()?;
+    let counters = Arc::new(telemetry::Counters::default());
+    let server = tokio::spawn(serve_egress(
+        l,
+        Arc::new(HashMap::from([(2, dc.local_addr()?)])),
+        token,
+        8,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+        counters.clone(),
+        std::future::pending(),
+    ));
+    let dir = std::env::temp_dir().join(format!("mtevil-maint-{}", rand::random::<u64>()));
+    std::fs::create_dir(&dir)?;
+    let path = dir.join("runtime-stats.json");
+    let started = counters.ensure_started();
+    let marker = dir.join(format!("drain-{started}"));
+    let dial = || async {
+        let mut c = TcpStream::connect(addr).await?;
+        let preface = crate::connect::build_egress_wire_preface(&token, 2, &[0x01; 64], true)?;
+        c.write_all(&preface).await?;
+        let ack = c.read_u8().await?;
+        Ok::<_, anyhow::Error>((c, ack))
+    };
+    timeout(Duration::from_secs(4), async {
+        let (mut original, ack) = dial().await?;
+        assert_eq!(ack, EGRESS_ACK_OK);
+        let (mut peer, _) = dc.accept().await?;
+        let mut header = [0; 64];
+        peer.read_exact(&mut header).await?;
+        std::fs::create_dir(&marker)?;
+        assert_eq!(counters.admission.refresh(&path, started), (true, 1));
+        assert_eq!(dial().await?.1, EGRESS_ACK_ERR);
+        original.write_all(b"old").await?;
+        let mut data = [0; 3];
+        peer.read_exact(&mut data).await?;
+        assert_eq!(&data, b"old");
+        std::fs::remove_dir(&marker)?;
+        assert_eq!(counters.admission.refresh(&path, started), (false, 1));
+        assert_eq!(dial().await?.1, EGRESS_ACK_OK);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    server.abort();
+    std::fs::remove_dir(dir)?;
+    Ok(())
+}

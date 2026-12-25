@@ -493,6 +493,11 @@ async fn egress_connection_after_magic<E: AsyncRead + AsyncWrite + Unpin>(
         }
         drop(unauth_permit);
 
+        let Some(_relay) = counters.admission.enter() else {
+            timeout(handshake, edge.write_all(&[EGRESS_ACK_ERR])).await??;
+            counters.downstream_tx_bytes.fetch_add(1, Relaxed);
+            return Ok(());
+        };
         let Some(me_rt) = &security.cfg.me else {
             let _ = timeout(handshake, edge.write_all(&[EGRESS_ACK_ERR])).await;
             bail!("egress MTV4 rejected: ME mode disabled on egress");
@@ -516,7 +521,7 @@ async fn egress_connection_after_magic<E: AsyncRead + AsyncWrite + Unpin>(
             .context("egress_v4_ack_write_timeout")?
             .context("egress_v4_ack_write_failed")?;
         counters.downstream_tx_bytes.fetch_add(1, Relaxed);
-        return me::relay_egress_mtv4_me(edge, me_session, idle, counters).await;
+        return me::relay_egress_mtv4_me(edge, me_session, idle, counters.clone()).await;
     }
 
     let (raw_dc_id, mtv3_dc_header) = if magic == wire::EGRESS_MAGIC_V3 {
@@ -626,6 +631,11 @@ async fn egress_connection_after_magic<E: AsyncRead + AsyncWrite + Unpin>(
         let _ = edge.shutdown().await;
         return Ok(());
     }
+    let Some(_relay) = counters.admission.enter() else {
+        timeout(handshake, edge.write_all(&[EGRESS_ACK_ERR])).await??;
+        counters.downstream_tx_bytes.fetch_add(1, Relaxed);
+        return Ok(());
+    };
     let seq = counters.next_media_seq(raw_dc_id);
     let candidates =
         lookup_dc_candidates_with_overrides(dcs, &security.cfg.dc_media_overrides, raw_dc_id, seq);

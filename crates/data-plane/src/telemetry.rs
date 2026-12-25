@@ -79,6 +79,8 @@ pub struct ClientHelloIncompleteSample {
 
 #[derive(Default)]
 pub struct Counters {
+    pub(crate) admission: crate::admission::Admission,
+    pub(crate) flow: Option<crate::flow::Flow>,
     pub next: AtomicU64,
     pub active: AtomicU64,
     pub completed: AtomicU64,
@@ -132,6 +134,12 @@ pub struct Counters {
 }
 
 impl Counters {
+    pub(crate) fn with_flow(mbps: u32) -> Self {
+        Self {
+            flow: (mbps != 0).then(|| crate::flow::Flow::new(mbps)),
+            ..Self::default()
+        }
+    }
     // Only negative DC IDs use rotation. Unrelated traffic must not advance
     // the cursor or pin repeated media requests to the same endpoint.
     pub fn next_media_seq(&self, dc: i16) -> usize {
@@ -293,6 +301,10 @@ impl Counters {
                 .unwrap_or(Value::Null),
             "me": me_json,
         });
+        if let Some(flow) = &self.flow {
+            snapshot["flow_mbps"] = Value::from(flow.mbps());
+            snapshot["flow_waits"] = Value::from(flow.waits.load(Ordering::Relaxed));
+        }
         for (key, counter) in self.media_metrics() {
             snapshot[key] = Value::from(counter.load(Ordering::Relaxed));
         }

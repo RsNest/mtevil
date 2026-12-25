@@ -979,7 +979,7 @@ where
     F: FnMut(usize),
 {
     use std::sync::atomic::Ordering::Relaxed;
-    write_all_counted(w, bytes, header_len, write_timeout, |wire, payload| {
+    let mut account = |wire: usize, payload: usize| {
         if let Some(counters) = &stats.counters {
             counters.downstream_tx_bytes.fetch_add(wire as u64, Relaxed);
         }
@@ -990,8 +990,22 @@ where
             stats.stamp(&stats.first_dn_us, &stats.last_dn_us);
             on_payload(payload);
         }
-    })
-    .await
+    };
+    let Some(flow) = stats.counters.as_ref().and_then(|c| c.flow.as_ref()) else {
+        return write_all_counted(w, bytes, header_len, write_timeout, account).await;
+    };
+    // Preserve a single deadline across pacing, partial writes and all chunks.
+    let deadline = Instant::now() + write_timeout;
+    let mut header = header_len;
+    for chunk in bytes.chunks(flow.quantum()) {
+        tokio::time::timeout_at(deadline, flow.admit(chunk.len())).await?;
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::TimedOut))?;
+        write_all_counted(w, chunk, header.min(chunk.len()), remaining, &mut account).await?;
+        header = header.saturating_sub(chunk.len());
+    }
+    Ok(())
 }
 
 /// Observe only transfers routed to a media DC. Do not retain client identifiers

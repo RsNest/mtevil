@@ -875,12 +875,12 @@ pub(crate) async fn dial_ws_endpoint(
 }
 
 /// Accept a server-side HTTP/1.1 WebSocket Upgrade on `egress` after reading `b"GET "`.
-pub(crate) async fn server_ws_accept(
-    mut edge: TcpStream,
+pub(crate) async fn server_ws_accept<S: AsyncRead + AsyncWrite + Unpin>(
+    mut edge: S,
     first4: &[u8; 4],
     expected_path: &str,
     peer_ip: IpAddr,
-) -> Result<(WsStream<TcpStream>, IpAddr, usize, usize)> {
+) -> Result<(WsStream<S>, IpAddr, usize, usize)> {
     let mut raw = Vec::with_capacity(512);
     raw.extend_from_slice(first4);
     let mut chunk = [0u8; 1024];
@@ -908,7 +908,9 @@ pub(crate) async fn server_ws_accept(
         raw.extend_from_slice(&chunk[..n]);
     };
 
-    let rx_hdr_bytes = raw.len().saturating_sub(4);
+    // The caller already counted "GET ". Read-ahead belongs to WsStream;
+    // its decoded payload is counted when the egress handler consumes it.
+    let rx_hdr_bytes = parsed.hdr_end - first4.len();
     let effective_ip = parsed.forwarded_ip.unwrap_or(peer_ip);
     let hdr_end = parsed.hdr_end;
 
@@ -1458,6 +1460,7 @@ mod ws_tests {
             egress_probe_interval: Duration::from_secs(30),
             egress_probe_degraded_interval: Duration::from_secs(5),
             egress_hedge_ms: 150,
+            egress_mptcp: false,
             egress_use_mtv3: true,
             client_hello: Duration::from_secs(3),
             handshake: Duration::from_secs(4),
@@ -1499,6 +1502,7 @@ mod ws_tests {
         });
 
         let probe_cfg = Config {
+            flow_mbps: 0,
             role: Role::Edge,
             listen: edge_addr,
             secret_file: Some(sec_file),
@@ -1534,6 +1538,7 @@ mod ws_tests {
             egress_probe_degraded_interval_secs: 5,
             egress_hedge_ms: 150,
             egress_accept_legacy: false,
+            egress_mptcp: false,
             egress_use_mtv3: true,
             egress_allow_from: Vec::new(),
             egress_max_failed_per_ip: 16,
@@ -1594,6 +1599,33 @@ mod ws_tests {
         let _ = eg2_stop_tx.send(());
         let _ = eg2_task.await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ws_upgrade_rx_accounting_is_independent_of_read_ahead() -> Result<()> {
+        let request = b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\
+                        Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+                        Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        let mut frames = Vec::new();
+        for data in [b"MTV3", b"data"] {
+            WsStream::<tokio::io::DuplexStream>::encode_frame_into(&mut frames, 2, data, true);
+        }
+        // Preload exactly this many frame bytes alongside the HTTP request.
+        // Include a split frame header, partial payload and two complete frames.
+        for ahead in [0, 1, 8, 10, frames.len()] {
+            let (mut client, server) = tokio::io::duplex(1024);
+            client.write_all(&request[4..]).await?;
+            client.write_all(&frames[..ahead]).await?;
+            let (mut ws, _, rx, _) =
+                server_ws_accept(server, b"GET ", "/ws", "127.0.0.1".parse()?).await?;
+            assert_eq!(4 + rx, request.len(), "read ahead: {ahead}");
+            client.write_all(&frames[ahead..]).await?;
+            client.shutdown().await?;
+            let mut decoded = Vec::new();
+            ws.read_to_end(&mut decoded).await?;
+            assert_eq!(decoded, b"MTV3data");
+        }
         Ok(())
     }
 
@@ -1767,6 +1799,7 @@ mod ws_tests {
             egress_probe_interval: Duration::from_secs(30),
             egress_probe_degraded_interval: Duration::from_secs(5),
             egress_hedge_ms: 150,
+            egress_mptcp: false,
             egress_use_mtv3: true,
             client_hello: Duration::from_secs(3),
             handshake: Duration::from_secs(4),

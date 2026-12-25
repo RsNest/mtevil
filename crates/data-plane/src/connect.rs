@@ -35,6 +35,17 @@ pub(crate) struct EgressProbe {
     pub(crate) detail: String,
 }
 
+impl EgressProbe {
+    pub(crate) fn background_outcome(&self) -> crate::egress_health::BackgroundProbeOutcome {
+        use crate::egress_health::BackgroundProbeOutcome;
+        match (self.tcp_reachable, self.token_status, self.dc_reachable) {
+            (true, "accepted", true) => BackgroundProbeOutcome::PositiveAck,
+            (true, "accepted", false) => BackgroundProbeOutcome::NegativeAck,
+            _ => BackgroundProbeOutcome::TransportFailure,
+        }
+    }
+}
+
 pub(crate) fn build_egress_wire_preface(
     token: &[u8; 16],
     dc_id: i16,
@@ -66,7 +77,7 @@ pub(crate) async fn probe_egress_endpoint(
     limit: Duration,
 ) -> EgressProbe {
     let ep = addr.into();
-    probe_egress_endpoint_proto(&ep, dc_id, token, limit, false, None).await
+    probe_egress_endpoint_proto(&ep, dc_id, token, limit, false, false, None).await
 }
 
 pub(crate) async fn probe_egress_endpoint_proto(
@@ -75,28 +86,31 @@ pub(crate) async fn probe_egress_endpoint_proto(
     token: &[u8; 16],
     limit: Duration,
     use_mtv3: bool,
+    multipath: bool,
     tls_connector: Option<&tokio_native_tls::TlsConnector>,
 ) -> EgressProbe {
     let mut stream: UpstreamStream = match endpoint {
-        EgressEndpoint::Tcp(addr) => match timeout(limit, TcpStream::connect(addr)).await {
-            Ok(Ok(s)) => UpstreamStream::Tcp(s),
-            Ok(Err(err)) => {
-                return EgressProbe {
-                    tcp_reachable: false,
-                    token_status: "unknown",
-                    dc_reachable: false,
-                    detail: format!("tcp_connect_failed: {err}"),
-                };
+        EgressEndpoint::Tcp(addr) => {
+            match timeout(limit, crate::multipath::dial(*addr, multipath)).await {
+                Ok(Ok(s)) => UpstreamStream::Tcp(s),
+                Ok(Err(err)) => {
+                    return EgressProbe {
+                        tcp_reachable: false,
+                        token_status: "unknown",
+                        dc_reachable: false,
+                        detail: format!("tcp_connect_failed: {err}"),
+                    };
+                }
+                Err(_) => {
+                    return EgressProbe {
+                        tcp_reachable: false,
+                        token_status: "unknown",
+                        dc_reachable: false,
+                        detail: "tcp_connect_timeout".to_string(),
+                    };
+                }
             }
-            Err(_) => {
-                return EgressProbe {
-                    tcp_reachable: false,
-                    token_status: "unknown",
-                    dc_reachable: false,
-                    detail: "tcp_connect_timeout".to_string(),
-                };
-            }
-        },
+        }
         EgressEndpoint::Ws(ws_ep) => {
             match timeout(limit, dial_ws_endpoint(ws_ep, tls_connector, false)).await {
                 Ok(Ok(ws)) => UpstreamStream::Ws(Box::new(ws)),
@@ -141,12 +155,12 @@ pub(crate) async fn probe_egress_endpoint_proto(
             };
         }
     };
-    if let Err(err) = timeout(limit, stream.write_all(&preface)).await {
+    if !matches!(timeout(limit, stream.write_all(&preface)).await, Ok(Ok(()))) {
         return EgressProbe {
             tcp_reachable: true,
             token_status: "unknown",
             dc_reachable: false,
-            detail: format!("preface_write_timeout: {err}"),
+            detail: "preface write failed or timed out".into(),
         };
     }
     let mut ack = [0u8; 1];
@@ -157,11 +171,17 @@ pub(crate) async fn probe_egress_endpoint_proto(
             dc_reachable: true,
             detail: format!("dc {dc_id} reachable via egress"),
         },
-        Ok(Ok(_)) => EgressProbe {
+        Ok(Ok(_)) if ack[0] == EGRESS_ACK_ERR => EgressProbe {
             tcp_reachable: true,
             token_status: "accepted",
             dc_reachable: false,
             detail: format!("dc {dc_id} unreachable from egress (negative ack)"),
+        },
+        Ok(Ok(_)) => EgressProbe {
+            tcp_reachable: true,
+            token_status: "unknown",
+            dc_reachable: false,
+            detail: "invalid egress ACK".into(),
         },
         Ok(Err(err))
             if matches!(
@@ -264,7 +284,7 @@ pub(crate) async fn probe_telegram_e2e(
         if cfg.role == Role::Egress {
             let token = cfg.egress_token()?;
             let mut dc = wire::dc_transport()?;
-            let mut stream = TcpStream::connect(addr)
+            let mut stream = crate::multipath::dial(addr,cfg.egress_mptcp)
                 .await
                 .with_context(|| format!("connecting to egress {addr}"))?;
             let preface =
@@ -364,6 +384,7 @@ pub(crate) async fn probe_telegram_e2e(
 #[cfg(test)]
 pub(crate) fn default_media_override_map() -> HashMap<i16, Vec<SocketAddr>> {
     Config {
+        flow_mbps: 0,
         role: Role::Direct,
         listen: SocketAddr::from(([127, 0, 0, 1], 24443)),
         secret_file: None,
@@ -399,6 +420,7 @@ pub(crate) fn default_media_override_map() -> HashMap<i16, Vec<SocketAddr>> {
         egress_probe_degraded_interval_secs: config::default_egress_probe_degraded_interval_secs(),
         egress_hedge_ms: config::default_egress_hedge_ms(),
         egress_accept_legacy: config::default_egress_accept_legacy(),
+        egress_mptcp: false,
         egress_use_mtv3: config::default_egress_use_mtv3(),
         egress_allow_from: Vec::new(),
         egress_max_failed_per_ip: config::default_egress_max_failed_per_ip(),
@@ -823,6 +845,18 @@ pub(crate) async fn dial_egress_candidate(
     let preface_written = std::sync::atomic::AtomicBool::new(false);
     let is_mtv4 = matches!(mode, EgressDialMode::FramedMe { .. });
 
+    let record_ack = || {
+        let elapsed = t0.elapsed();
+        EgressHealth::record_ack_latency(&state.egress_health, idx, elapsed);
+        if state.egress_strategy == EgressStrategy::Smart {
+            state
+                .egress_health
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .routes
+                .observe(dc_id, is_mtv4, idx, elapsed);
+        }
+    };
     let attempt = timeout(per_try, async {
         // Each socket gets its own handshake, including after a stale warm
         // connection whose preface may already have reached the replay cache.
@@ -859,11 +893,7 @@ pub(crate) async fn dial_egress_candidate(
                     Ok(ack_byte) => {
                         state.counters.upstream_rx_bytes.fetch_add(1, Relaxed);
                         if ack_byte == EGRESS_ACK_OK {
-                            EgressHealth::record_ack_latency(
-                                &state.egress_health,
-                                idx,
-                                t0.elapsed(),
-                            );
+                            record_ack();
                             if is_mtv4 {
                                 clear_mtv4_cooldown(state, idx);
                             }
@@ -900,7 +930,7 @@ pub(crate) async fn dial_egress_candidate(
         let mut upstream = match endpoint {
             EgressEndpoint::Tcp(addr) => {
                 let tcp = dial_tcp(state.egress_upstreams.len() == 1, || {
-                    TcpStream::connect(addr)
+                    crate::multipath::dial(*addr, state.egress_mptcp)
                 })
                 .await
                 .map_err(|e| EgressAttemptErr::Node(e.into()))?;
@@ -940,7 +970,7 @@ pub(crate) async fn dial_egress_candidate(
             .upstream_rx_bytes
             .fetch_add(ack.len() as u64, Relaxed);
         if ack[0] == EGRESS_ACK_OK {
-            EgressHealth::record_ack_latency(&state.egress_health, idx, t0.elapsed());
+            record_ack();
             if is_mtv4 {
                 clear_mtv4_cooldown(state, idx);
             }
@@ -1152,7 +1182,7 @@ async fn connect_egress_with_mode(
     };
     let count = state.egress_upstreams.len();
     let start = match state.egress_strategy {
-        EgressStrategy::Ordered => 0,
+        EgressStrategy::Ordered | EgressStrategy::Smart => 0,
         EgressStrategy::RoundRobin => state.egress_rr.fetch_add(1, Relaxed),
     };
     let max_per_try = (state.handshake / (count as u32).max(1))
@@ -1160,6 +1190,23 @@ async fn connect_egress_with_mode(
         .min(Duration::from_secs(2));
     let dc_abs = dc_id.abs();
     let dc_key = dc_id;
+    let ranking = (state.egress_strategy == EgressStrategy::Smart).then(|| {
+        state
+            .egress_health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .routes
+            .order(
+                dc_id,
+                matches!(mode, EgressDialMode::FramedMe { .. }),
+                count,
+            )
+    });
+    let candidate = |offset: usize| {
+        ranking
+            .as_ref()
+            .map_or_else(|| start.wrapping_add(offset) % count, |r| r[offset])
+    };
     let ordered = state.egress_strategy == EgressStrategy::Ordered;
     timeout(state.handshake, async {
         let mut last_err: Option<anyhow::Error> = None;
@@ -1168,7 +1215,7 @@ async fn connect_egress_with_mode(
         let is_mtv4 = matches!(mode, EgressDialMode::FramedMe { .. });
         let mut offset = 0;
         while offset < count {
-            let idx = (start + offset) % count;
+            let idx = candidate(offset);
             offset += 1;
             if is_mtv4 && is_mtv4_in_cooldown(state, idx, Instant::now()) {
                 continue;
@@ -1213,7 +1260,7 @@ async fn connect_egress_with_mode(
                 // Primary did not ACK within hedge_delay: claim next available candidate for hedge (at most 1 per conn).
                 let mut backup_claim = None;
                 while offset < count {
-                    let cand_idx = (start + offset) % count;
+                    let cand_idx = candidate(offset);
                     offset += 1;
                     if is_mtv4 && is_mtv4_in_cooldown(state, cand_idx, Instant::now()) {
                         continue;
@@ -1410,11 +1457,7 @@ async fn connect_egress_with_mode(
                     let permit = RECOVERY_DIALS.acquire().await?;
 
                     for offset in 0..count {
-                        let idx = if ordered {
-                            offset
-                        } else {
-                            (start + offset) % count
-                        };
+                        let idx = if ordered { offset } else { candidate(offset) };
                         let Some(claim) = EgressHealth::try_claim(
                             &state.egress_health,
                             idx,

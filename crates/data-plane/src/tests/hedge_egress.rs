@@ -1,48 +1,70 @@
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+// Helper: mock egress that sleeps `ack_delay_ms`, sends ACK_OK, and tracks EOF on loser socket.
+async fn spawn_delay_egress(
+    ack_delay_ms: u64,
+) -> Result<(
+    SocketAddr,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+)> {
+    let l = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = l.local_addr()?;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(AtomicUsize::new(0));
+    let h_cl = hits.clone();
+    let c_cl = closed.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                break;
+            };
+            h_cl.fetch_add(1, Relaxed);
+            let c_inner = c_cl.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 88];
+                if s.read_exact(&mut buf).await.is_ok() {
+                    if ack_delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(ack_delay_ms)).await;
+                    }
+                    let _ = s.write_all(&[EGRESS_ACK_OK]).await;
+                    let mut drain = [0u8; 16];
+                    let _ = timeout(Duration::from_secs(2), s.read(&mut drain)).await;
+                }
+                c_inner.fetch_add(1, Relaxed);
+            });
+        }
+    });
+    Ok((addr, hits, closed, task))
+}
+
+#[tokio::test]
+async fn smart_routes_new_connections_to_the_faster_ack() -> Result<()> {
+    let cover = cover_mock().await?;
+    let (a, slow, _, first) = spawn_delay_egress(120).await?;
+    let (b, fast, _, second) = spawn_delay_egress(0).await?;
+    let mut st = state(cover.addr, "127.0.0.1:1".parse()?);
+    let sm = Arc::get_mut(&mut st).context("unique state")?;
+    sm.egress_upstreams = vec![a.into(), b.into()];
+    sm.egress_health = std::sync::Mutex::new(EgressHealth::new(2));
+    sm.egress_strategy = EgressStrategy::Smart;
+    sm.egress_hedge_ms = 0;
+    sm.egress_use_mtv3 = false;
+    for _ in 0..5 {
+        drop(connect_upstream(&st, 2, &[0x11; 64]).await?);
+    }
+    first.abort();
+    second.abort();
+    assert_eq!(slow.load(Relaxed), 1);
+    assert_eq!(fast.load(Relaxed), 4);
+    Ok(())
+}
 
 #[tokio::test]
 async fn inv10_f23_hedge_zero_disabled_at_most_one_hedge_and_loser_closed() -> Result<()> {
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let cover = cover_mock().await?;
-
-    // Helper: mock egress that sleeps `ack_delay_ms`, sends ACK_OK, and tracks EOF on loser socket.
-    async fn spawn_delay_egress(
-        ack_delay_ms: u64,
-    ) -> Result<(
-        SocketAddr,
-        Arc<AtomicUsize>,
-        Arc<AtomicUsize>,
-        tokio::task::JoinHandle<()>,
-    )> {
-        let l = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = l.local_addr()?;
-        let hits = Arc::new(AtomicUsize::new(0));
-        let closed = Arc::new(AtomicUsize::new(0));
-        let h_cl = hits.clone();
-        let c_cl = closed.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                let Ok((mut s, _)) = l.accept().await else {
-                    break;
-                };
-                h_cl.fetch_add(1, Relaxed);
-                let c_inner = c_cl.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 88];
-                    if s.read_exact(&mut buf).await.is_ok() {
-                        if ack_delay_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(ack_delay_ms)).await;
-                        }
-                        let _ = s.write_all(&[EGRESS_ACK_OK]).await;
-                        let mut drain = [0u8; 16];
-                        let _ = timeout(Duration::from_secs(2), s.read(&mut drain)).await;
-                    }
-                    c_inner.fetch_add(1, Relaxed);
-                });
-            }
-        });
-        Ok((addr, hits, closed, task))
-    }
 
     // 1. egress_hedge_ms = 0: slow primary (120ms) completes without starting backup hedge.
     let (p1, p1_hits, _, t1) = spawn_delay_egress(120).await?;

@@ -312,6 +312,23 @@ async fn probe_egress_separates_tcp_token_and_dc_failures() -> Result<()> {
     let p_tcp = probe_egress_endpoint(closed_addr, 2, &token, Duration::from_secs(1)).await;
     assert!(!p_tcp.tcp_reachable && !p_tcp.dc_reachable);
 
+    use crate::egress_health::BackgroundProbeOutcome::*;
+    assert_eq!(p_ok.background_outcome(), PositiveAck);
+    assert_eq!(p_dc.background_outcome(), NegativeAck);
+    assert_eq!(p_tcp.background_outcome(), TransportFailure);
+    assert_eq!(p_tok.background_outcome(), TransportFailure);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let invalid = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        socket.read_exact(&mut [0u8; 88]).await?;
+        socket.write_all(&[0x55]).await
+    });
+    let bad_reply = probe_egress_endpoint(addr, 2, &token, Duration::from_secs(2)).await;
+    timeout(Duration::from_secs(3), invalid).await???;
+    assert_eq!(bad_reply.background_outcome(), TransportFailure);
+    assert_eq!(bad_reply.token_status, "unknown");
+
     let _ = good_tx.send(());
     let _ = bad_tx.send(());
     timeout(Duration::from_secs(2), good_task).await???;

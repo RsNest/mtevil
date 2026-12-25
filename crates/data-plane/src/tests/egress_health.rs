@@ -302,12 +302,12 @@ async fn background_probe_rotates_dcs_sets_and_clears_breaker_cooldown_and_switc
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push(dc_id);
-                let ack = if flag.load(std::sync::atomic::Ordering::Relaxed) {
-                    EGRESS_ACK_OK
+                // A failed transport, not a DC-specific negative ACK, opens the node breaker.
+                if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = stream.write_all(&[EGRESS_ACK_OK]).await;
                 } else {
-                    EGRESS_ACK_ERR
-                };
-                let _ = stream.write_all(&[ack]).await;
+                    let _ = stream.shutdown().await;
+                }
             }
         }
     });

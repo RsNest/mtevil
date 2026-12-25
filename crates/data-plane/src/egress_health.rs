@@ -53,6 +53,7 @@ pub(crate) enum AckTimeoutEscalation {
 
 #[derive(Default)]
 pub(crate) struct EgressHealth {
+    pub(crate) routes: crate::smart::Routes,
     pub(crate) nodes: Vec<CooldownSlot>,
     pub(crate) node_failed: Vec<bool>,
     pub(crate) dc_slots: HashMap<(usize, i16), CooldownSlot>,
@@ -82,6 +83,7 @@ impl EgressHealth {
     pub(crate) fn new(node_count: usize) -> Self {
         Self {
             nodes: vec![CooldownSlot::default(); node_count],
+            routes: Default::default(),
             node_failed: vec![false; node_count],
             dc_slots: HashMap::new(),
             route_state: EdgeRouteState::PrimaryOk,

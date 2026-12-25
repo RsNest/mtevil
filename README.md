@@ -57,6 +57,15 @@ python3 deploy/setup.py
 В каталог установки (`~/mtevil/mtevilctl`, а также в `~/.local/bin/mtevilctl` или `/usr/local/bin/mtevilctl`) устанавливается утилита `mtevilctl`. Обновление запускается вручную; сам выход нового релиза не перезапускает работающие VPS. При замене контейнера активные звонки и загрузки могут прерваться.
 
 ```bash
+mtevilctl                        # Краткая справка
+mtevilctl help all               # Все команды и параметры
+mtevilctl help users             # Подсказка по одной команде
+mtevilctl users                  # Список пользователей (user list)
+mtevilctl users add phone        # Добавить пользователя и показать ссылку
+mtevilctl check                  # Проверить прокси (doctor)
+mtevilctl watch                  # Смотреть скорость (traffic --live)
+mtevilctl flow                   # Посмотреть общий лимит отдачи (direct и edge)
+mtevilctl routes                 # Выходные узлы (egress list)
 mtevilctl status                 # Текущая версия, роль, SNI, состояние контейнера, время работы и версия для отката
 mtevilctl link                   # Показать текущую ссылку для подключения (--sni <домен>, --user <имя>, --all)
 mtevilctl sni [домен]            # Сменить основной SNI (с сохранением работы прежних ссылок клиентов)

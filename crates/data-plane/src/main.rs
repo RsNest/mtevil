@@ -30,6 +30,7 @@ mod telemetry;
 use serde_json::json;
 
 mod access;
+mod admission;
 mod alerts;
 #[cfg(test)]
 mod alloc_profile;
@@ -38,9 +39,12 @@ mod connect;
 mod cover;
 mod egress_health;
 mod egress_server;
+mod flow;
 mod me;
+mod multipath;
 mod relay;
 mod serve;
+mod smart;
 mod ws_egress;
 
 use access::{access_lock, AccessCandidate, AccessSnapshot};
@@ -258,6 +262,7 @@ impl Args {
         }
         let role = self.role.unwrap_or(Role::Direct);
         let config = Config {
+            flow_mbps: 0,
             role,
             listen: self
                 .listen
@@ -311,6 +316,7 @@ impl Args {
             egress_accept_legacy: self
                 .egress_accept_legacy
                 .unwrap_or_else(config::default_egress_accept_legacy),
+            egress_mptcp: false,
             egress_use_mtv3: self
                 .egress_use_mtv3
                 .unwrap_or_else(config::default_egress_use_mtv3),
@@ -364,6 +370,7 @@ struct State {
     egress_probe_interval: Duration,
     egress_probe_degraded_interval: Duration,
     egress_hedge_ms: u64,
+    egress_mptcp: bool,
     egress_use_mtv3: bool,
     client_hello: Duration,
     handshake: Duration,
@@ -727,6 +734,7 @@ async fn async_main() -> Result<()> {
                         &token,
                         per_try,
                         config.egress_use_mtv3,
+                        config.egress_mptcp,
                         tls_conn.as_ref(),
                     )
                     .await;
@@ -845,7 +853,7 @@ async fn async_main() -> Result<()> {
             configured_fd_reserve(&config),
         )?;
         let allow_from = config.parsed_egress_allow_from()?;
-        let listener = bind_listener(config.listen, None)?;
+        let listener = serve::bind_transport(config.listen, None, config.egress_mptcp)?;
         let local_addr = listener.local_addr()?;
         if !config::is_loopback_or_private_ip(local_addr.ip()) {
             telemetry::event(
@@ -1006,7 +1014,7 @@ async fn async_main() -> Result<()> {
     let allowed_snis = config.allowed_snis()?;
     let proxy_protocol_allow_from = config.parsed_proxy_protocol_allow_from()?;
     let egress_count = config.egress_upstreams.len();
-    let counters = Arc::new(telemetry::Counters::default());
+    let counters = Arc::new(telemetry::Counters::with_flow(config.flow_mbps));
     counters.ensure_started();
     let alerts_file = std::env::var_os("MTEVIL_ALERTS_FILE")
         .map(PathBuf::from)
@@ -1071,6 +1079,7 @@ async fn async_main() -> Result<()> {
             config.egress_probe_degraded_interval_secs,
         ),
         egress_hedge_ms: config.egress_hedge_ms,
+        egress_mptcp: config.egress_mptcp,
         egress_use_mtv3: config.egress_use_mtv3,
         client_hello: Duration::from_secs(config.client_hello_timeout_secs),
         handshake: Duration::from_secs(config.handshake_timeout_secs),
@@ -1148,6 +1157,7 @@ async fn async_main() -> Result<()> {
             "egress_upstreams":state.egress_upstreams.len(),
             "egress_strategy":match state.egress_strategy {
                 EgressStrategy::RoundRobin => "round-robin",
+                EgressStrategy::Smart => "smart",
                 EgressStrategy::Ordered => "ordered",
             },
             "test_only":true

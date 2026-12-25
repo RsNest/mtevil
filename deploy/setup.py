@@ -78,6 +78,26 @@ def _save_legacy_config(cfg_file: Path, backup: Path, data: dict) -> None:
     replace_config(cfg_file, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode())
 
 
+def prepare_legacy_traffic(path: Path, version: str | None) -> None:
+    target = parse_semver_tag(version or "")
+    if not target or target[:2] >= (0, 7) or not path.is_file():
+        return
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        return
+    original = data.copy()
+    data.pop("egress_mptcp", None)
+    if target[:2] < (0, 6):
+        data.pop("flow_mbps", None)
+        if data.get("egress_strategy") == "smart":
+            data["egress_strategy"] = "ordered"
+    if data == original:
+        return
+    backup = path.with_name("config.json.pre-traffic-downgrade")
+    _save_legacy_config(path, backup, data)
+    print(f"Для {version} отключены новые настройки трафика. Копия сохранена в {backup.name}.")
+
+
 def strip_proxy_protocol_allow_from_for_legacy_version(
     cfg_file: Path, target_version: str | None
 ) -> tuple[bool, Path | None]:
@@ -2224,13 +2244,14 @@ def choose_egress_strategy(default_strategy: str = "ordered") -> str:
     print("\nСтратегия распределения новых подключений между узлами egress:")
     print("  1. ordered     — сначала основной egress; при сбое — резервные по порядку")
     print("  2. round-robin — равномерно по кругу между всеми egress")
-    default_strat = "2" if default_strategy == "round-robin" else "1"
-    mapping = {"1": "ordered", "ordered": "ordered", "2": "round-robin", "round-robin": "round-robin"}
+    print("  3. smart       — выбирать выход по времени подключения к каждому DC")
+    default_strat = {"smart": "3", "round-robin": "2"}.get(default_strategy, "1")
+    mapping = {"1": "ordered", "ordered": "ordered", "2": "round-robin", "round-robin": "round-robin", "smart": "smart", "3": "smart"}
     while True:
-        strat_choice = ask("Стратегия [1/2]", default_strat).lower()
+        strat_choice = ask("Стратегия [1/2/3]", default_strat).lower()
         if strat_choice in mapping:
             return mapping[strat_choice]
-        print("Некорректный выбор: введите 1 (ordered) или 2 (round-robin).")
+        print("Некорректный выбор: введите 1 (ordered), 2 (round-robin) или 3 (smart).")
 
 
 def format_status_command(deploy_dir: Path) -> str:
@@ -3332,6 +3353,7 @@ def perform_rollback(
         shutil.copyfile(deploy_dir / f"{name}.rollback", deploy_dir / name)
 
     try:
+        prepare_legacy_traffic(deploy_dir / "config.json", target_version)
         stripped, backup_path = strip_me_block_for_legacy_version(
             deploy_dir / "config.json", target_version
         )
@@ -3402,11 +3424,52 @@ def resolve_allow_prerelease(flag: bool = False) -> bool:
     fail(f"Неизвестный канал обновлений MTEVIL_CHANNEL='{ch}' (допустимо: stable или prerelease).")
 
 
+def update_after_drain(base, svc, seconds, apply_update):
+    """Stop admitting new relays on this egress generation, then wait for zero."""
+    def sample():
+        data = read_container_runtime_stats(base, svc) or {}
+        age = runtime_stats_age_ms(data)
+        if (data.get("role") != "egress" or age is None or age > RUNTIME_STATS_STALE_AFTER_MS
+                or not valid_count(data.get("started_unix_ms")) or not data["started_unix_ms"]
+                or not valid_count(data.get("active_relays")) or type(data.get("draining")) is not bool):
+            return None
+        return data
+
+    first = sample()
+    if not first or first["draining"]:
+        print(err_text("Нужен работающий egress со свежей статистикой и поддержкой --drain."), file=sys.stderr)
+        return 1
+    generation = first["started_unix_ms"]
+    marker = f"/var/lib/mtevil-replay/drain-{generation}"
+    cmd = base + ["exec", "-T", svc]
+    deadline = time.monotonic() + seconds
+    if run(cmd + ["/bin/mkdir", marker], check=False).returncode:
+        print(err_text("Не удалось начать ожидание. Проверьте параллельные обновления."), file=sys.stderr)
+        return 1
+    try:
+        print("Новые подключения требуют другого выхода. Жду завершения активных потоков.", flush=True)
+        while time.monotonic() < deadline:
+            current = sample()
+            if not current or current["started_unix_ms"] != generation:
+                print(err_text("Нет свежей статистики исходного процесса. Перезапуск отменён."), file=sys.stderr)
+                return 1
+            if (current["draining"] and not current["active_relays"]
+                    and current["ts_unix_ms"] > first["ts_unix_ms"] and time.monotonic() < deadline):
+                return apply_update()
+            time.sleep(1)
+        print(err_text("Время ожидания истекло. Контейнер не перезапускался."), file=sys.stderr)
+        return 1
+    finally:
+        if run(cmd + ["/bin/rmdir", marker], check=False).returncode:
+            print(warn_text("Проверьте маркер ожидания. Ограничение истекает через 15 минут."), file=sys.stderr)
+
+
 def run_update_command(
     deploy_dir: Path,
     target_version_override: str | None = None,
     *,
     reexec: bool = False,
+    drain: int | None = None,
     allow_prerelease: bool = False,
     proxy_protocol_allow_from: list[str] | None = None,
 ) -> int:
@@ -3454,6 +3517,11 @@ def run_update_command(
 
     if parse_semver_tag(target_version) is None:
         print(err_text(f"Недопустимый тег релиза: {target_version}"), file=sys.stderr)
+        return 1
+
+    if drain is not None and (role != "egress" or not 5 <= drain <= 600
+                              or parse_semver_tag(target_version)[:2] < (0, 7)):
+        print(err_text("--drain требует egress, целевую версию от 0.7 и ожидание от 5 до 600 секунд."), file=sys.stderr)
         return 1
 
     target_image = explicit_image or f"ghcr.io/{repo_lower}:{target_version}"
@@ -3512,6 +3580,8 @@ def run_update_command(
             target_version,
             "--reexec",
         ]
+        if drain is not None:
+            reexec_argv.extend(["--drain", str(drain)])
         if explicit_image:
             reexec_argv.extend(["--image", explicit_image])
         if proxy_protocol_allow_from:
@@ -3522,8 +3592,9 @@ def run_update_command(
     # checksum and syntax checks, immediately before handing off to them.
     original = None
     try:
-        if not version_supports_proxy_protocol_allow_from(target_version):
+        if cfg_file.is_file():
             original = cfg_file.read_bytes()
+        prepare_legacy_traffic(cfg_file, target_version)
         stripped_me, me_backup = strip_me_block_for_legacy_version(cfg_file, target_version)
         if stripped_me and me_backup is not None:
             print(
@@ -3623,62 +3694,68 @@ def run_update_command(
         )
         return 1
 
-    # Save rollback snapshot of the currently working version, image tag, and config before modifying anything.
-    try:
-        save_rollback_snapshot(
-            deploy_dir,
-            project,
-            cur_version,
-            cur_image_ref,
-            cur_image_id,
-            cur_digest,
-        )
-        if orig_cfg_bytes_before_pp is not None:
-            (deploy_dir / "config.json.rollback").write_bytes(orig_cfg_bytes_before_pp)
-    except Exception as exc:
-        print(err_text(str(exc)), file=sys.stderr)
-        return 1
-
-    strip_legacy_default_mss(cfg_file)
-    migrated_v02 = migrate_compose_and_replay_on_update(deploy_dir, cfg_file, compose_file)
-    orig_env_text = env_file.read_text(encoding="utf-8", errors="ignore")
-    env_file.write_text(set_env_image(orig_env_text, target_image), encoding="utf-8")
-
-    base = compose_cmd(deploy_dir, project)
-    if migrated_v02:
-        copy_legacy_replay_bin_to_replay_volume(base)
-    up_proc = run(base + ["up", "-d", "--no-build", "--force-recreate", compose_service(base)], check=False)
-    if up_proc.returncode != 0:
-        detail = (up_proc.stderr or up_proc.stdout or "").strip()
-        print(err_text(f"Не удалось запустить новый контейнер ({target_version}): {detail}"), file=sys.stderr)
-        print(warn_text("Автоматический возврат предыдущей рабочей версии..."), file=sys.stderr)
-        perform_rollback(deploy_dir, auto_from_failed_update=True, verify_e2e=True, probe_image_hint=target_image)
-        return 1
-
-    try:
-        wait_healthy(base)
-    except TimeoutError:
-        print(err_text(f"Новый контейнер ({target_version}) не перешёл в статус healthy за 45 секунд."), file=sys.stderr)
-        print_failed_container_logs(base)
-        print(warn_text("Автоматический возврат предыдущей рабочей версии..."), file=sys.stderr)
-        perform_rollback(deploy_dir, auto_from_failed_update=True, verify_e2e=True, probe_image_hint=target_image)
-        return 1
-
-    if os.environ.get("MTEVIL_SKIP_E2E_PROBE") != "1":
-        print("Сквозная проверка прохождения запроса к Telegram через обновлённый прокси...")
-        e2e_ok, e2e_detail = verify_telegram_e2e(base, attempts=3, delay_s=2.0, fallback_probe_image=target_image)
-        if not e2e_ok:
-            print(
-                err_text(f"Сквозная проверка Telegram не прошла 3 раза подряд ({target_version}): {e2e_detail}"),
-                file=sys.stderr,
+    def activate():
+        # Save rollback snapshot of the currently working version, image tag, and config before modifying anything.
+        try:
+            save_rollback_snapshot(
+                deploy_dir,
+                project,
+                cur_version,
+                cur_image_ref,
+                cur_image_id,
+                cur_digest,
             )
+            if orig_cfg_bytes_before_pp is not None:
+                (deploy_dir / "config.json.rollback").write_bytes(orig_cfg_bytes_before_pp)
+        except Exception as exc:
+            print(err_text(str(exc)), file=sys.stderr)
+            return 1
+
+        strip_legacy_default_mss(cfg_file)
+        migrated_v02 = migrate_compose_and_replay_on_update(deploy_dir, cfg_file, compose_file)
+        orig_env_text = env_file.read_text(encoding="utf-8", errors="ignore")
+        env_file.write_text(set_env_image(orig_env_text, target_image), encoding="utf-8")
+
+        base = compose_cmd(deploy_dir, project)
+        if migrated_v02:
+            copy_legacy_replay_bin_to_replay_volume(base)
+        up_proc = run(base + ["up", "-d", "--no-build", "--force-recreate", compose_service(base)], check=False)
+        if up_proc.returncode != 0:
+            detail = (up_proc.stderr or up_proc.stdout or "").strip()
+            print(err_text(f"Не удалось запустить новый контейнер ({target_version}): {detail}"), file=sys.stderr)
             print(warn_text("Автоматический возврат предыдущей рабочей версии..."), file=sys.stderr)
             perform_rollback(deploy_dir, auto_from_failed_update=True, verify_e2e=True, probe_image_hint=target_image)
             return 1
-        print(ok_text(f"Сквозная проверка Telegram пройдена ({e2e_detail})."))
 
-    print(ok_text(f"Обновление завершено: работает версия {target_version} (контейнер исправен)."))
-    return 0
+        try:
+            wait_healthy(base)
+        except TimeoutError:
+            print(err_text(f"Новый контейнер ({target_version}) не перешёл в статус healthy за 45 секунд."), file=sys.stderr)
+            print_failed_container_logs(base)
+            print(warn_text("Автоматический возврат предыдущей рабочей версии..."), file=sys.stderr)
+            perform_rollback(deploy_dir, auto_from_failed_update=True, verify_e2e=True, probe_image_hint=target_image)
+            return 1
+
+        if os.environ.get("MTEVIL_SKIP_E2E_PROBE") != "1":
+            print("Сквозная проверка прохождения запроса к Telegram через обновлённый прокси...")
+            e2e_ok, e2e_detail = verify_telegram_e2e(base, attempts=3, delay_s=2.0, fallback_probe_image=target_image)
+            if not e2e_ok:
+                print(
+                    err_text(f"Сквозная проверка Telegram не прошла 3 раза подряд ({target_version}): {e2e_detail}"),
+                    file=sys.stderr,
+                )
+                print(warn_text("Автоматический возврат предыдущей рабочей версии..."), file=sys.stderr)
+                perform_rollback(deploy_dir, auto_from_failed_update=True, verify_e2e=True, probe_image_hint=target_image)
+                return 1
+            print(ok_text(f"Сквозная проверка Telegram пройдена ({e2e_detail})."))
+
+        print(ok_text(f"Обновление завершено: работает версия {target_version} (контейнер исправен)."))
+        return 0
+
+    if drain is None:
+        return activate()
+    live = compose_cmd(deploy_dir, project)
+    return update_after_drain(live, compose_service(live), drain, activate)
 
 
 def format_bytes_ru(num_bytes: int | float | None) -> str:
@@ -4396,8 +4473,7 @@ def doctor_report(deploy_dir: Path, *, all_dcs: bool = False, media: int | None 
 
     # Allowlist numbers only. Probe errors and raw container output can contain private details.
     stats = read_container_runtime_stats(base, svc) or {}
-    report = {"role": role, "https": None, "certificate_days": None,
-              "me": _me_summary(role, cfg, stats)}
+    report = {"role": role, "https": None, "certificate_days": None}
     stats_age_ms = runtime_stats_age_ms(stats)
     stats_stale = stats_age_ms is not None and stats_age_ms > RUNTIME_STATS_STALE_AFTER_MS
     if stats_stale:
@@ -4418,10 +4494,16 @@ def doctor_report(deploy_dir: Path, *, all_dcs: bool = False, media: int | None 
             else:
                 time.sleep(media)
             after = read_container_runtime_stats(base, svc)
-            report["media"] = observed_window(stats, checkpoint, after)
-            stats = after or {}
+            age = runtime_stats_age_ms(after)
+            if age is not None and age > RUNTIME_STATS_STALE_AFTER_MS:
+                report["stats_stale_ms"] = age
+                report["media"] = {"error": "stale_stats"}
+            else:
+                report["media"] = observed_window(stats, checkpoint, after)
+            stats = {} if report["media"].get("error") == "stale_stats" else (after or {})
         else:
             report["media"] = {"error": "missing_stats"}
+    report["me"] = _me_summary(role, cfg, stats)
     report["counters"] = {k: stats[k] for k in DOCTOR_COUNTERS if type(stats.get(k)) is int}
     bind = str(saved.get("MTEVIL_BIND") or "")
     port = str(saved.get("MTEVIL_PORT") or "")
@@ -4561,6 +4643,8 @@ def run_status_command(deploy_dir: Path) -> int:
         else:
             print(f"  Порт и сеть:       {bind_val}:{port_val} ({net_mode_label})")
     if role in ("direct", "edge"):
+        if saved_cfg.get("flow_mbps"):
+            print(f"  Отдача клиентам:   до {saved_cfg['flow_mbps']} Мбит/с суммарно")
         cur_sni = str(saved_cfg.get("sni") or "").strip()
         if cur_sni:
             extra_snis = [s for s in read_allowed_snis_from_volume(base) if s != cur_sni.lower()]
@@ -4739,6 +4823,10 @@ def render_traffic_snapshot(
         ])
         return "\n".join(lines)
 
+    if valid_count(stats.get("flow_mbps")) and stats["flow_mbps"]:
+        lines.append(f"  Отдача клиентам:   до {stats['flow_mbps']} Мбит/с суммарно")
+        if valid_count(stats.get("flow_waits")):
+            lines.append(f"  Пауз при выдаче:   {stats['flow_waits']} по лимиту скорости")
     active = stats.get("active_sessions")
     completed = stats.get("completed_sessions")
     failed = stats.get("failed_sessions")
@@ -5836,6 +5924,17 @@ def _apply_updated_config_safely(
     return True, "контейнер перезапущен и исправен"
 
 
+def confirmed_routes(output: str, expected: int) -> bool:
+    try:
+        replies = json.loads(output)
+    except ValueError:
+        return False
+    return (isinstance(replies, list) and len(replies) == expected and expected > 0
+            and all(isinstance(item, dict) and item.get("dc_tested") == 2
+                    and item.get("dc_reachable") is True and item.get("status") == "ok"
+                    for item in replies))
+
+
 def run_egress_command(
     deploy_dir: Path,
     action: str = "list",
@@ -5895,6 +5994,9 @@ def run_egress_command(
             if proc.stderr.strip():
                 print(proc.stderr.strip(), file=sys.stderr)
             print(err_text("Один или несколько узлов egress не прошли проверку."), file=sys.stderr)
+            return 1
+        if not confirmed_routes(proc.stdout, len(upstreams)):
+            print(err_text("Не все маршруты подтвердили доступность DC 2."), file=sys.stderr)
             return 1
         print(ok_text("Все узлы egress ответили успешно (DC 2)."))
         return 0
@@ -5999,8 +6101,8 @@ def run_egress_command(
         return 0
 
     if act == "strategy":
-        if target not in ("ordered", "round-robin"):
-            print(err_text("Укажите стратегию: mtevilctl egress strategy <ordered|round-robin>"), file=sys.stderr)
+        if target not in ("ordered", "round-robin", "smart"):
+            print(err_text("Укажите стратегию: mtevilctl egress strategy <ordered|round-robin|smart>"), file=sys.stderr)
             return 1
         new_cfg = copy.deepcopy(saved_cfg)
         new_cfg["egress_strategy"] = target
@@ -6033,11 +6135,205 @@ def run_egress_command(
 
     print(
         err_text(
-            f"Неизвестное действие '{action}'. Используйте: list, add <адрес>, del <адрес>, strategy <ordered|round-robin>, hedge <мс> или check."
+            f"Неизвестное действие '{action}'. Используйте: list, add <адрес>, del <адрес>, strategy <ordered|round-robin|smart>, hedge <мс> или check."
         ),
         file=sys.stderr,
     )
     return 1
+
+
+def cluster_report(root: Path) -> int:
+    """Machine-readable local report. Never forward raw runtime or Docker output."""
+    saved = load_existing_defaults(root)
+    if saved.get("config", {}).get("role") != "egress":
+        return 1
+    project = str(saved.get("MTEVIL_PROJECT") or "mtevil-egress")
+    base = compose_cmd(root, project)
+    svc = compose_service(base)
+    cid = run(base + ["ps", "-q", svc], check=False).stdout.strip()
+    _, _, version = inspect_current_deployment(root, project, str(saved.get("MTEVIL_IMAGE") or ""))
+    data = read_container_runtime_stats(base, svc) or {}
+    age = runtime_stats_age_ms(data)
+    if (not cid or not parse_semver_tag(version or "") or data.get("role") != "egress"
+            or age is None or age > RUNTIME_STATS_STALE_AFTER_MS
+            or not valid_count(data.get("active_relays")) or type(data.get("draining")) is not bool):
+        return 1
+    print(json.dumps(dict(instance=hashlib.sha256(cid.encode()).hexdigest()[:24],
+                          version=version, active=data["active_relays"], draining=data["draining"])))
+    return 0
+
+
+def cluster_host(alias):
+    return isinstance(alias, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}", alias)
+
+
+def cluster_remote(alias, version=None):
+    if not cluster_host(alias) or (version is not None and not SEMVER_TAG_RE.fullmatch(version)):
+        raise ValueError("Некорректный узел или тег.")
+    # All variable input is allowlisted. No remote paths or free-form shell fragments.
+    action = "cluster report" if version is None else f"update --drain 120 --version {version}"
+    cmd = ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=8",
+           "-oForwardAgent=no", "-oClearAllForwardings=yes", "--", alias,
+           'exec "$HOME/mtevil/mtevilctl" ' + action]
+    try:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=30 if version is None else 900)
+    except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"{alias} не ответил. Проверьте SSH и состояние узла.") from exc
+    if proc.returncode:
+        raise ValueError(f"{alias} не выполнил команду. Проверьте SSH, версию и состояние egress.")
+    if version is not None:
+        return
+    try:
+        info = json.loads(proc.stdout)
+        if (isinstance(info, dict) and re.fullmatch("[a-f0-9]{24}", str(info.get("instance")))
+                and isinstance(info.get("version"), str) and SEMVER_TAG_RE.fullmatch(info["version"])
+                and valid_count(info.get("active")) and type(info.get("draining")) is bool):
+            return info
+    except ValueError:
+        pass
+    raise ValueError(f"{alias} вернул некорректный отчёт.")
+
+
+def cluster_rollout(root, hosts, target):
+    parsed = parse_semver_tag(target) if SEMVER_TAG_RE.fullmatch(target) else None
+    routes = load_existing_defaults(root).get("config", {}).get("egress_upstreams", [])
+    if not parsed or parsed[:2] < (0, 7) or len(hosts) < 2 or len(set(routes)) < 2:
+        raise ValueError("Нужны версия от v0.7.0, два SSH-узла и два маршрута на edge.")
+    def ready():
+        info = [cluster_remote(host) for host in hosts]
+        if len({item["instance"] for item in info}) != len(hosts) or any(i["draining"] for i in info):
+            raise ValueError("Обнаружен повторный узел или активное обслуживание.")
+        if any(parse_semver_tag(i["version"]) > parsed for i in info):
+            raise ValueError("Групповое обновление не поддерживает понижение версии.")
+        if run_egress_command(root, "check", None):
+            raise ValueError("Проверка маршрутов с edge не пройдена.")
+        return info
+    state = ready()
+    for index, alias in enumerate(hosts):
+        if parse_semver_tag(state[index]["version"]) == parsed:
+            continue
+        print(f"Обновляю {alias} до {target}.", flush=True)
+        cluster_remote(alias, target)
+        state = ready()
+        if parse_semver_tag(state[index]["version"]) != parsed:
+            raise ValueError(f"{alias} не подтвердил новую версию. Обновление остановлено.")
+    print("Все выходы подтвердили версию и прошли проверку.")
+    return 0
+
+
+def run_cluster_command(root, args):
+    import fcntl
+    if args == ["report"]:
+        return cluster_report(root)
+    if not root.is_dir():
+        print(err_text("Не найден каталог установки."), file=sys.stderr)
+        return 1
+    try:
+        with (root / ".cluster.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            path = root / "cluster.json"
+            hosts = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+            if (not isinstance(hosts, list) or not all(cluster_host(x) for x in hosts)
+                    or len(hosts) != len(set(hosts))):
+                raise ValueError("Проверьте список SSH-узлов в cluster.json.")
+            if args in ([], ["status"]):
+                if not hosts:
+                    print("Нет выходов. Добавьте узел командой mtevilctl cluster join <имя SSH>.")
+                failed = False
+                for host in hosts:
+                    try:
+                        data = cluster_remote(host)
+                        phase = "обслуживание" if data["draining"] else "в работе"
+                        print(f"{host:20} {data['version']:14} {phase} · потоков {data['active']}")
+                    except ValueError as exc:
+                        print(str(exc), file=sys.stderr)
+                        failed = True
+                return int(failed)
+            if len(args) == 2 and args[0] == "update":
+                return cluster_rollout(root, hosts, args[1])
+            if len(args) != 2 or args[0] not in ("join", "remove") or not cluster_host(args[1]):
+                raise ValueError("Используйте mtevilctl help cluster.")
+            action, host = args
+            if action == "join" and host not in hosts:
+                cluster_remote(host)
+                hosts.append(host)
+            elif action == "remove" and host in hosts:
+                hosts.remove(host)
+            with tempfile.TemporaryDirectory(dir=root) as tmp:
+                staged = Path(tmp) / "members"
+                staged.write_text(json.dumps(hosts, indent=2) + "\n", encoding="utf-8")
+                staged.chmod(0o600)
+                staged.replace(path)
+            print(f"Узлов в списке управления — {len(hosts)}.")
+            return 0
+    except BlockingIOError:
+        print(err_text("Уже выполняется другая операция с группой."), file=sys.stderr)
+    except (ValueError, OSError) as exc:
+        print(err_text(str(exc)), file=sys.stderr)
+    return 1
+
+
+def run_transport_command(deploy_dir: Path, command: str, args: list[str]) -> int:
+    path = deploy_dir / "config.json"
+    if not path.is_file():
+        print(err_text(f"Нет конфигурации в {deploy_dir}."), file=sys.stderr)
+        return 1
+    try:
+        original = path.read_text(encoding="utf-8")
+        cfg = json.loads(original)
+        if not isinstance(cfg, dict):
+            raise ValueError
+    except (OSError, ValueError):
+        print(err_text("Не удалось прочитать config.json."), file=sys.stderr)
+        return 1
+    role = cfg.get("role", "direct")
+    multipath = command == "multipath"
+    field = "egress_mptcp" if multipath else "flow_mbps"
+    current = cfg.get(field, False if multipath else 0)
+    if multipath:
+        if role != "egress" and not any("://" not in u for u in cfg.get("egress_upstreams", [])):
+            print("Multipath применим к egress и edge с TCP-выходом.", file=sys.stderr)
+            return 1
+        if not args:
+            print("Multipath TCP включён в конфигурации." if current else "Multipath TCP выключен.")
+            return 0
+        if args not in (["on"], ["off"]):
+            print("Используйте mtevilctl multipath on или off.", file=sys.stderr)
+            return 2
+        value = args[0] == "on"
+    else:
+        if role == "egress":
+            print("Настройте отдачу на входном сервере (direct или edge).", file=sys.stderr)
+            return 1
+        if not args:
+            print(f"Общая отдача клиентам до {current} Мбит/с." if current else "Отдача клиентам без ограничения.")
+            return 0
+        if len(args) != 1 or (args[0] != "off" and not re.fullmatch(r"[1-9][0-9]{0,3}|10000", args[0])):
+            print("Используйте mtevilctl flow <1–10000 Мбит/с|off>.", file=sys.stderr)
+            return 2
+        value = 0 if args[0] == "off" else int(args[0])
+    if current == value:
+        print("Настройка уже действует в конфигурации.")
+        return 0
+    if value:
+        cfg[field] = value
+    else:
+        cfg.pop(field, None)
+    if not all((deploy_dir / name).is_file() for name in (".env", "compose.yaml")):
+        print(err_text(f"Существующая установка не найдена в {deploy_dir}."), file=sys.stderr)
+        return 1
+    check_prerequisites()
+    saved = load_existing_defaults(deploy_dir)
+    project = str(saved.get("MTEVIL_PROJECT") or f"mtevil-{role}")
+    base = compose_cmd(deploy_dir, project)
+    print("Применение настроек пересоздаст запущенный контейнер.")
+    ok, msg = _apply_updated_config_safely(deploy_dir, base, compose_service(base), path, original, cfg)
+    if not ok:
+        print(err_text(msg), file=sys.stderr)
+        return 1
+    print(ok_text(msg))
+    return 0
 
 
 def run_tuning_command(
@@ -6145,6 +6441,9 @@ def main(argv: list[str] | None = None) -> int:
             "adtag",
             "egress",
             "tuning",
+            "flow",
+            "multipath",
+            "cluster",
         ),
         default="wizard",
         help="Action to perform: wizard (default), setup, status, doctor, update, rollback, traffic, link, sni, user, adtag, egress, tuning",
@@ -6217,6 +6516,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Use Docker host networking (for Linux hosts with policy-routed mesh/VPN egress)",
     )
+    parser.add_argument("--drain", type=int, help="Seconds to wait for active egress relays before update")
     parser.add_argument("--version", type=str, default=None, help="Target release version override for update")
     parser.add_argument("--prerelease", action="store_true", help="Allow selecting alpha/beta/rc prereleases in update")
     parser.add_argument("--reexec", action="store_true", help=argparse.SUPPRESS)
@@ -6241,6 +6541,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Trusted source CIDR(s) allowed to send PROXY protocol v2 headers (comma-separated or repeatable)",
     )
     args = parser.parse_args(argv)
+    if args.drain is not None and args.command != "update":
+        parser.error("--drain используется только с update")
     if args.compare:
         if args.command != "doctor" or args.media is not None or args.all_dcs:
             parser.error("--compare используется отдельно от --media и --all-dcs в команде doctor")
@@ -6257,7 +6559,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     repo_root = Path(__file__).resolve().parent.parent
-    if args.command in ("status", "doctor", "update", "rollback", "traffic", "traf", "link", "sni", "user", "adtag", "egress", "tuning"):
+    if args.command in ("status", "doctor", "update", "rollback", "traffic", "traf", "link", "sni", "user", "adtag", "egress", "tuning", "flow", "multipath", "cluster"):
         deploy_dir = (args.dir or default_deploy_dir(repo_root)).resolve()
         if args.command == "doctor":
             return run_doctor_command(deploy_dir, args.json, all_dcs=args.all_dcs, media=args.media)
@@ -6268,6 +6570,7 @@ def main(argv: list[str] | None = None) -> int:
                 deploy_dir,
                 target_version_override=args.version,
                 reexec=args.reexec,
+                drain=args.drain,
                 allow_prerelease=args.prerelease,
                 proxy_protocol_allow_from=cli_pp_allow_from,
             )
@@ -6297,6 +6600,10 @@ def main(argv: list[str] | None = None) -> int:
             sub_action = args.extra[0] if len(args.extra) >= 1 else "list"
             sub_val = args.extra[1] if len(args.extra) >= 2 else None
             return run_egress_command(deploy_dir, sub_action, sub_val, force=args.force)
+        if args.command == "cluster":
+            return run_cluster_command(deploy_dir, args.extra)
+        if args.command in ("flow", "multipath"):
+            return run_transport_command(deploy_dir, args.command, args.extra)
         if args.command == "tuning":
             return run_tuning_command(
                 deploy_dir,
@@ -7048,7 +7355,7 @@ def main(argv: list[str] | None = None) -> int:
                 upstreams.append(
                     ask_validated("Резервный адрес egress (IP:port или wss://host/path)", validate_egress_upstream)
                 )
-            default_strat = "round-robin" if saved_cfg.get("egress_strategy") == "round-robin" else "ordered"
+            default_strat = str(saved_cfg.get("egress_strategy") or "ordered")
             strategy = choose_egress_strategy(default_strat)
             config_data = {
                 "role": "edge",
@@ -7186,6 +7493,13 @@ def main(argv: list[str] | None = None) -> int:
             f"MTEVIL_TPROXY_ADMIN={tproxy_admin_ep}\n"
             + (f"MTEVIL_TPROXY_IMAGE={tproxy_image_override}\n" if tproxy_image_override else "")
         )
+    if saved_cfg.get("egress_mptcp") and (config_data.get("role") == "egress"
+            or any("://" not in u for u in config_data.get("egress_upstreams", []))):
+        config_data["egress_mptcp"] = True
+    else:
+        config_data.pop("egress_mptcp", None)
+    if config_data.get("role") != "egress" and saved_cfg.get("flow_mbps"):
+        config_data["flow_mbps"] = saved_cfg["flow_mbps"]
     cfg_text = json.dumps(config_data, indent=2) + "\n"
 
     cand_base = compose_cmd(deploy_dir, project, "compose.candidate.yaml", ".env.candidate")

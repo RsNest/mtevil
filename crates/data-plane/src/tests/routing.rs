@@ -76,6 +76,7 @@ async fn allowed_sni_file_accepts_previous_and_current_sni_without_breaking_link
     std::fs::write(&allowed_path, "example.com\nvk.com\n")?;
 
     let cfg = Config {
+        flow_mbps: 0,
         role: Role::Direct,
         listen: "127.0.0.1:24443".parse()?,
         secret_file: Some(sec_path),
@@ -111,6 +112,7 @@ async fn allowed_sni_file_accepts_previous_and_current_sni_without_breaking_link
         egress_probe_degraded_interval_secs: config::default_egress_probe_degraded_interval_secs(),
         egress_hedge_ms: config::default_egress_hedge_ms(),
         egress_accept_legacy: config::default_egress_accept_legacy(),
+        egress_mptcp: false,
         egress_use_mtv3: config::default_egress_use_mtv3(),
         egress_allow_from: Vec::new(),
         egress_max_failed_per_ip: config::default_egress_max_failed_per_ip(),

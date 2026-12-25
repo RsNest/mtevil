@@ -129,6 +129,7 @@ pub enum Role {
 pub enum EgressStrategy {
     #[default]
     RoundRobin,
+    Smart,
     Ordered,
 }
 
@@ -140,6 +141,10 @@ pub struct NamedSecret {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub egress_mptcp: bool,
+    #[serde(default)]
+    pub flow_mbps: u32,
     #[serde(default)]
     pub role: Role,
     #[serde(default = "default_listen")]
@@ -489,6 +494,23 @@ impl Config {
         Ok(config)
     }
     pub fn validate(&self) -> Result<()> {
+        if self.egress_mptcp {
+            ensure!(
+                self.role == Role::Egress || self.egress_upstreams.iter().any(|ep| !ep.is_ws()),
+                "egress_mptcp requires egress or a TCP upstream"
+            );
+            if self.role == Role::Egress {
+                crate::multipath::socket(self.listen, true)
+                    .context("egress_mptcp listener unavailable")?;
+            } else {
+                for ep in &self.egress_upstreams {
+                    if let crate::ws_egress::EgressEndpoint::Tcp(addr) = ep {
+                        crate::multipath::socket(*addr, true)
+                            .context("egress_mptcp unavailable")?;
+                    }
+                }
+            }
+        }
         ensure!(
             (1..=4096).contains(&self.max_connections),
             "max-connections must be 1..4096"
@@ -526,6 +548,10 @@ impl Config {
             (1..=3600).contains(&self.egress_probe_degraded_interval_secs)
                 && self.egress_probe_degraded_interval_secs <= self.egress_probe_interval_secs,
             "egress_probe_degraded_interval_secs must be 1..=egress_probe_interval_secs"
+        );
+        ensure!(
+            self.flow_mbps <= 10000 && (self.role != Role::Egress || self.flow_mbps == 0),
+            "flow_mbps must be 0..=10000 on direct/edge only"
         );
         ensure!(
             self.egress_hedge_ms <= 30_000,

@@ -13,16 +13,16 @@ pub(crate) fn format_edge_alert_message(ev: &EdgeAlertEvent) -> String {
     if ev.reason == "background_egress_probe_dc2" {
         return match ev.next {
             EdgeRouteState::PrimaryOk => {
-                "Фоновая проверка DC2: доступность egress восстановилась.".into()
+                "Фоновая проверка маршрутов Telegram — доступность egress восстановилась.".into()
             }
             EdgeRouteState::FailoverBackup(_) => format!(
-                "Фоновая проверка DC2: основной egress ({}) недоступен, резервный отвечает.",
+                "Фоновая проверка маршрутов Telegram — основной egress ({}) недоступен, резервный отвечает.",
                 ev.primary
             ),
             EdgeRouteState::Degraded { healthy, total } => {
-                format!("Фоновая проверка DC2: доступно egress {healthy} из {total}.")
+                format!("Фоновая проверка маршрутов Telegram — доступно egress {healthy} из {total}.")
             }
-            EdgeRouteState::AllDown => "Фоновая проверка DC2: все egress недоступны.".into(),
+            EdgeRouteState::AllDown => "Фоновая проверка маршрутов Telegram — все egress недоступны.".into(),
         };
     }
     match ev.next {
@@ -47,6 +47,7 @@ pub(crate) fn format_edge_alert_message(ev: &EdgeAlertEvent) -> String {
                 "Основной egress ({}) восстановился — трафик вернулся на основной выход.",
                 ev.primary
             ),
+            EgressStrategy::Smart => "Все узлы egress снова доступны в режиме smart.".to_string(),
             EgressStrategy::RoundRobin => {
                 "Все узлы egress снова доступны в режиме round-robin.".to_string()
             }
@@ -232,6 +233,7 @@ pub(crate) async fn monitor_edge_egress(state: Arc<State>, period: Duration) {
         for (idx, endpoint) in state.egress_upstreams.iter().cloned().enumerate() {
             let token = state.egress_token;
             let use_mtv3 = state.egress_use_mtv3;
+            let multipath = state.egress_mptcp;
             let tls_conn = state.ws_pool.as_ref().map(|p| p.tls_connector().clone());
             probes.spawn(async move {
                 let limit = Duration::from_secs(4);
@@ -243,28 +245,25 @@ pub(crate) async fn monitor_edge_egress(state: Arc<State>, period: Duration) {
                         &token,
                         limit,
                         use_mtv3,
+                        multipath,
                         tls_conn.as_ref(),
                     ),
                 )
                 .await
                 {
-                    Ok(probe) if probe.dc_reachable => BackgroundProbeOutcome::PositiveAck,
-                    Ok(probe) if probe.tcp_reachable && probe.token_status == "ok" => {
-                        BackgroundProbeOutcome::NegativeAck
-                    }
-                    _ => BackgroundProbeOutcome::TransportFailure,
+                    Ok(probe) => probe.background_outcome(),
+                    Err(_) => BackgroundProbeOutcome::TransportFailure,
                 };
                 (idx, outcome)
             });
         }
         let mut available = vec![false; state.egress_upstreams.len()];
-        let mut any_degraded = false;
+
         while let Some(result) = probes.join_next().await {
             if let Ok((idx, outcome)) = result {
-                available[idx] = outcome != BackgroundProbeOutcome::TransportFailure;
-                if outcome != BackgroundProbeOutcome::PositiveAck {
-                    any_degraded = true;
-                }
+                // Alerts reflect the tested route. Only a transport failure
+                // should open the breaker for unrelated DCs on this node.
+                available[idx] = outcome == BackgroundProbeOutcome::PositiveAck;
                 EgressHealth::apply_background_probe(
                     &state.egress_health,
                     idx,
@@ -275,7 +274,7 @@ pub(crate) async fn monitor_edge_egress(state: Arc<State>, period: Duration) {
                 );
             }
         }
-        let any_down = any_degraded || available.iter().any(|ok| !*ok);
+        let any_down = available.iter().any(|ok| !*ok);
         next_wait = if any_down {
             state.egress_probe_degraded_interval.min(period)
         } else {

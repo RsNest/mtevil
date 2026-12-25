@@ -58,6 +58,7 @@ async fn probe_telegram_e2e_verifies_handshake_and_res_pq_reply() -> Result<()> 
     std::fs::write(&sec_path, format!("{}\n", hex::encode(secret())))?;
 
     let cfg = Config {
+        flow_mbps: 0,
         role: Role::Direct,
         listen: proxy_addr,
         secret_file: Some(sec_path),
@@ -93,6 +94,7 @@ async fn probe_telegram_e2e_verifies_handshake_and_res_pq_reply() -> Result<()> 
         egress_probe_degraded_interval_secs: config::default_egress_probe_degraded_interval_secs(),
         egress_hedge_ms: config::default_egress_hedge_ms(),
         egress_accept_legacy: config::default_egress_accept_legacy(),
+        egress_mptcp: false,
         egress_use_mtv3: config::default_egress_use_mtv3(),
         egress_allow_from: Vec::new(),
         egress_max_failed_per_ip: config::default_egress_max_failed_per_ip(),
@@ -205,6 +207,19 @@ async fn background_egress_alerts_without_client_traffic() -> Result<()> {
         }
     };
     wait_for_route(EdgeRouteState::FailoverBackup(1)).await?;
+    {
+        let health = cfg.egress_health.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(health.nodes[0].until.is_none());
+        assert!(!health.node_failed[0]);
+        assert!(health
+            .dc_slots
+            .get(&(0, 2))
+            .is_some_and(|s| s.until.is_some()));
+        assert!(health
+            .dc_slots
+            .get(&(0, 4))
+            .is_some_and(|s| s.until.is_some()));
+    }
     primary_up.store(true, std::sync::atomic::Ordering::Relaxed);
     wait_for_route(EdgeRouteState::PrimaryOk).await?;
 
