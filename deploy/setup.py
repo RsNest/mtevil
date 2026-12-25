@@ -68,6 +68,16 @@ def version_supports_proxy_protocol_allow_from(version: str | None) -> bool:
     return parsed[:3] >= (0, 4, 1)
 
 
+def _save_legacy_config(cfg_file: Path, backup: Path, data: dict) -> None:
+    # Never expose a backup with permissions derived from the caller's umask.
+    with tempfile.TemporaryDirectory(dir=cfg_file.parent) as td:
+        staged = Path(td) / "backup"
+        staged.write_bytes(cfg_file.read_bytes())
+        staged.chmod(0o600)
+        staged.replace(backup)
+    replace_config(cfg_file, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode())
+
+
 def strip_proxy_protocol_allow_from_for_legacy_version(
     cfg_file: Path, target_version: str | None
 ) -> tuple[bool, Path | None]:
@@ -80,15 +90,8 @@ def strip_proxy_protocol_allow_from_for_legacy_version(
     if not isinstance(data, dict) or "proxy_protocol_allow_from" not in data:
         return False, None
     backup_path = cfg_file.with_name(f"{cfg_file.name}.pre-pp-downgrade")
-    backup_path.write_text(raw, encoding="utf-8")
-    try:
-        os.chmod(backup_path, 0o600)
-    except OSError:
-        pass
-    data.pop("proxy_protocol_allow_from", None)
-    tmp = cfg_file.with_name(f".{cfg_file.name}.tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, cfg_file)
+    data.pop("proxy_protocol_allow_from")
+    _save_legacy_config(cfg_file, backup_path, data)
     return True, backup_path
 
 
@@ -104,15 +107,8 @@ def strip_me_block_for_legacy_version(
     if not isinstance(data, dict) or "me" not in data:
         return False, None
     backup_path = cfg_file.with_name(f"{cfg_file.name}.pre-me-downgrade")
-    backup_path.write_text(raw, encoding="utf-8")
-    try:
-        os.chmod(backup_path, 0o600)
-    except OSError:
-        pass
-    data.pop("me", None)
-    tmp = cfg_file.with_name(f".{cfg_file.name}.tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, cfg_file)
+    data.pop("me")
+    _save_legacy_config(cfg_file, backup_path, data)
     return True, backup_path
 
 
@@ -3467,28 +3463,7 @@ def run_update_command(
         print(ok_text(f"Уже установлена актуальная версия {target_version}. Перезапуск не требуется."))
         return 0
 
-    # If downgrading to < v0.3.0 (e.g. v0.2.0), strip the `me` block BEFORE re-exec or restart
-    # (saving a 0600 backup) so v0.2.0's strict deny_unknown_fields parser can start cleanly.
-    try:
-        stripped_me, me_backup = strip_me_block_for_legacy_version(cfg_file, target_version)
-        if stripped_me and me_backup is not None:
-            print(
-                f"Блок 'me' не поддерживается в {target_version}: сохранён бэкап {me_backup.name} и удалён блок 'me' из config.json."
-            )
-        stripped_pp, pp_backup = strip_proxy_protocol_allow_from_for_legacy_version(cfg_file, target_version)
-        if stripped_pp and pp_backup is not None:
-            print(
-                f"Поле 'proxy_protocol_allow_from' не поддерживается в {target_version}: сохранён бэкап {pp_backup.name} и удалено поле из config.json."
-            )
-    except Exception as exc:
-        print(
-            err_text(
-                f"Переход на {target_version} отменён до остановки сервиса: ошибка обработки блока 'me' в config.json ({exc})."
-            ),
-            file=sys.stderr,
-        )
-        return 1
-
+    reexec_argv = None
     # Download helper scripts from the target release and hand off execution (re-exec)
     # BEFORE mutating .env or recreating the container, so the target release's own update
     # and E2E verification logic runs for this very update.
@@ -3542,16 +3517,30 @@ def run_update_command(
         if proxy_protocol_allow_from:
             for pp_cidr in proxy_protocol_allow_from:
                 reexec_argv.extend(["--proxy-protocol-allow-from", pp_cidr])
-        try:
-            os.execv(sys.executable, reexec_argv)
-        except OSError as exc:
+
+    # Older helpers cannot parse newer fields. Migrate only after download,
+    # checksum and syntax checks, immediately before handing off to them.
+    original = None
+    try:
+        if not version_supports_proxy_protocol_allow_from(target_version):
+            original = cfg_file.read_bytes()
+        stripped_me, me_backup = strip_me_block_for_legacy_version(cfg_file, target_version)
+        if stripped_me and me_backup is not None:
             print(
-                err_text(
-                    f"Не удалось запустить обновлённый setup.py ({target_version}): {exc}. Текущий контейнер не затронут."
-                ),
-                file=sys.stderr,
+                f"Блок 'me' не поддерживается в {target_version}: сохранён бэкап {me_backup.name} и удалён блок 'me' из config.json."
             )
-            return 1
+        stripped_pp, pp_backup = strip_proxy_protocol_allow_from_for_legacy_version(cfg_file, target_version)
+        if stripped_pp and pp_backup is not None:
+            print(
+                f"Поле 'proxy_protocol_allow_from' не поддерживается в {target_version}: сохранён бэкап {pp_backup.name} и удалено поле из config.json."
+            )
+        if reexec_argv is not None:
+            os.execv(sys.executable, reexec_argv)
+    except (OSError, ValueError) as exc:
+        if original is not None and cfg_file.read_bytes() != original:
+            replace_config(cfg_file, original)
+        print(err_text(f"Не удалось подготовить переход на {target_version}: {exc}. Текущий контейнер не затронут."), file=sys.stderr)
+        return 1
 
     from_label = cur_version or cur_image_ref or "unknown"
     print(heading(f"Обновление mtevil: {from_label} -> {target_version}"))

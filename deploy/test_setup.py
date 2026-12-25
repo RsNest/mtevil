@@ -1270,7 +1270,8 @@ class SetupValidationTests(unittest.TestCase):
             )
             (d / "compose.yaml").write_text("services:\n  mtevil:\n    image: ${MTEVIL_IMAGE}\n", encoding="utf-8")
             (d / ".env").write_text(orig_env, encoding="utf-8")
-            (d / "config.json").write_text(setup.json.dumps({"role": "direct"}) + "\n", encoding="utf-8")
+            original_cfg = b'{"role":"direct","me":{"enabled":false},"proxy_protocol_allow_from":[]}'
+            (d / "config.json").write_bytes(original_cfg)
 
             up_called = {"n": 0}
             exec_calls: list[tuple[str, list[str]]] = []
@@ -1337,6 +1338,7 @@ class SetupValidationTests(unittest.TestCase):
             self.assertEqual(up_called["n"], 0)
             self.assertEqual((d / ".env").read_text(encoding="utf-8"), orig_env)
             self.assertIn("Текущий контейнер не затронут", err.getvalue())
+            self.assertEqual((d / "config.json").read_bytes(), original_cfg)
 
             before = (d / "setup.py").read_bytes()
             with (
@@ -2472,6 +2474,37 @@ class SetupValidationTests(unittest.TestCase):
                     edit_lines = [l for l in gh_log.read_text(encoding="utf-8").splitlines() if l.startswith("release edit ")]
                     self.assertEqual(len(edit_lines), 1, f"{tag_name} ({exists=}, {is_draft=}): {edit_lines}")
                     self.assertEqual(edit_lines[0], f"release edit {tag_name} --draft=false {expected_flags}")
+
+    def test_failed_legacy_download_preserves_live_config(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(setup, "check_prerequisites"), \
+                mock.patch.object(setup, "inspect_current_deployment", return_value=("id", None, "v0.5.2")), \
+                mock.patch.object(setup, "fetch_release_checksums", side_effect=setup.ChecksumError("offline")):
+            root = Path(td)
+            for name in ("compose.yaml", ".env"):
+                (root / name).touch()
+            cfg = root / "config.json"
+            original = b'{"role":"direct","me":{"enabled":false},"proxy_protocol_allow_from":[]}'
+            cfg.write_bytes(original)
+            cfg.chmod(0o600)
+            self.assertEqual(setup.run_update_command(root, "v0.2.0"), 1)
+            self.assertEqual(cfg.read_bytes(), original)
+            self.assertFalse(list(root.glob("*.pre-*-downgrade")))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file modes")
+    def test_downgrade_keeps_config_mode_and_private_backups(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config.json"
+            cfg.write_bytes(b'{"me":{},"proxy_protocol_allow_from":[]}')
+            cfg.chmod(0o600)
+            for strip in (setup.strip_me_block_for_legacy_version,
+                          setup.strip_proxy_protocol_allow_from_for_legacy_version):
+                before = cfg.read_bytes()
+                changed, backup = strip(cfg, "v0.2.0")
+                self.assertTrue(changed)
+                self.assertEqual(backup.read_bytes(), before)
+                self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
 
     def test_strip_me_block_for_legacy_version_and_backup(self) -> None:
         with tempfile.TemporaryDirectory() as td:
