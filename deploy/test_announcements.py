@@ -53,3 +53,26 @@ private
         self.assertLessEqual(len(text), bot.TELEGRAM_MAX_LEN)
         self.assertIn("•", text)
         self.assertTrue(text.endswith("mtevilctl update</code>"))
+
+    def test_release_photo_and_topic(self):
+        import json
+        from email.parser import BytesParser
+        from email.policy import default
+        text = bot.build_message("v0.6.0", {})
+        self.assertLessEqual(len(text.encode("utf-16-le")), 2048)
+        self.assertIn("Flow", text)
+        self.assertIn("Smart", text)
+        photo = (bot.NOTES_DIR / "v0.6.0.jpg").read_bytes()
+        self.assertTrue(photo.startswith(b"\xff\xd8"))
+        payload = bot.telegram_payload("group", 22, text, "https://github.com/RsNest/mtevil")
+        request = bot.photo_request("dummy", payload, photo)
+        self.assertTrue(request.full_url.endswith("/sendPhoto"))
+        head = f"Content-Type: {request.get_header('Content-type')}\r\n\r\n".encode()
+        message = BytesParser(policy=default).parsebytes(head + request.data)
+        fields = {p.get_param("name", header="content-disposition"): p.get_payload(decode=True)
+                  for p in message.iter_parts()}
+        self.assertEqual(fields["photo"], photo)
+        self.assertEqual(fields["caption"].decode(), text)
+        self.assertEqual(fields["message_thread_id"], b"22")
+        self.assertEqual(json.loads(fields["reply_markup"]), payload["reply_markup"])
+        self.assertNotIn("text", fields)

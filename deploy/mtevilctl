@@ -108,7 +108,7 @@ show_help() {
   mtevilctl cluster           Состояние выходов через SSH
   mtevilctl cluster join eu1  Добавить SSH-узел в локальный список
   mtevilctl cluster remove eu1 Убрать из списка управления
-  mtevilctl cluster update v0.7.1 Обновить выходы по очереди с проверкой резерва
+  mtevilctl cluster update v0.6.1 Обновить выходы по очереди с проверкой резерва
   mtevilctl multipath         Показать настройку Multipath TCP (Linux, edge и egress)
   mtevilctl multipath on      Включить для TCP между узлами (перезапуск)
   mtevilctl multipath off     Вернуть стандартный TCP (перезапуск)

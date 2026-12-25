@@ -80,17 +80,16 @@ def _save_legacy_config(cfg_file: Path, backup: Path, data: dict) -> None:
 
 def prepare_legacy_traffic(path: Path, version: str | None) -> None:
     target = parse_semver_tag(version or "")
-    if not target or target[:2] >= (0, 7) or not path.is_file():
+    if not target or target[:2] >= (0, 6) or not path.is_file():
         return
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         return
     original = data.copy()
     data.pop("egress_mptcp", None)
-    if target[:2] < (0, 6):
-        data.pop("flow_mbps", None)
-        if data.get("egress_strategy") == "smart":
-            data["egress_strategy"] = "ordered"
+    data.pop("flow_mbps", None)
+    if data.get("egress_strategy") == "smart":
+        data["egress_strategy"] = "ordered"
     if data == original:
         return
     backup = path.with_name("config.json.pre-traffic-downgrade")
@@ -3520,8 +3519,8 @@ def run_update_command(
         return 1
 
     if drain is not None and (role != "egress" or not 5 <= drain <= 600
-                              or parse_semver_tag(target_version)[:2] < (0, 7)):
-        print(err_text("--drain требует egress, целевую версию от 0.7 и ожидание от 5 до 600 секунд."), file=sys.stderr)
+                              or parse_semver_tag(target_version)[:2] < (0, 6)):
+        print(err_text("--drain требует egress, целевую версию от 0.6 и ожидание от 5 до 600 секунд."), file=sys.stderr)
         return 1
 
     target_image = explicit_image or f"ghcr.io/{repo_lower}:{target_version}"
@@ -6198,8 +6197,8 @@ def cluster_remote(alias, version=None):
 def cluster_rollout(root, hosts, target):
     parsed = parse_semver_tag(target) if SEMVER_TAG_RE.fullmatch(target) else None
     routes = load_existing_defaults(root).get("config", {}).get("egress_upstreams", [])
-    if not parsed or parsed[:2] < (0, 7) or len(hosts) < 2 or len(set(routes)) < 2:
-        raise ValueError("Нужны версия от v0.7.0, два SSH-узла и два маршрута на edge.")
+    if not parsed or parsed[:2] < (0, 6) or len(hosts) < 2 or len(set(routes)) < 2:
+        raise ValueError("Нужны версия от v0.6.0, два SSH-узла и два маршрута на edge.")
     def ready():
         info = [cluster_remote(host) for host in hosts]
         if len({item["instance"] for item in info}) != len(hosts) or any(i["draining"] for i in info):

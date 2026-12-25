@@ -17,7 +17,7 @@ class Cluster(unittest.TestCase):
             "role": "edge", "egress_upstreams": ["127.0.0.1:1234", "127.0.0.1:2345"]}))
         self.inventory = self.root / "cluster.json"
         self.hosts = ["eu1", "eu2"]
-        self.reports = {h: dict(version="v0.7.0", instance=str(i)*24, active=i, draining=False)
+        self.reports = {h: dict(version="v0.6.0", instance=str(i)*24, active=i, draining=False)
                         for i, h in enumerate(self.hosts)}
         self.updates = []
 
@@ -49,26 +49,26 @@ class Cluster(unittest.TestCase):
         self.inventory.write_text(json.dumps(self.hosts))
         with patch.object(setup, "cluster_remote", self.remote), patch.object(
                 setup, "run_egress_command", side_effect=[0, 0, 0, 0]) as check:
-            self.assertEqual(self.cli("update", "v0.7.1"), 0)
+            self.assertEqual(self.cli("update", "v0.6.1"), 0)
             self.assertEqual(check.call_count, 3)
-            self.assertEqual(self.cli("update", "v0.7.1"), 0)
+            self.assertEqual(self.cli("update", "v0.6.1"), 0)
             self.assertEqual(self.updates, self.hosts)
 
     def test_stops_before_touching_reserve(self):
         self.inventory.write_text(json.dumps(self.hosts))
         with patch.object(setup, "cluster_remote", self.remote), patch.object(
                 setup, "run_egress_command", side_effect=[0, 1]):
-            self.assertEqual(self.cli("update", "v0.7.1"), 1)
+            self.assertEqual(self.cli("update", "v0.6.1"), 1)
             self.assertEqual(self.updates, ["eu1"])
 
     def test_refuses_downgrade_duplicate_instances_and_unverified_target(self):
         self.inventory.write_text(json.dumps(self.hosts))
         with patch.object(setup, "cluster_remote", self.remote), patch.object(
                 setup, "run_egress_command", return_value=0):
-            self.assertEqual(self.cli("update", "v0.7.1;exit"), 1)
-            self.assertEqual(self.cli("update", "v0.7.0-rc.1"), 1)
+            self.assertEqual(self.cli("update", "v0.6.1;exit"), 1)
+            self.assertEqual(self.cli("update", "v0.6.0-rc.1"), 1)
             self.reports["eu2"]["instance"] = self.reports["eu1"]["instance"]
-            self.assertEqual(self.cli("update", "v0.7.1"), 1)
+            self.assertEqual(self.cli("update", "v0.6.1"), 1)
             self.assertEqual(self.updates, [])
 
     def test_local_report_omits_raw_container_and_runtime_data(self):
@@ -81,7 +81,7 @@ class Cluster(unittest.TestCase):
                      draining=False, active_relays=2, extra="private-data")
         output = io.StringIO()
         with patch.multiple(setup, run=Mock(return_value=Mock(stdout="private-cid")),
-                            inspect_current_deployment=Mock(return_value=(None, None, "v0.7.0")),
+                            inspect_current_deployment=Mock(return_value=(None, None, "v0.6.0")),
                             read_container_runtime_stats=Mock(return_value=stats)), contextlib.redirect_stdout(output):
             self.assertEqual(self.cli("report"), 0)
         self.assertNotIn("private", output.getvalue())

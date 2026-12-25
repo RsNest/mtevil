@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 from urllib.error import HTTPError, URLError
@@ -142,8 +143,26 @@ def telegram_error(error, token):
     return f"{status} ({detail})"
 
 
-def send_payload(token, payload, *, receipt=None):
-    request = Request(
+def photo_request(token, payload, photo):
+    """Upload a release cover directly so Telegram needs no external image fetch."""
+    fields = dict(payload)
+    fields["caption"] = fields.pop("text")
+    fields.pop("disable_web_page_preview", None)
+    boundary = secrets.token_hex(24)
+    parts = []
+    for key, value in fields.items():
+        value = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        parts.append((f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n'
+                      f'{value}\r\n').encode())
+    parts.append((f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; '
+                  'filename="release.jpg"\r\nContent-Type: image/jpeg\r\n\r\n').encode())
+    parts.extend([photo, f"\r\n--{boundary}--\r\n".encode()])
+    return Request(f"https://api.telegram.org/bot{token}/sendPhoto", data=b"".join(parts),
+                   headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}, method="POST")
+
+
+def send_payload(token, payload, *, receipt=None, photo=None):
+    request = photo_request(token, payload, photo) if photo is not None else Request(
         f"https://api.telegram.org/bot{token}/sendMessage",
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
@@ -222,9 +241,26 @@ def main(tag):
         return 0
 
     text = build_message(tag, release)
+    cover = NOTES_DIR / f"{tag}.jpg"
+    photo = cover.read_bytes() if cover.is_file() else None
+    if photo is not None and (not photo.startswith(b"\xff\xd8") or len(photo) > 10_000_000
+                              or len(text.encode("utf-16-le")) > 2048):
+        print("::error::Check the JPEG cover and Telegram caption length.")
+        return 1
     release_endpoint = f"{releases}/{release['id']}"
     github_api(release_endpoint, {"body": body + "\n\n" + marker + "\n"})
-    delivery, detail = send_telegram(token, chat, thread_id, text, release["html_url"])
+    if photo is None:
+        delivery, detail = send_telegram(token, chat, thread_id, text, release["html_url"])
+    else:
+        receipt = {}
+        payload = telegram_payload(chat, thread_id, text, release["html_url"])
+        delivery, detail = send_payload(token, payload, photo=photo, receipt=receipt)
+        if delivery == "sent":
+            if (not receipt.get("photo") or receipt.get("message_thread_id") != thread_id
+                    or tag not in receipt.get("caption", "")):
+                print(f"::error::Check Telegram photo receipt for message {detail} before retrying.")
+                return 1
+            print(f"Verified Telegram photo, caption and topic {thread_id} for {tag}.")
     if delivery == "sent":
         print(f"Announced {tag} in Telegram topic {thread_id} (message {detail}).")
         if "-" not in tag:

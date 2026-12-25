@@ -59,7 +59,7 @@ class TrafficControls(unittest.TestCase):
         with patch.object(setup, "ask", side_effect=lambda _, default: default):
             self.assertEqual(setup.choose_egress_strategy("smart"), "smart")
 
-    def test_multipath_is_opt_in_and_downgrade_keeps_flow(self):
+    def test_multipath_and_flow_share_version_boundary(self):
         def multipath(*args):
             return setup.main(["multipath", "--dir", str(self.root), *args])
         self.assertEqual(multipath("on"), 1)
@@ -68,8 +68,12 @@ class TrafficControls(unittest.TestCase):
         self.assertEqual(multipath("auto"), 2)
         setup.prepare_legacy_traffic(self.path, "v0.6.0")
         cfg = json.loads(self.path.read_text())
-        self.assertNotIn("egress_mptcp", cfg)
+        self.assertTrue(cfg["egress_mptcp"])
         self.assertEqual(cfg["flow_mbps"], 90)
+        setup.prepare_legacy_traffic(self.path, "v0.5.2")
+        cfg = json.loads(self.path.read_text())
+        self.assertNotIn("egress_mptcp", cfg)
+        self.assertNotIn("flow_mbps", cfg)
 
     def test_drain_waits_for_confirmed_cutoff(self):
         import time
