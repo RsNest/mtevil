@@ -248,11 +248,8 @@ pub(crate) async fn monitor_edge_egress(state: Arc<State>, period: Duration) {
                 )
                 .await
                 {
-                    Ok(probe) if probe.dc_reachable => BackgroundProbeOutcome::PositiveAck,
-                    Ok(probe) if probe.tcp_reachable && probe.token_status == "ok" => {
-                        BackgroundProbeOutcome::NegativeAck
-                    }
-                    _ => BackgroundProbeOutcome::TransportFailure,
+                    Ok(probe) => probe.background_outcome(),
+                    Err(_) => BackgroundProbeOutcome::TransportFailure,
                 };
                 (idx, outcome)
             });

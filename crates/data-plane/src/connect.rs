@@ -35,6 +35,17 @@ pub(crate) struct EgressProbe {
     pub(crate) detail: String,
 }
 
+impl EgressProbe {
+    pub(crate) fn background_outcome(&self) -> crate::egress_health::BackgroundProbeOutcome {
+        use crate::egress_health::BackgroundProbeOutcome;
+        match (self.tcp_reachable, self.token_status, self.dc_reachable) {
+            (true, "accepted", true) => BackgroundProbeOutcome::PositiveAck,
+            (true, "accepted", false) => BackgroundProbeOutcome::NegativeAck,
+            _ => BackgroundProbeOutcome::TransportFailure,
+        }
+    }
+}
+
 pub(crate) fn build_egress_wire_preface(
     token: &[u8; 16],
     dc_id: i16,
@@ -141,12 +152,12 @@ pub(crate) async fn probe_egress_endpoint_proto(
             };
         }
     };
-    if let Err(err) = timeout(limit, stream.write_all(&preface)).await {
+    if !matches!(timeout(limit, stream.write_all(&preface)).await, Ok(Ok(()))) {
         return EgressProbe {
             tcp_reachable: true,
             token_status: "unknown",
             dc_reachable: false,
-            detail: format!("preface_write_timeout: {err}"),
+            detail: "preface write failed or timed out".into(),
         };
     }
     let mut ack = [0u8; 1];
@@ -157,11 +168,17 @@ pub(crate) async fn probe_egress_endpoint_proto(
             dc_reachable: true,
             detail: format!("dc {dc_id} reachable via egress"),
         },
-        Ok(Ok(_)) => EgressProbe {
+        Ok(Ok(_)) if ack[0] == EGRESS_ACK_ERR => EgressProbe {
             tcp_reachable: true,
             token_status: "accepted",
             dc_reachable: false,
             detail: format!("dc {dc_id} unreachable from egress (negative ack)"),
+        },
+        Ok(Ok(_)) => EgressProbe {
+            tcp_reachable: true,
+            token_status: "unknown",
+            dc_reachable: false,
+            detail: "invalid egress ACK".into(),
         },
         Ok(Err(err))
             if matches!(
