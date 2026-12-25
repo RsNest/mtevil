@@ -5924,6 +5924,17 @@ def _apply_updated_config_safely(
     return True, "контейнер перезапущен и исправен"
 
 
+def confirmed_routes(output: str, expected: int) -> bool:
+    try:
+        replies = json.loads(output)
+    except ValueError:
+        return False
+    return (isinstance(replies, list) and len(replies) == expected and expected > 0
+            and all(isinstance(item, dict) and item.get("dc_tested") == 2
+                    and item.get("dc_reachable") is True and item.get("status") == "ok"
+                    for item in replies))
+
+
 def run_egress_command(
     deploy_dir: Path,
     action: str = "list",
@@ -5983,6 +5994,9 @@ def run_egress_command(
             if proc.stderr.strip():
                 print(proc.stderr.strip(), file=sys.stderr)
             print(err_text("Один или несколько узлов egress не прошли проверку."), file=sys.stderr)
+            return 1
+        if not confirmed_routes(proc.stdout, len(upstreams)):
+            print(err_text("Не все маршруты подтвердили доступность DC 2."), file=sys.stderr)
             return 1
         print(ok_text("Все узлы egress ответили успешно (DC 2)."))
         return 0

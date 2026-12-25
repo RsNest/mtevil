@@ -86,3 +86,11 @@ class Cluster(unittest.TestCase):
             self.assertEqual(self.cli("report"), 0)
         self.assertNotIn("private", output.getvalue())
         self.assertEqual(set(json.loads(output.getvalue())), {"version", "draining", "instance", "active"})
+
+    def test_require_complete_positive_route_check(self):
+        good = {"dc_tested": 2, "dc_reachable": True, "status": "ok"}
+        self.assertTrue(setup.confirmed_routes(json.dumps([good, good]), 2))
+        for output in ("", "[]", "{}", json.dumps([good]), json.dumps([good, None]),
+                       json.dumps([good, dict(good, dc_tested=4)]),
+                       json.dumps([good, dict(good, dc_reachable=False)])):
+            self.assertFalse(setup.confirmed_routes(output, 2))
