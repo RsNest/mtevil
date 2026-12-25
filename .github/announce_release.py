@@ -142,7 +142,7 @@ def telegram_error(error, token):
     return f"{status} ({detail})"
 
 
-def send_payload(token, payload):
+def send_payload(token, payload, *, receipt=None):
     request = Request(
         f"https://api.telegram.org/bot{token}/sendMessage",
         data=json.dumps(payload).encode("utf-8"),
@@ -160,6 +160,8 @@ def send_payload(token, payload):
     if isinstance(result, dict) and result.get("ok") is True:
         message = result.get("result")
         if isinstance(message, dict) and type(message.get("message_id")) is int:
+            if receipt is not None:
+                receipt.update(message)
             return "sent", str(message["message_id"])
         return "unknown", "Missing Telegram message ID"
     if isinstance(result, dict) and result.get("ok") is False:

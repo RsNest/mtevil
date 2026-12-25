@@ -7,7 +7,7 @@ import re
 import textwrap
 import unicodedata
 
-from announce_release import send_payload
+from announce_release import github_api, send_payload, telegram_error
 
 
 def clean(text, width):
@@ -76,16 +76,80 @@ def payload(event, chat):
     }
 
 
-def main():
+def resolve_pr(event, test):
+    repo = "RsNest/mtevil"
+    if test:
+        run_id = int(event["workflow_run"]["id"])
+        title = github_api(f"repos/{repo}/actions/runs/{run_id}")["display_title"]
+        if not re.fullmatch(r"Verify PR [1-9][0-9]*", title):
+            raise SystemExit("Invalid test run")
+        number = int(title.split()[-1])
+    else:
+        run = event["workflow_run"]
+        linked = run["pull_requests"]
+        if not linked:
+            # GitHub can omit the PR association for forks.
+            from urllib.parse import urlencode
+
+            query = urlencode({"head": run["head_repository"]["owner"]["login"] + ":" + run["head_branch"],
+                               "base": "main", "state": "open"})
+            linked = github_api(f"repos/{repo}/pulls?{query}")
+        if len(linked) != 1:
+            raise SystemExit("Cannot identify a unique PR")
+        number = int(linked[0]["number"])
+    pr = github_api(f"repos/{repo}/pulls/{number}")
+    if pr["state"] != "open" or pr["base"]["ref"] != "main" or pr["base"]["repo"]["full_name"] != repo:
+        raise SystemExit("Expected an open PR targeting main")
+    if not test and (pr["head"]["repo"]["id"] != run["head_repository"]["id"]
+                     or pr["head"]["ref"] != run["head_branch"]):
+        raise SystemExit("PR head does not match opening event")
+    return {"number": number, "pull_request": pr}
+
+
+def delete_test_message(token, chat, message_id):
+    from urllib.error import HTTPError, URLError
+    from urllib.request import Request, urlopen
+
+    request = Request(f"https://api.telegram.org/bot{token}/deleteMessage",
+                      data=json.dumps({"chat_id": chat, "message_id": message_id}).encode(),
+                      headers={"Content-Type": "application/json"})
+    try:
+        with urlopen(request, timeout=20) as response:
+            result = json.load(response)
+    except HTTPError as error:
+        raise SystemExit(telegram_error(error, token)) from None
+    except (URLError, OSError, ValueError):
+        raise SystemExit("Cannot confirm removal of test message") from None
+    if result.get("ok") is not True or result.get("result") is not True:
+        raise SystemExit("Telegram did not confirm removal")
+    print(f"Deleted test message {message_id}")
+
+
+def announce(event, token, chat, test):
+    data = resolve_pr(event, test)
+    outgoing = payload(data, chat)
+    if test:
+        outgoing["disable_notification"] = True
+    receipt = {}
+    result, detail = send_payload(token, outgoing, receipt=receipt)
+    if result != "sent":
+        raise SystemExit(f"Telegram delivery {result}: {detail}")
+    print(f"Sent PR #{data['number']} (message {detail}).", flush=True)
+    if test:
+        try:
+            expected = html.unescape(re.sub(r"</?(?:b|code)>", "", outgoing["text"]))
+            if receipt.get("text") != expected or receipt.get("message_thread_id") not in (None, 1):
+                raise SystemExit("Telegram returned unexpected text or topic")
+            count = len(changes(data["pull_request"].get("body") or ""))
+            print(f"Verified General, exact text and {count} change summaries")
+        finally:
+            # The only eligible ID is the one returned by this sendMessage call.
+            delete_test_message(token, chat, receipt["message_id"])
+
+
+if __name__ == "__main__":
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     if not token:
         raise SystemExit("Missing TELEGRAM_BOT_TOKEN")
-    result, detail = send_payload(token, payload(event, os.environ["TELEGRAM_CHAT_ID"]))
-    if result != "sent":
-        raise SystemExit(f"Telegram delivery {result}: {detail}")
-    print(f"Announced PR #{int(event['number'])} in General (message {detail}).")
-
-
-if __name__ == "__main__":
-    main()
+    announce(event, token, os.environ["TELEGRAM_CHAT_ID"], event["workflow_run"]["event"] == "workflow_dispatch")

@@ -1,22 +1,30 @@
 name: Community PR
 on:
-  pull_request_target:
-    types: [opened]
-    branches: [main]
+  workflow_run:
+    workflows: ["PR opened"]
+    types: [completed]
 
 permissions:
   contents: read
+  actions: read
+  pull-requests: read
 
 jobs:
   notify:
-    if: github.repository == 'RsNest/mtevil' && !github.event.repository.private && github.run_attempt == 1
+    if: >-
+      github.repository == 'RsNest/mtevil' && !github.event.repository.private &&
+      github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
+      github.event.workflow_run.run_attempt == 1 && github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.path == '.github/workflows/pr-opened.yml' &&
+      (github.event.workflow_run.event == 'pull_request' ||
+       (github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_branch == 'main'))
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 3
     steps:
-      # Only the trusted base script. Never check out, build or execute PR code.
+      # Trusted default-branch scripts only. Never load PR files, caches or artifacts.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: |
             .github/announce_pr.py
@@ -24,6 +32,7 @@ jobs:
           sparse-checkout-cone-mode: false
       - name: Post summary to General
         env:
+          GH_TOKEN: ${{ github.token }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID || '@mtevil_chat' }}
         run: python3 .github/announce_pr.py
