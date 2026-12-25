@@ -8,6 +8,13 @@ spec.loader.exec_module(bot)
 
 
 class AnnouncementTests(unittest.TestCase):
+    def test_telegram_credit(self):
+        text = bot.build_message("v0.5.2", {})
+        self.assertEqual(text.count("@konstpic"), 1)
+        self.assertIn("PR #36", text)
+        self.assertIn("WebSocket", text)
+        self.assertNotIn("@konstpic", bot.build_message("v0.5.1", {}))
+
     def test_summary(self):
         text = bot.build_message("v0.4.3", {})
         self.assertIn("mtevilctl doctor", text)

@@ -94,6 +94,11 @@ def build_message(tag, release):
     )
 
     parts = [header]
+    intro_file = NOTES_DIR / f"{tag}.telegram.txt"
+    if intro_file.is_file():
+        intro = html.escape(intro_file.read_text(encoding="utf-8").strip())
+        if intro and len("\n\n".join([header, intro, footer])) <= TELEGRAM_MAX_LEN:
+            parts.append(intro)
     for block in blocks:
         if len("\n\n".join([*parts, block, footer])) <= TELEGRAM_MAX_LEN:
             parts.append(block)
