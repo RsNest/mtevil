@@ -58,6 +58,7 @@ async fn probe_telegram_e2e_verifies_handshake_and_res_pq_reply() -> Result<()> 
     std::fs::write(&sec_path, format!("{}\n", hex::encode(secret())))?;
 
     let cfg = Config {
+        flow_mbps: 0,
         role: Role::Direct,
         listen: proxy_addr,
         secret_file: Some(sec_path),

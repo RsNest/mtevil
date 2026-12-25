@@ -141,6 +141,8 @@ pub struct NamedSecret {
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
+    pub flow_mbps: u32,
+    #[serde(default)]
     pub role: Role,
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
@@ -526,6 +528,10 @@ impl Config {
             (1..=3600).contains(&self.egress_probe_degraded_interval_secs)
                 && self.egress_probe_degraded_interval_secs <= self.egress_probe_interval_secs,
             "egress_probe_degraded_interval_secs must be 1..=egress_probe_interval_secs"
+        );
+        ensure!(
+            self.flow_mbps <= 10000 && (self.role != Role::Egress || self.flow_mbps == 0),
+            "flow_mbps must be 0..=10000 on direct/edge only"
         );
         ensure!(
             self.egress_hedge_ms <= 30_000,

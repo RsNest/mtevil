@@ -186,6 +186,7 @@ async fn users_hot_reload_add_and_delete_during_active_download() -> Result<()> 
     )?;
 
     let file_cfg = Config {
+        flow_mbps: 0,
         role: Role::Direct,
         listen: "127.0.0.1:0".parse()?,
         secret_file: None,

@@ -1499,6 +1499,7 @@ mod ws_tests {
         });
 
         let probe_cfg = Config {
+            flow_mbps: 0,
             role: Role::Edge,
             listen: edge_addr,
             secret_file: Some(sec_file),

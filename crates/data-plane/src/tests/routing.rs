@@ -76,6 +76,7 @@ async fn allowed_sni_file_accepts_previous_and_current_sni_without_breaking_link
     std::fs::write(&allowed_path, "example.com\nvk.com\n")?;
 
     let cfg = Config {
+        flow_mbps: 0,
         role: Role::Direct,
         listen: "127.0.0.1:24443".parse()?,
         secret_file: Some(sec_path),

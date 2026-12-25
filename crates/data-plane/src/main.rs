@@ -38,6 +38,7 @@ mod connect;
 mod cover;
 mod egress_health;
 mod egress_server;
+mod flow;
 mod me;
 mod relay;
 mod serve;
@@ -258,6 +259,7 @@ impl Args {
         }
         let role = self.role.unwrap_or(Role::Direct);
         let config = Config {
+            flow_mbps: 0,
             role,
             listen: self
                 .listen
@@ -1006,7 +1008,7 @@ async fn async_main() -> Result<()> {
     let allowed_snis = config.allowed_snis()?;
     let proxy_protocol_allow_from = config.parsed_proxy_protocol_allow_from()?;
     let egress_count = config.egress_upstreams.len();
-    let counters = Arc::new(telemetry::Counters::default());
+    let counters = Arc::new(telemetry::Counters::with_flow(config.flow_mbps));
     counters.ensure_started();
     let alerts_file = std::env::var_os("MTEVIL_ALERTS_FILE")
         .map(PathBuf::from)

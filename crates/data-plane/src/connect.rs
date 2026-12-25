@@ -364,6 +364,7 @@ pub(crate) async fn probe_telegram_e2e(
 #[cfg(test)]
 pub(crate) fn default_media_override_map() -> HashMap<i16, Vec<SocketAddr>> {
     Config {
+        flow_mbps: 0,
         role: Role::Direct,
         listen: SocketAddr::from(([127, 0, 0, 1], 24443)),
         secret_file: None,
