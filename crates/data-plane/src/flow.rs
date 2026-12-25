@@ -276,7 +276,7 @@ impl Flow {
             q.seq += 1;
             let id = q.seq;
             let clock = q.clock;
-            if id % 4096 == 0 {
+            if id.is_multiple_of(4096) {
                 q.lanes
                     .retain(|_, l| l.first().is_some() || l.served > clock);
             }
@@ -293,10 +293,18 @@ impl Flow {
             list.push_back((id, notify.clone()));
             let entry = (lane.served, id, name.clone());
             if lane.first().is_some_and(|v| v.0 == id) {
+                let displaced = old
+                    .as_ref()
+                    .is_some_and(|prev| q.active.first() == Some(prev));
                 if let Some(prev) = old {
                     q.active.remove(&prev);
                 }
                 q.active.insert(entry);
+                // Replacing a lane head can hand an equal-credit tie to a
+                // sleeping peer. The displaced timer cannot wake that peer.
+                if displaced && q.active.first().is_some_and(|x| x.1 != id) {
+                    q.wake();
+                }
             }
             q.competing |= q.active.len() > 1;
             id
@@ -507,6 +515,34 @@ mod policy_tests {
         assert_eq!(s["traffic_history"].as_array().map(Vec::len), Some(61));
         Ok(())
     }
+    #[tokio::test(start_paused = true)]
+    async fn changing_first_ticket_wakes_tied_peer() -> anyhow::Result<()> {
+        let f = Arc::new(Flow::new(1));
+        f.admit(1024).await;
+        let mut jobs = tokio::task::JoinSet::new();
+        // Both users have the same credit. Ticket 3 replaces ticket 1 and
+        // leaves ticket 2 in charge of the pacing timer.
+        for (name, short) in [("a", false), ("b", false), ("a", true)] {
+            let flow = f.clone();
+            jobs.spawn(async move {
+                flow.turn(name.into(), if short { 100 } else { 1024 }, short)
+                    .await;
+                name
+            });
+            tokio::task::yield_now().await;
+        }
+        let order = tokio::time::timeout(Duration::from_millis(100), async {
+            let mut out = Vec::new();
+            while let Some(Ok(name)) = jobs.join_next().await {
+                out.push(name);
+            }
+            out
+        })
+        .await?;
+        assert_eq!(order, ["b", "a", "a"]);
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn small_turns_cannot_starve_bulk() {
         let flow = Arc::new(Flow::new(1));
