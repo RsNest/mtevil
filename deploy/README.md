@@ -183,6 +183,14 @@ mtevilctl doctor --all-dcs       # Проверить каждый из пяти
 mtevilctl doctor --media 30      # Измерить трафик прокси за 30 секунд
 mtevilctl doctor --compare wifi.json mobile.json  # Сравнить два отчёта doctor --media --json
 mtevilctl doctor --json          # Отчёт для автоматической обработки
+mtevilctl                        # Краткая справка
+mtevilctl help all               # Все команды и параметры
+mtevilctl help users             # Подсказка по одной команде
+mtevilctl users                  # Список пользователей (user list)
+mtevilctl users add phone        # Добавить пользователя и показать ссылку
+mtevilctl check                  # Проверить прокси (doctor)
+mtevilctl watch                  # Смотреть скорость (traffic --live)
+mtevilctl routes                 # Выходные узлы (egress list)
 mtevilctl status                 # Версия, роль, SNI, статус контейнера, uptime и доступная версия для отката
 mtevilctl link                   # Показать текущую ссылку для подключения (--sni <домен>, --user <имя>, --all)
 mtevilctl sni [домен]            # Сменить основной SNI с сохранением работы прежних ссылок (/var/lib/mtevil/allowed-sni.txt)
