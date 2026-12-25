@@ -43,6 +43,12 @@ def changes(body):
                         break
         if bullets:
             return bullets
+        # Some authors use a short paragraph instead of a list.
+        for line in section.splitlines():
+            if line.strip() and not line.lstrip().startswith(("[", "-", "*", ">", "|", "~~~")):
+                summary = clean(line, 180)
+                if summary:
+                    return [summary]
     return []
 
 
