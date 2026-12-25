@@ -6128,6 +6128,138 @@ def run_egress_command(
     return 1
 
 
+def cluster_report(root: Path) -> int:
+    """Machine-readable local report. Never forward raw runtime or Docker output."""
+    saved = load_existing_defaults(root)
+    if saved.get("config", {}).get("role") != "egress":
+        return 1
+    project = str(saved.get("MTEVIL_PROJECT") or "mtevil-egress")
+    base = compose_cmd(root, project)
+    svc = compose_service(base)
+    cid = run(base + ["ps", "-q", svc], check=False).stdout.strip()
+    _, _, version = inspect_current_deployment(root, project, str(saved.get("MTEVIL_IMAGE") or ""))
+    data = read_container_runtime_stats(base, svc) or {}
+    age = runtime_stats_age_ms(data)
+    if (not cid or not parse_semver_tag(version or "") or data.get("role") != "egress"
+            or age is None or age > RUNTIME_STATS_STALE_AFTER_MS
+            or not valid_count(data.get("active_relays")) or type(data.get("draining")) is not bool):
+        return 1
+    print(json.dumps(dict(instance=hashlib.sha256(cid.encode()).hexdigest()[:24],
+                          version=version, active=data["active_relays"], draining=data["draining"])))
+    return 0
+
+
+def cluster_host(alias):
+    return isinstance(alias, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}", alias)
+
+
+def cluster_remote(alias, version=None):
+    if not cluster_host(alias) or (version is not None and not SEMVER_TAG_RE.fullmatch(version)):
+        raise ValueError("Некорректный узел или тег.")
+    # All variable input is allowlisted. No remote paths or free-form shell fragments.
+    action = "cluster report" if version is None else f"update --drain 120 --version {version}"
+    cmd = ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=8",
+           "-oForwardAgent=no", "-oClearAllForwardings=yes", "--", alias,
+           'exec "$HOME/mtevil/mtevilctl" ' + action]
+    try:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=30 if version is None else 900)
+    except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"{alias} не ответил. Проверьте SSH и состояние узла.") from exc
+    if proc.returncode:
+        raise ValueError(f"{alias} не выполнил команду. Проверьте SSH, версию и состояние egress.")
+    if version is not None:
+        return
+    try:
+        info = json.loads(proc.stdout)
+        if (isinstance(info, dict) and re.fullmatch("[a-f0-9]{24}", str(info.get("instance")))
+                and isinstance(info.get("version"), str) and SEMVER_TAG_RE.fullmatch(info["version"])
+                and valid_count(info.get("active")) and type(info.get("draining")) is bool):
+            return info
+    except ValueError:
+        pass
+    raise ValueError(f"{alias} вернул некорректный отчёт.")
+
+
+def cluster_rollout(root, hosts, target):
+    parsed = parse_semver_tag(target) if SEMVER_TAG_RE.fullmatch(target) else None
+    routes = load_existing_defaults(root).get("config", {}).get("egress_upstreams", [])
+    if not parsed or parsed[:2] < (0, 7) or len(hosts) < 2 or len(set(routes)) < 2:
+        raise ValueError("Нужны версия от v0.7.0, два SSH-узла и два маршрута на edge.")
+    def ready():
+        info = [cluster_remote(host) for host in hosts]
+        if len({item["instance"] for item in info}) != len(hosts) or any(i["draining"] for i in info):
+            raise ValueError("Обнаружен повторный узел или активное обслуживание.")
+        if any(parse_semver_tag(i["version"]) > parsed for i in info):
+            raise ValueError("Групповое обновление не поддерживает понижение версии.")
+        if run_egress_command(root, "check", None):
+            raise ValueError("Проверка маршрутов с edge не пройдена.")
+        return info
+    state = ready()
+    for index, alias in enumerate(hosts):
+        if parse_semver_tag(state[index]["version"]) == parsed:
+            continue
+        print(f"Обновляю {alias} до {target}.", flush=True)
+        cluster_remote(alias, target)
+        state = ready()
+        if parse_semver_tag(state[index]["version"]) != parsed:
+            raise ValueError(f"{alias} не подтвердил новую версию. Обновление остановлено.")
+    print("Все выходы подтвердили версию и прошли проверку.")
+    return 0
+
+
+def run_cluster_command(root, args):
+    import fcntl
+    if args == ["report"]:
+        return cluster_report(root)
+    if not root.is_dir():
+        print(err_text("Не найден каталог установки."), file=sys.stderr)
+        return 1
+    try:
+        with (root / ".cluster.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            path = root / "cluster.json"
+            hosts = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+            if (not isinstance(hosts, list) or not all(cluster_host(x) for x in hosts)
+                    or len(hosts) != len(set(hosts))):
+                raise ValueError("Проверьте список SSH-узлов в cluster.json.")
+            if args in ([], ["status"]):
+                if not hosts:
+                    print("Нет выходов. Добавьте узел командой mtevilctl cluster join <имя SSH>.")
+                failed = False
+                for host in hosts:
+                    try:
+                        data = cluster_remote(host)
+                        phase = "обслуживание" if data["draining"] else "в работе"
+                        print(f"{host:20} {data['version']:14} {phase} · потоков {data['active']}")
+                    except ValueError as exc:
+                        print(str(exc), file=sys.stderr)
+                        failed = True
+                return int(failed)
+            if len(args) == 2 and args[0] == "update":
+                return cluster_rollout(root, hosts, args[1])
+            if len(args) != 2 or args[0] not in ("join", "remove") or not cluster_host(args[1]):
+                raise ValueError("Используйте mtevilctl help cluster.")
+            action, host = args
+            if action == "join" and host not in hosts:
+                cluster_remote(host)
+                hosts.append(host)
+            elif action == "remove" and host in hosts:
+                hosts.remove(host)
+            with tempfile.TemporaryDirectory(dir=root) as tmp:
+                staged = Path(tmp) / "members"
+                staged.write_text(json.dumps(hosts, indent=2) + "\n", encoding="utf-8")
+                staged.chmod(0o600)
+                staged.replace(path)
+            print(f"Узлов в списке управления — {len(hosts)}.")
+            return 0
+    except BlockingIOError:
+        print(err_text("Уже выполняется другая операция с группой."), file=sys.stderr)
+    except (ValueError, OSError) as exc:
+        print(err_text(str(exc)), file=sys.stderr)
+    return 1
+
+
 def run_transport_command(deploy_dir: Path, command: str, args: list[str]) -> int:
     path = deploy_dir / "config.json"
     if not path.is_file():
@@ -6297,6 +6429,7 @@ def main(argv: list[str] | None = None) -> int:
             "tuning",
             "flow",
             "multipath",
+            "cluster",
         ),
         default="wizard",
         help="Action to perform: wizard (default), setup, status, doctor, update, rollback, traffic, link, sni, user, adtag, egress, tuning",
@@ -6412,7 +6545,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     repo_root = Path(__file__).resolve().parent.parent
-    if args.command in ("status", "doctor", "update", "rollback", "traffic", "traf", "link", "sni", "user", "adtag", "egress", "tuning", "flow", "multipath"):
+    if args.command in ("status", "doctor", "update", "rollback", "traffic", "traf", "link", "sni", "user", "adtag", "egress", "tuning", "flow", "multipath", "cluster"):
         deploy_dir = (args.dir or default_deploy_dir(repo_root)).resolve()
         if args.command == "doctor":
             return run_doctor_command(deploy_dir, args.json, all_dcs=args.all_dcs, media=args.media)
@@ -6453,6 +6586,8 @@ def main(argv: list[str] | None = None) -> int:
             sub_action = args.extra[0] if len(args.extra) >= 1 else "list"
             sub_val = args.extra[1] if len(args.extra) >= 2 else None
             return run_egress_command(deploy_dir, sub_action, sub_val, force=args.force)
+        if args.command == "cluster":
+            return run_cluster_command(deploy_dir, args.extra)
         if args.command in ("flow", "multipath"):
             return run_transport_command(deploy_dir, args.command, args.extra)
         if args.command == "tuning":

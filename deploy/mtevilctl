@@ -72,7 +72,7 @@ show_help() {
   case "$topic" in
     "") overview; return ;;
     all) ;;
-    user|egress|multipath|flow|doctor|traffic|status|update|rollback|link|sni|adtag|tuning|setup) ;;
+    user|egress|cluster|multipath|flow|doctor|traffic|status|update|rollback|link|sni|adtag|tuning|setup) ;;
     *) echo "Нет такой команды. Список команд — mtevilctl help" >&2; return 2 ;;
   esac
   awk -v topic="$topic" '
@@ -105,6 +105,10 @@ show_help() {
   mtevilctl egress strategy <ordered|round-robin|smart>
                               Выбор выхода для новых подключений (перезапуск)
   mtevilctl egress check      Выполнить проверку check-egress всех настроенных узлов выхода
+  mtevilctl cluster           Состояние выходов через SSH
+  mtevilctl cluster join eu1  Добавить SSH-узел в локальный список
+  mtevilctl cluster remove eu1 Убрать из списка управления
+  mtevilctl cluster update v0.7.1 Обновить выходы по очереди с проверкой резерва
   mtevilctl multipath         Показать настройку Multipath TCP (Linux, edge и egress)
   mtevilctl multipath on      Включить для TCP между узлами (перезапуск)
   mtevilctl multipath off     Вернуть стандартный TCP (перезапуск)
@@ -138,7 +142,7 @@ original="$1"
 shift
 CMD="$(canonical "$original")"
 case "$CMD" in
-  status|doctor|update|rollback|traffic|link|sni|user|adtag|egress|multipath|flow|tuning|setup)
+  status|doctor|update|rollback|traffic|link|sni|user|adtag|egress|cluster|multipath|flow|tuning|setup)
     for arg in "$@"; do
       if [[ "$arg" == "-h" || "$arg" == "--help" ]]; then
         show_help "$CMD"
