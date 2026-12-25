@@ -127,6 +127,10 @@ def delete_test_message(token, chat, message_id):
 
 def announce(event, token, chat, test):
     data = resolve_pr(event, test)
+    # Filter by the actual PR author, including manual checks and fork PRs.
+    if data["pull_request"]["user"]["id"] == 211925017:  # RsNest
+        print(f"Skipping PR #{data['number']} by RsNest")
+        return
     outgoing = payload(data, chat)
     if test:
         outgoing["disable_notification"] = True

@@ -65,11 +65,22 @@ class CommunityTests(unittest.TestCase):
 class DeliveryTests(unittest.TestCase):
     def setUp(self):
         self.pull = {"number": 38, "state": "open", "base": {"ref": "main", "repo": {"full_name": "RsNest/mtevil"}},
-                     "head": {"repo": {"id": 42}, "ref": "fix"}, "user": {"login": "dev"},
+                     "head": {"repo": {"id": 42}, "ref": "fix"}, "user": {"login": "dev", "id": 123},
                      "draft": False, "title": "Config & update", "body": "- Preserve settings"}
         self.run = {"pull_requests": [{"number": 38}], "head_repository": {"id": 42, "owner": {"login": "dev"}},
                     "head_branch": "fix"}
         self.event = {"workflow_run": self.run}
+
+    def test_rsnest_pr_never_reaches_telegram(self):
+        self.pull["user"] = {"login": "renamed", "id": 211925017}
+        self.run["id"] = 1234
+        for test in (False, True):
+            replies = [{"display_title": "Verify PR 38"}, self.pull] if test else [self.pull]
+            with self.subTest(test=test), patch.object(pr, "github_api", side_effect=replies), \
+                    patch.object(pr, "send_payload") as send, patch.object(pr, "delete_test_message") as remove:
+                pr.announce(self.event, "dummy", "chat", test)
+                send.assert_not_called()
+                remove.assert_not_called()
 
     def test_normal_announcement_stays(self):
         with patch.object(pr, "github_api", return_value=self.pull), \

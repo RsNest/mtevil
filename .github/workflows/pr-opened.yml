@@ -13,6 +13,7 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && format('Verify PR {0}'
 permissions: {}
 jobs:
   signal:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.user.id != 211925017
     runs-on: ubuntu-latest
     steps:
       - run: echo "PR opened"
