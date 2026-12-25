@@ -53,7 +53,6 @@ pub(crate) enum AckTimeoutEscalation {
 
 #[derive(Default)]
 pub(crate) struct EgressHealth {
-    pub(crate) routes: crate::smart::Routes,
     pub(crate) nodes: Vec<CooldownSlot>,
     pub(crate) node_failed: Vec<bool>,
     pub(crate) dc_slots: HashMap<(usize, i16), CooldownSlot>,
@@ -83,7 +82,7 @@ impl EgressHealth {
     pub(crate) fn new(node_count: usize) -> Self {
         Self {
             nodes: vec![CooldownSlot::default(); node_count],
-            routes: Default::default(),
+
             node_failed: vec![false; node_count],
             dc_slots: HashMap::new(),
             route_state: EdgeRouteState::PrimaryOk,
@@ -415,17 +414,29 @@ impl EgressHealth {
         guard.nodes.iter().any(|s| s.probing) || guard.dc_slots.values().any(|s| s.probing)
     }
 
+    #[cfg(test)]
     pub(crate) fn try_claim_forced_soonest<'a>(
         health: &'a std::sync::Mutex<EgressHealth>,
         node_count: usize,
         dc: i16,
     ) -> Option<(usize, EgressAttemptClaim<'a>)> {
+        Self::claim_available(health, node_count, dc, |_| true)
+    }
+    pub(crate) fn claim_available(
+        health: &std::sync::Mutex<EgressHealth>,
+        node_count: usize,
+        dc: i16,
+        available: impl Fn(usize) -> bool,
+    ) -> Option<(usize, EgressAttemptClaim<'_>)> {
         let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
         while h.nodes.len() < node_count {
             h.nodes.push(CooldownSlot::default());
         }
         let mut best: Option<(usize, Option<Instant>)> = None;
         for idx in 0..node_count {
+            if !available(idx) {
+                continue;
+            }
             let node_slot = &h.nodes[idx];
             if node_slot.probing {
                 continue;

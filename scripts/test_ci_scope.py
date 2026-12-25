@@ -219,8 +219,8 @@ class DeploySuiteTests(unittest.TestCase):
         for suite, expected in {
             "smoke": 4,
             "integration": 2,
-            "upgrade": 3,
-            "unit": len(all_ids) - 9,
+            "upgrade": 4,
+            "unit": len(all_ids) - 10,
         }.items():
             self.assertEqual(len(suites[suite]), expected, suite)
         self.assertEqual(set(runner.suite_test_ids("full", all_ids)), set(all_ids))
@@ -250,6 +250,7 @@ class DeploySuiteTests(unittest.TestCase):
         for suffix in (
             "test_linux_real_v040_to_head_update_matrix_and_rollback",
             "test_linux_real_v041_to_head_direct_split_and_rollback",
+            "test_linux_real_v060_traffic_upgrade",
             "test_linux_real_two_image_rollback_restores_image_id_and_telegram",
         ):
             test_id = f"test_setup.SetupValidationTests.{suffix}"

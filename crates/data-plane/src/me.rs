@@ -739,7 +739,8 @@ pub(crate) async fn relay_edge_mtv4_session(
         counters: Some(state.counters.clone()),
         client_fd,
         upstream_fd,
-        diagnostics: state.diagnostics,
+        flow_user: Arc::from(user.as_str()),
+        diagnostics: state.live_diagnostics(),
         ..RelayStats::default()
     };
     let relay_start_us = us();
@@ -1083,7 +1084,8 @@ pub(crate) async fn relay_me_session(
         counters: Some(state.counters.clone()),
         client_fd,
         upstream_fd: None,
-        diagnostics: state.diagnostics,
+        flow_user: Arc::from(user.as_str()),
+        diagnostics: state.live_diagnostics(),
         ..RelayStats::default()
     };
     let relay_start_us = us();

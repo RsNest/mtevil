@@ -13,6 +13,7 @@ struct Pool {
     samples: HashMap<usize, (Instant, u64)>,
     turns: usize,
     preferred: Option<usize>,
+    quality: HashMap<usize, Quality>,
 }
 
 const TTL: Duration = Duration::from_secs(120);
@@ -48,7 +49,11 @@ impl Routes {
             .retain(|&idx, (at, _)| idx < n && now.duration_since(*at) < TTL);
         let turn = pool.turns;
         pool.turns = turn.wrapping_add(1);
-        let score = |i: &usize| pool.samples.get(i).map_or(u64::MAX, |v| v.1);
+        let score = |i: &usize| {
+            pool.samples.get(i).map_or(u64::MAX, |v| {
+                v.1 + pool.quality.get(i).map_or(0, Quality::penalty)
+            })
+        };
         order.rotate_left(turn % n);
         order.sort_by_key(score);
         // Keep a working route through small fluctuations.
@@ -70,6 +75,148 @@ impl Routes {
             }
         }
         order
+    }
+}
+
+pub(crate) type Shared = std::sync::Arc<std::sync::Mutex<Routes>>;
+#[derive(Default)]
+struct Quality {
+    failure: Option<(Instant, u64)>,
+    first: Option<(Instant, u64)>,
+    bulk: Option<(Instant, u64)>,
+    stall: Option<(Instant, u64)>,
+}
+fn recent(v: Option<(Instant, u64)>) -> Option<u64> {
+    v.filter(|(t, _)| t.elapsed() < TTL).map(|(_, x)| x)
+}
+fn update(v: &mut Option<(Instant, u64)>, sample: u64) {
+    *v = Some((
+        Instant::now(),
+        recent(*v).map_or(sample, |x| (3 * x + sample + 2) / 4),
+    ));
+}
+impl Quality {
+    // All terms are bounded milliseconds. Estimate the cost of another 256 KiB.
+    fn penalty(&self) -> u64 {
+        recent(self.failure).unwrap_or(0) * 3
+            + recent(self.first).unwrap_or(0).min(500) / 2
+            + recent(self.bulk).unwrap_or(0).min(500)
+            + recent(self.stall).unwrap_or(0).min(250)
+    }
+}
+impl Routes {
+    pub(crate) fn outcome(&mut self, dc: i16, me: bool, node: usize, ok: bool) {
+        if let Some(pool) = self.pool(dc, me) {
+            update(
+                &mut pool.quality.entry(node).or_default().failure,
+                if ok { 0 } else { 100 },
+            );
+        }
+    }
+    // A positive TCP/WS probe only rehabilitates the same direct DC.
+    // It says nothing about ME support or sustained media throughput.
+    pub(crate) fn recovered(&mut self, dc: i16, node: usize) {
+        if let Some(q) = self
+            .pools
+            .get_mut(&(dc, false))
+            .and_then(|p| p.quality.get_mut(&node))
+        {
+            if recent(q.failure).is_some() {
+                update(&mut q.failure, 0);
+            }
+        }
+    }
+    pub(crate) fn report(&self) -> serde_json::Value {
+        let mut rows = Vec::new();
+        for (&(dc, me), pool) in &self.pools {
+            for (&node, q) in &pool.quality {
+                if let Some(ack) = recent(pool.samples.get(&node).copied()) {
+                    rows.push(serde_json::json!({"dc":dc,"me":me,"node":node+1,"ack_ms":ack,"first_ms":recent(q.first),"wait_256k_ms":recent(q.bulk),"stall_ms":recent(q.stall),"failure_pct":recent(q.failure),"score":ack+q.penalty()}));
+                }
+            }
+        }
+        serde_json::Value::Array(rows)
+    }
+}
+
+// Measure only pending upstream reads. Time spent pacing or writing to the client is excluded.
+pub(crate) struct Transfer {
+    routes: Shared,
+    dc: i16,
+    me: bool,
+    node: usize,
+    waiting: Option<Instant>,
+    request: Option<Instant>,
+    started: bool,
+    bytes: usize,
+    delay: Duration,
+    stall: Duration,
+}
+impl Transfer {
+    pub(crate) fn new(routes: Shared, dc: i16, me: bool, node: usize) -> Self {
+        Self {
+            routes,
+            dc,
+            me,
+            node,
+            waiting: None,
+            request: None,
+            started: false,
+            bytes: 0,
+            delay: Duration::ZERO,
+            stall: Duration::ZERO,
+        }
+    }
+    pub(crate) fn sent(&mut self) {
+        if !self.started {
+            self.request.get_or_insert_with(Instant::now);
+        }
+    }
+    pub(crate) fn wait(&mut self) {
+        self.waiting.get_or_insert_with(Instant::now);
+    }
+    pub(crate) fn received(&mut self, n: usize) {
+        let wait = self.waiting.take().map_or(Duration::ZERO, |t| t.elapsed());
+        if n == 0 {
+            return;
+        }
+        let first = !self.started;
+        self.started = true;
+        if !first {
+            if wait >= Duration::from_secs(2) {
+                self.bytes = 0;
+                self.delay = Duration::ZERO;
+                self.stall = Duration::ZERO;
+            } else {
+                self.delay += wait;
+                self.stall = self.stall.max(wait);
+            }
+        }
+        self.bytes += n;
+        if !first && self.bytes < 262144 {
+            return;
+        }
+        let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pool) = routes.pool(self.dc, self.me) else {
+            return;
+        };
+        let q = pool.quality.entry(self.node).or_default();
+        if let Some(t) = self.request.take() {
+            update(&mut q.first, t.elapsed().as_millis().min(2000) as u64);
+        }
+        if self.bytes >= 262144 {
+            update(
+                &mut q.bulk,
+                (self.delay.as_millis() * 262144 / self.bytes as u128) as u64,
+            );
+            update(
+                &mut q.stall,
+                self.stall.as_millis().saturating_sub(100) as u64,
+            );
+            self.bytes = 0;
+            self.delay = Duration::ZERO;
+            self.stall = Duration::ZERO;
+        }
     }
 }
 
@@ -117,5 +264,43 @@ mod tests {
             assert_eq!(order, [0, 1, 2]);
         }
         assert_eq!(wins, [96, 2, 2]);
+    }
+}
+
+#[cfg(test)]
+mod measurements {
+    use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn upstream_wait_changes_preference_but_client_pause_does_not() {
+        let shared = Shared::default();
+        for i in 0..2 {
+            shared.lock().unwrap_or_else(|e| e.into_inner()).observe(
+                -2,
+                false,
+                i,
+                Duration::from_millis(20 + i as u64 * 25),
+            );
+            let mut t = Transfer::new(shared.clone(), -2, false, i);
+            t.sent();
+            t.received(1024);
+            tokio::time::advance(Duration::from_secs(4)).await;
+            t.wait();
+            tokio::time::advance(Duration::from_millis(if i == 0 { 500 } else { 8 })).await;
+            t.received(262144);
+        }
+        let mut r = shared.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..2 {
+            r.order(-2, false, 2);
+        }
+        assert_eq!(r.order(-2, false, 2), [1, 0]);
+        for _ in 0..20 {
+            r.outcome(-2, false, 1, false);
+        }
+        let penalty = r.pools[&(-2, false)].quality[&1].penalty();
+        r.recovered(2, 1);
+        assert_eq!(r.pools[&(-2, false)].quality[&1].penalty(), penalty);
+        r.recovered(-2, 1);
+        assert!(r.pools[&(-2, false)].quality[&1].penalty() < penalty);
+        assert_eq!(r.report().as_array().map(Vec::len), Some(2));
     }
 }

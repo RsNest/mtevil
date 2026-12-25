@@ -276,7 +276,8 @@ pub(crate) async fn relay_client(
         client_fd,
         media_dc: transport.dc < 0,
         upstream_fd,
-        diagnostics: state.diagnostics,
+        flow_user: Arc::from(user.as_str()),
+        diagnostics: state.live_diagnostics(),
         ..RelayStats::default()
     };
     let relay_start_us = us();
@@ -437,6 +438,7 @@ pub(crate) async fn relay_until_end_with_drain(
 /// Counters here measure bytes handed to a socket or read from it. A
 /// successful write does not prove the peer received the data.
 pub(crate) struct RelayStats {
+    pub(crate) flow_user: Arc<str>,
     pub(crate) uploaded: std::sync::atomic::AtomicU64,
     pub(crate) downloaded: std::sync::atomic::AtomicU64,
     pub(crate) first_eof: std::sync::atomic::AtomicU64,
@@ -470,6 +472,7 @@ impl Default for RelayStats {
     fn default() -> Self {
         use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64};
         Self {
+            flow_user: Arc::from("default"),
             uploaded: AtomicU64::new(0),
             downloaded: AtomicU64::new(0),
             first_eof: AtomicU64::new(0),
@@ -994,16 +997,32 @@ where
     let Some(flow) = stats.counters.as_ref().and_then(|c| c.flow.as_ref()) else {
         return write_all_counted(w, bytes, header_len, write_timeout, account).await;
     };
-    // Preserve a single deadline across pacing, partial writes and all chunks.
-    let deadline = Instant::now() + write_timeout;
+    if flow.mbps() == 0 {
+        return write_all_counted(w, bytes, header_len, write_timeout, account).await;
+    }
+    // Count only socket time against the write budget. Bound each turn separately.
+    let mut budget = write_timeout;
     let mut header = header_len;
-    for chunk in bytes.chunks(flow.quantum()) {
-        tokio::time::timeout_at(deadline, flow.admit(chunk.len())).await?;
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::TimedOut))?;
-        write_all_counted(w, chunk, header.min(chunk.len()), remaining, &mut account).await?;
+    let mut pending = bytes;
+    while !pending.is_empty() {
+        let (chunk, rest) = pending.split_at(pending.len().min(flow.quantum()));
+        timeout(
+            write_timeout.max(Duration::from_secs(60)),
+            flow.turn(stats.flow_user.clone(), chunk.len(), bytes.len() <= 1024),
+        )
+        .await?;
+        let started = Instant::now();
+        let result =
+            write_all_counted(w, chunk, header.min(chunk.len()), budget, &mut account).await;
+        let elapsed = started.elapsed();
+        flow.written(chunk.len(), elapsed);
+        result?;
+        budget = budget.saturating_sub(elapsed);
+        if budget.is_zero() && !rest.is_empty() {
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        }
         header = header.saturating_sub(chunk.len());
+        pending = rest;
     }
     Ok(())
 }

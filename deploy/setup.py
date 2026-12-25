@@ -4641,7 +4641,14 @@ def run_status_command(deploy_dir: Path) -> int:
             )
         else:
             print(f"  Порт и сеть:       {bind_val}:{port_val} ({net_mode_label})")
+    rstats = read_container_runtime_stats(base, svc) if running else None
     if role in ("direct", "edge"):
+        if rstats and "policy_revision" in rstats:
+            saved_cfg = dict(saved_cfg, flow_mbps=rstats.get("flow_mbps"),
+                             egress_strategy=rstats.get("live_strategy") or saved_cfg.get("egress_strategy"))
+            print(f"  Активных сессий    {rstats.get('active_sessions', 0)}")
+            if rstats.get("flow_auto"):
+                print(f"  Flow авто          предел {rstats.get('flow_ceiling')} Мбит/с")
         if saved_cfg.get("flow_mbps"):
             print(f"  Отдача клиентам:   до {saved_cfg['flow_mbps']} Мбит/с суммарно")
         cur_sni = str(saved_cfg.get("sni") or "").strip()
@@ -4663,7 +4670,6 @@ def run_status_command(deploy_dir: Path) -> int:
     print(f"  Состояние:         {health_status}")
     print(f"  Время работы:      {uptime_str}")
     print(f"  Версия для отката: {rollback_ver}")
-    rstats = read_container_runtime_stats(base, svc) if running else None
     for me_line in format_me_status_lines(role, saved_cfg, rstats):
         print(me_line)
     for diag_line in format_handshake_diag_lines(role, rstats):
@@ -4824,6 +4830,8 @@ def render_traffic_snapshot(
 
     if valid_count(stats.get("flow_mbps")) and stats["flow_mbps"]:
         lines.append(f"  Отдача клиентам:   до {stats['flow_mbps']} Мбит/с суммарно")
+        if stats.get("flow_auto"):
+            lines.append(f"  Авто · потолок {stats.get('flow_ceiling')} Мбит/с · пользователей в очереди {stats.get('flow_queued_users')}")
         if valid_count(stats.get("flow_waits")):
             lines.append(f"  Пауз при выдаче:   {stats['flow_waits']} по лимиту скорости")
     active = stats.get("active_sessions")
@@ -5971,10 +5979,28 @@ def run_egress_command(
     ws_pool_sz = int(saved_cfg.get("egress_ws_pool_size", 4))
 
     act = (action or "list").strip().lower()
+    paused = []
+    if saved_cfg.get("users_file") == "/var/lib/mtevil/users.json" and compose_write_service(base) == "init":
+        if act == "strategy":
+            return run_live(deploy_dir, "egress", [act, target or ""])
+        if act in ("list", "ls", "show", "status", "add", "remove", "del", "delete"):
+            try:
+                policy = LiveTraffic(deploy_dir).read()
+                paused = policy["paused"]
+                strategy = policy.get("strategy") or strategy
+            except (OSError, RuntimeError, ValueError):
+                print("Не удалось прочитать активную политику выходов.", file=sys.stderr)
+                if act not in ("list", "ls", "show", "status"):
+                    return 1
+            if paused and act not in ("list", "ls", "show", "status"):
+                print("Сначала верните приостановленные выходы через routes resume.", file=sys.stderr)
+                return 1
     if act in ("list", "ls", "show", "status"):
         print(heading(f"Узлы egress ({len(upstreams)}):"))
         for idx, u in enumerate(upstreams, start=1):
             tag = " [основной]" if (strategy == "ordered" and idx == 1) else ""
+            if idx - 1 in paused:
+                tag = " [пауза]"
             print(f"  {idx}. {redact_egress_upstream(u)}{tag}")
         print(f"  Стратегия:         {strategy}")
         print(f"  Хеджирование:      {hedge_ms} мс")
@@ -6141,6 +6167,207 @@ def run_egress_command(
     return 1
 
 
+class LiveTraffic:
+    """Control the running daemon via the existing read-only state mount."""
+    path = "/var/lib/mtevil/traffic-policy.json"
+
+    def __init__(self, root):
+        saved = load_existing_defaults(root)
+        self.cfg = saved.get("config") or {}
+        self.role = self.cfg.get("role", "direct")
+        self.base = compose_cmd(root, saved.get("MTEVIL_PROJECT") or f"mtevil-{self.role}")
+        self.svc = compose_service(self.base)
+
+    def fresh(self):
+        data = read_container_runtime_stats(self.base, self.svc)
+        age = runtime_stats_age_ms(data)
+        if age is None or age > RUNTIME_STATS_STALE_AFTER_MS or data.get("role") != self.role:
+            raise ValueError("Нет свежей статистики процесса. Проверьте mtevilctl status.")
+        return data
+
+    def read(self):
+        raw = run(self.base + ["exec", "-T", self.svc, "/bin/sh", "-c",
+            f'if test -e {self.path}; then cat {self.path}; else echo "{{}}"; fi']).stdout
+        policy = json.loads(raw)
+        if not isinstance(policy, dict):
+            raise ValueError("Проверьте traffic-policy.json.")
+        policy.setdefault("ceiling", self.cfg.get("flow_mbps", 0))
+        policy.setdefault("weights", {})
+        policy.setdefault("paused", [])
+        return policy
+
+    def publish(self, policy):
+        revision = secrets.randbits(52) + 1
+        data = json.dumps(dict(policy, revision=revision))
+        if len(data) > 262144:
+            raise ValueError("Слишком большой файл настроек.")
+        path = self.path
+        command = f'umask 077 && tmp=$(mktemp {path}.XXXXXX) && cat > "$tmp" && mv -f "$tmp" {path}'
+        run(self.base + ["run", "--rm", "-T", "--no-deps", "--entrypoint", "/bin/sh",
+                         compose_write_service(self.base), "-c", command], input_text=data)
+        for _ in range(12):
+            time.sleep(0.35)
+            stats = read_container_runtime_stats(self.base, self.svc) or {}
+            if stats.get("policy_revision") == revision:
+                return
+        raise TimeoutError("Процесс не подтвердил новые настройки.")
+
+    def change(self, policy, cmd, args):
+        if cmd == "flow":
+            auto = args[:1] == ["auto"]
+            limit = args[1:] if auto else args
+            if auto and not limit:
+                limit = [str(policy["ceiling"] or 100)]
+            if limit == ["off"] and not auto:
+                policy.update(ceiling=0, adaptive=False)
+            elif len(limit) == 1 and re.fullmatch(r"[1-9][0-9]{0,3}|10000", limit[0]):
+                policy.update(ceiling=int(limit[0]), adaptive=auto)
+            else:
+                raise ValueError("Используйте flow auto [Мбит/с], flow 1–10000 или flow off.")
+        elif cmd == "user":
+            if len(args) != 3 or args[0] != "weight" or not re.fullmatch(r"[1-9]|1[0-6]", args[2]):
+                raise ValueError("Используйте users weight ИМЯ 1–16.")
+            name = args[1]
+            if name not in read_users_map_from_volume(self.base) and not (name == "default" and self.cfg.get("secret_file")):
+                raise ValueError("Пользователь не найден.")
+            if args[2] == "1":
+                policy["weights"].pop(name, None)
+            else:
+                policy["weights"][name] = int(args[2])
+        elif cmd == "diagnostics" and args in (["on"], ["off"]):
+            policy["diagnostics"] = args == ["on"]
+        elif cmd == "egress" and self.role == "edge" and len(args) == 2:
+            action, target = args
+            if action == "strategy" and target in ("ordered", "smart", "round-robin"):
+                policy["strategy"] = target
+            elif action in ("pause", "resume") and re.fullmatch("[1-9][0-9]{0,4}", target):
+                n = len(self.cfg.get("egress_upstreams", []))
+                idx = int(target) - 1
+                paused = set(policy["paused"])
+                if idx >= n:
+                    raise ValueError("Проверьте номер выхода в mtevilctl routes.")
+                if action == "pause":
+                    paused.add(idx)
+                else:
+                    paused.discard(idx)
+                if len(paused) >= n:
+                    raise ValueError("Хотя бы один выход должен принимать соединения.")
+                policy["paused"] = sorted(paused)
+            else:
+                raise ValueError("Проверьте команду через mtevilctl help routes.")
+        else:
+            raise ValueError("Проверьте роль и аргументы команды.")
+
+    def execute(self, cmd, args):
+        data = self.fresh()
+        if cmd == "history":
+            return show_history(data)
+        if cmd == "egress" and args == ["quality"]:
+            rows = data.get("route_quality", [])
+            if not rows:
+                print("Нет свежих замеров Smart. Проверьте стратегию и наличие трафика.")
+                return 0
+            print("  DC    ME   Выход   ACK   Ответ   Ожидание/256 КиБ   Ошибки   Оценка")
+            for r in sorted(rows, key=lambda x: (x["dc"], x["me"], x["node"])):
+                print(f'{r["dc"]:4} {("да" if r["me"] else "нет"):>5} {r["node"]:6} {r["ack_ms"]:5} '
+                      f'{str(r["first_ms"] if r["first_ms"] is not None else "—"):>7} {str(r["wait_256k_ms"] if r["wait_256k_ms"] is not None else "—"):>18} '
+                      f'{r["failure_pct"] or 0:7}% {r["score"]:8}')
+            print("Время в мс. Меньшая оценка лучше. Отрицательный DC означает медиа.")
+            return 0
+        if self.cfg.get("users_file") != "/var/lib/mtevil/users.json" or "policy_revision" not in data:
+            raise ValueError("Нужна стандартная установка direct или edge от v0.7.0.")
+        old = self.read()
+        if data["policy_revision"] != old.get("revision", 0):
+            raise ValueError("Настройки расходятся с активной версией. Проверьте traffic-policy.json.")
+        if cmd == "flow" and not args:
+            mode = "авто" if data.get("flow_auto") else "фиксированный"
+            print(f'Flow · {mode} · сейчас {data["flow_mbps"]} Мбит/с · максимум {old["ceiling"]} Мбит/с'
+                  if old["ceiling"] else "Flow выключен.")
+            for name, weight in sorted(old["weights"].items()):
+                print(f"  {name} ×{weight}")
+            return 0
+        new = copy.deepcopy(old)
+        self.change(new, cmd, args)
+        if new == old:
+            print("Настройки уже действуют.")
+            return 0
+        try:
+            self.publish(new)
+        except (RuntimeError, OSError, ValueError):
+            try:
+                self.publish(old)
+            except (RuntimeError, OSError, ValueError) as exc:
+                raise ValueError("Не удалось подтвердить откат. Проверьте traffic-policy.json.") from exc
+            raise ValueError("Изменения отменены. Процесс подтвердил прежние настройки.") from None
+        print("Настройки применены без перезапуска.")
+        if cmd == "flow" and new.get("adaptive"):
+            print(f'Автоматическая регулировка до {new["ceiling"]} Мбит/с.')
+        return 0
+
+
+def show_history(data):
+    rows = data.get("traffic_history", [])
+    if len(rows) < 2:
+        print("История появится через минуту после запуска direct или edge.")
+        return 0
+    print("Время    ↓ Мбит/с   ↑ Мбит/с   Лимит   Пауз Flow   Повторы TCP   Ошибки   Сессии")
+    for a, b in zip(rows, rows[1:]):
+        dt = b[0] - a[0]
+        if dt > 0:
+            stamp = time.strftime("%H:%M", time.localtime(b[0] / 1000))
+            print(f"{stamp} {(b[1]-a[1])*0.008/dt:11.2f} {(b[2]-a[2])*0.008/dt:10.2f} {b[3]:7} {b[4]-a[4]:11} {b[5]-a[5]:13} {b[6]-a[6]:8} {b[7]:8}")
+    return 0
+
+
+def run_live(root, cmd, args):
+    import fcntl
+    try:
+        with (root / ".traffic.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return LiveTraffic(root).execute(cmd, args)
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
+        print(err_text(str(exc)), file=sys.stderr)
+        return 1
+
+
+def run_schedule(root, args, version):
+    """One foreground maintenance window. Never force a busy node to restart."""
+    import fcntl
+    if len(args) != 1 or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", args[0]):
+        print("Укажите местное время сервера, например mtevilctl schedule 04:30.", file=sys.stderr)
+        return 2
+    try:
+        with (root / ".schedule.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            now = datetime.datetime.now()
+            hour, minute = map(int, args[0].split(":"))
+            start = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if start + datetime.timedelta(minutes=1) <= now:
+                start += datetime.timedelta(days=1)
+            print(f"Окно обновления {start:%d.%m %H:%M} на 30 минут. Оставьте команду запущенной.", flush=True)
+            time.sleep(max(0, start.timestamp() - time.time()))
+            control = LiveTraffic(root)
+            if control.role not in ("edge", "direct"):
+                raise ValueError("Для egress используйте update --drain.")
+            deadline = start.timestamp() + 1800
+            quiet = None
+            while time.time() < deadline:
+                data = control.fresh()
+                if not valid_count(data.get("active_sessions")):
+                    raise ValueError("Нет данных об активных соединениях.")
+                if data["active_sessions"]:
+                    quiet = None
+                elif quiet is None:
+                    quiet = time.monotonic()
+                elif time.monotonic() - quiet >= 60:
+                    return run_update_command(root, target_version_override=version)
+                time.sleep(5)
+            raise ValueError("Сервер занят. Обновление пропущено.")
+    except (RuntimeError, OSError, ValueError) as exc:
+        print(err_text(str(exc)), file=sys.stderr)
+        return 1
+
+
 def cluster_report(root: Path) -> int:
     """Machine-readable local report. Never forward raw runtime or Docker output."""
     saved = load_existing_defaults(root)
@@ -6173,6 +6400,7 @@ def cluster_remote(alias, version=None):
     action = "cluster report" if version is None else f"update --drain 120 --version {version}"
     cmd = ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=8",
            "-oForwardAgent=no", "-oClearAllForwardings=yes", "--", alias,
+           ('printf "%s\\n" "$SSH_CONNECTION"; ' if version is None else '') +
            'exec "$HOME/mtevil/mtevilctl" ' + action]
     try:
         proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
@@ -6184,7 +6412,13 @@ def cluster_remote(alias, version=None):
     if version is not None:
         return
     try:
-        info = json.loads(proc.stdout)
+        header, sep, body = proc.stdout.partition("\n")
+        info = json.loads(body if sep and body.strip() else proc.stdout)
+        if sep and body.strip() and isinstance(info, dict):
+            fields = header.split()
+            if len(fields) != 4:
+                raise ValueError
+            info["address"] = str(ipaddress.ip_address(fields[2]))
         if (isinstance(info, dict) and re.fullmatch("[a-f0-9]{24}", str(info.get("instance")))
                 and isinstance(info.get("version"), str) and SEMVER_TAG_RE.fullmatch(info["version"])
                 and valid_count(info.get("active")) and type(info.get("draining")) is bool):
@@ -6194,6 +6428,20 @@ def cluster_remote(alias, version=None):
     raise ValueError(f"{alias} вернул некорректный отчёт.")
 
 
+def verify_cluster_routes(routes, info):
+    addresses = set()
+    for route in routes:
+        host = urllib.parse.urlsplit(route if "://" in route else "//" + route).hostname
+        if not host:
+            raise ValueError("У маршрута отсутствует адрес.")
+        ips = {str(ipaddress.ip_address(row[4][0])) for row in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)}
+        if len(ips) != 1 or addresses.intersection(ips):
+            raise ValueError("Для обновления нужны выходы с разными однозначными IP.")
+        addresses.update(ips)
+    if len(info) != len(routes) or {i.get("address") for i in info} != addresses:
+        raise ValueError("IP серверов SSH не совпадают с адресами выходов. Обновите узлы вручную.")
+
+
 def cluster_rollout(root, hosts, target):
     parsed = parse_semver_tag(target) if SEMVER_TAG_RE.fullmatch(target) else None
     routes = load_existing_defaults(root).get("config", {}).get("egress_upstreams", [])
@@ -6201,6 +6449,10 @@ def cluster_rollout(root, hosts, target):
         raise ValueError("Нужны версия от v0.6.0, два SSH-узла и два маршрута на edge.")
     def ready():
         info = [cluster_remote(host) for host in hosts]
+        verify_cluster_routes(routes, info)
+        if load_existing_defaults(root).get("config", {}).get("users_file") == "/var/lib/mtevil/users.json":
+            if LiveTraffic(root).read()["paused"]:
+                raise ValueError("Верните приостановленные выходы перед обновлением группы.")
         if len({item["instance"] for item in info}) != len(hosts) or any(i["draining"] for i in info):
             raise ValueError("Обнаружен повторный узел или активное обслуживание.")
         if any(parse_semver_tag(i["version"]) > parsed for i in info):
@@ -6268,7 +6520,7 @@ def run_cluster_command(root, args):
             return 0
     except BlockingIOError:
         print(err_text("Уже выполняется другая операция с группой."), file=sys.stderr)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         print(err_text(str(exc)), file=sys.stderr)
     return 1
 
@@ -6288,6 +6540,8 @@ def run_transport_command(deploy_dir: Path, command: str, args: list[str]) -> in
         return 1
     role = cfg.get("role", "direct")
     multipath = command == "multipath"
+    if not multipath and role != "egress" and cfg.get("users_file") == "/var/lib/mtevil/users.json":
+        return run_live(deploy_dir, "flow", args)
     field = "egress_mptcp" if multipath else "flow_mbps"
     current = cfg.get(field, False if multipath else 0)
     if multipath:
@@ -6442,7 +6696,7 @@ def main(argv: list[str] | None = None) -> int:
             "tuning",
             "flow",
             "multipath",
-            "cluster",
+            "cluster", "history", "diagnostics", "schedule",
         ),
         default="wizard",
         help="Action to perform: wizard (default), setup, status, doctor, update, rollback, traffic, link, sni, user, adtag, egress, tuning",
@@ -6558,8 +6812,14 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     repo_root = Path(__file__).resolve().parent.parent
-    if args.command in ("status", "doctor", "update", "rollback", "traffic", "traf", "link", "sni", "user", "adtag", "egress", "tuning", "flow", "multipath", "cluster"):
+    if args.command in ("status", "doctor", "update", "rollback", "traffic", "traf", "link", "sni", "user", "adtag", "egress", "tuning", "flow", "multipath", "cluster", "history", "diagnostics", "schedule"):
         deploy_dir = (args.dir or default_deploy_dir(repo_root)).resolve()
+        if args.command == "schedule":
+            return run_schedule(deploy_dir, args.extra, args.version)
+        if (args.command in ("history", "diagnostics")
+                or (args.command == "user" and args.extra[:1] == ["weight"])
+                or (args.command == "egress" and args.extra[:1] in (["quality"], ["pause"], ["resume"]))):
+            return run_live(deploy_dir, args.command, args.extra)
         if args.command == "doctor":
             return run_doctor_command(deploy_dir, args.json, all_dcs=args.all_dcs, media=args.media)
         if args.command == "status":
