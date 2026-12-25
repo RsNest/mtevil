@@ -175,6 +175,14 @@ class ScopeTests(unittest.TestCase):
             CORE,
         )
 
+    def test_tag_always_builds_full_matrix_even_for_docs(self):
+        with patch.dict("os.environ", GITHUB_EVENT_NAME="push", GITHUB_REF_TYPE="tag", BASE_SHA="abc"):
+            with patch("ci_scope.subprocess.run") as diff:
+                selected = scope()
+                diff.assert_not_called()
+        self.assertEqual(selected, set(ALL))
+        self.assertEqual(deploy_matrix(selected), ["smoke", "integration", "upgrade"])
+
     def test_fallback(self):
         for event, base in (
             ("workflow_dispatch", "abc"),

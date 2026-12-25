@@ -125,7 +125,10 @@ def telegram_payload(chat, thread_id, text, release_url):
 
 
 def send_telegram(token, chat, thread_id, text, release_url):
-    payload = telegram_payload(chat, thread_id, text, release_url)
+    return send_payload(token, telegram_payload(chat, thread_id, text, release_url))
+
+
+def send_payload(token, payload):
     request = Request(
         f"https://api.telegram.org/bot{token}/sendMessage",
         data=json.dumps(payload).encode("utf-8"),
@@ -141,7 +144,10 @@ def send_telegram(token, chat, thread_id, text, release_url):
     except (URLError, OSError, ValueError):
         return "unknown", "Telegram transport or response error"
     if isinstance(result, dict) and result.get("ok") is True:
-        return "sent", str(result["result"]["message_id"])
+        message = result.get("result")
+        if isinstance(message, dict) and type(message.get("message_id")) is int:
+            return "sent", str(message["message_id"])
+        return "unknown", "Missing Telegram message ID"
     if isinstance(result, dict) and result.get("ok") is False:
         return "rejected", f"Telegram API {result.get('error_code', 'error')}"
     return "unknown", "Unexpected Telegram response"
