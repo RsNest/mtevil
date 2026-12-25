@@ -88,8 +88,8 @@ class DeliveryTests(unittest.TestCase):
             pr.resolve_pr(self.event, False)
 
     def test_manual_removes_own_message_even_on_mismatch(self):
-        self.run["display_title"] = "Verify PR 38"
-        with patch.object(pr, "github_api", return_value=self.pull), \
+        self.run["id"] = 1234
+        with patch.object(pr, "github_api", side_effect=[{"display_title": "Verify PR 38"}, self.pull]), \
                 patch.object(release, "urlopen") as post, patch.object(pr, "delete_test_message") as remove:
             post.return_value.__enter__.return_value.read.return_value = b'{"ok":true,"result":{"message_id":124,"text":"wrong"}}'
             with self.assertRaises(SystemExit):

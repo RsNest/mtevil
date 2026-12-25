@@ -2,10 +2,11 @@ name: Community PR
 on:
   workflow_run:
     workflows: ["PR opened"]
-    types: [requested]
+    types: [completed]
 
 permissions:
   contents: read
+  actions: read
   pull-requests: read
 
 jobs:
@@ -13,6 +14,7 @@ jobs:
     if: >-
       github.repository == 'RsNest/mtevil' && !github.event.repository.private &&
       github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
+      github.event.workflow_run.run_attempt == 1 && github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.path == '.github/workflows/pr-opened.yml' &&
       (github.event.workflow_run.event == 'pull_request' ||
        (github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_branch == 'main'))

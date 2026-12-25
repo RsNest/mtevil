@@ -79,7 +79,8 @@ def payload(event, chat):
 def resolve_pr(event, test):
     repo = "RsNest/mtevil"
     if test:
-        title = event["workflow_run"]["display_title"]
+        run_id = int(event["workflow_run"]["id"])
+        title = github_api(f"repos/{repo}/actions/runs/{run_id}")["display_title"]
         if not re.fullmatch(r"Verify PR [1-9][0-9]*", title):
             raise SystemExit("Invalid test run")
         number = int(title.split()[-1])
