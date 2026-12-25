@@ -750,6 +750,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn short_lived_me_connection_rotates_to_healthy_peer() -> Result<()> {
+        let secret = vec![0x99; 128];
+        let first = spawn_mock_me_server(secret.clone()).await?;
+        let second = spawn_mock_me_server(secret.clone()).await?;
+        first.drop_pongs.store(true, Ordering::Relaxed);
+        let conf = format!(
+            "default 2;\nproxy_for 2 {};\nproxy_for 2 {};\n",
+            first.addr, second.addr
+        );
+        let pool = MePool::start(
+            MeConfigBundle::from_raw(secret, &conf)?,
+            MePoolConfig {
+                conns_per_dc: 1,
+                reconnect_base: Duration::from_millis(50),
+                conn_opts: MeConnOptions {
+                    ping_interval: Duration::from_millis(80),
+                    ping_timeout: Duration::from_millis(150),
+                    ..MeConnOptions::default()
+                },
+                ..MePoolConfig::default()
+            },
+        );
+        let recovered = timeout(Duration::from_secs(3), async {
+            while second.pings_seen.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        pool.shutdown();
+        recovered.context("ME did not rotate after an early disconnect")?;
+        assert_eq!(first.accepts.load(Ordering::Relaxed), 1);
+        assert!(first.pings_seen.load(Ordering::Relaxed) > 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn chaos_me_pool_reconnect_hot_swap_and_ping_timeout() -> Result<()> {
         let secret = vec![0x99; 128];
         let srv1 = spawn_mock_me_server(secret.clone()).await?;

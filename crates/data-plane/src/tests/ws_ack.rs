@@ -279,6 +279,7 @@ async fn inv10_f23_signaled_down_does_not_cascade_failures_or_inflate_cooldown()
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MockWsPreface {
+    nonce: Option<[u8; 16]>,
     magic: [u8; 4],
     dc: i16,
     len: usize,
@@ -387,6 +388,11 @@ async fn spawn_mock_ws_server(behaviors: Vec<MockWsBehavior>) -> Result<MockWsSe
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push(MockWsPreface {
+                        nonce: if magic == wire::EGRESS_MAGIC_V2 {
+                            None
+                        } else {
+                            rest[10..26].try_into().ok()
+                        },
                         magic,
                         dc,
                         len: total_len,
@@ -446,7 +452,7 @@ async fn mock_ws_state(server: &MockWsServer, warm_count: usize) -> Result<Arc<S
         None,
     )?);
     for _ in 0..warm_count {
-        let warm = crate::ws_egress::dial_ws_endpoint(ws_endpoint, None).await?;
+        let warm = crate::ws_egress::dial_ws_endpoint(ws_endpoint, None, false).await?;
         if !pool.push_warm_for_test(0, warm) {
             bail!("failed to inject warm WS stream");
         }
@@ -1369,5 +1375,52 @@ async fn inv10_f23_hung_egress_30_parallel_single_escalation_and_base_cooldown()
         max_assigned >= Duration::from_millis(2350) && min_assigned <= Duration::from_millis(3650),
         "assigned cooldown must equal base ±20% jitter (min={min_assigned:?}, max={max_assigned:?})"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_warm_reconnect_uses_a_fresh_handshake() -> Result<()> {
+    for framed in [false, true] {
+        let server = spawn_mock_ws_server(vec![
+            MockWsBehavior::DelayClose(Duration::ZERO),
+            MockWsBehavior::Ack(EGRESS_ACK_OK),
+        ])
+        .await?;
+        let mut st = mock_ws_state(&server, 1).await?;
+        Arc::get_mut(&mut st)
+            .context("unique state")?
+            .egress_use_mtv3 = true;
+        if framed {
+            connect::connect_upstream_mtv4(&st, 2, wire::ClientProtoKind::PaddedIntermediate, None)
+                .await?;
+        } else {
+            connect_upstream(&st, 2, &[0x88; 64]).await?;
+        }
+        let seen = server.prefaces.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].nonce.is_some() && seen[1].nonce.is_some());
+        assert_ne!(seen[0].nonce, seen[1].nonce);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ws_pool_stop_interrupts_stalled_upgrade() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint: EgressEndpoint = format!("ws://{}/ws/check", listener.local_addr()?).parse()?;
+    let mut st = state(listener.local_addr()?, listener.local_addr()?);
+    Arc::get_mut(&mut st).context("unique state")?.handshake = Duration::from_secs(5);
+    let pool = Arc::new(crate::ws_egress::WsWarmPool::new(&[endpoint], 1, None)?);
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let tasks = pool.spawn_replenishers(st, rx);
+    let (mut socket, _) = timeout(Duration::from_secs(2), listener.accept()).await??;
+    let mut request = [0; 4];
+    timeout(Duration::from_secs(1), socket.read_exact(&mut request)).await??;
+    assert_eq!(&request, b"GET ");
+    stop.send(true)?;
+    for task in tasks {
+        timeout(Duration::from_secs(1), task).await??;
+    }
+    assert!(pool.pop_warm(0).is_none());
     Ok(())
 }

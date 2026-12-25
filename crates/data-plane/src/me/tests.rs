@@ -1955,6 +1955,8 @@ async fn me_client_frames_verify_transport_encrypted_quickack_and_adtag_flags() 
     Ok(())
 }
 
+// This fixture uses real loopback TCP for both config and ME. Keep the
+// clock running during network I/O so Tokio cannot skip ahead to a timeout.
 async fn start_me_review_runtime(
     label: &str,
     reply_delay_ms: u64,
@@ -2075,7 +2077,7 @@ async fn cancel_relay_task(task: tokio::task::JoinHandle<Result<()>>, label: &st
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn mtv4_egress_slow_edge_reader_keeps_progress_and_counts_payload() -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
     let (me_rt, _mock_me, http_task, dir, counters) =
@@ -2723,7 +2725,7 @@ async fn egress_mtv4_me_source_silent_times_out_without_media_data() -> Result<(
 
 /// F-09/F-10/F-13, INV-03/05. Egress MTV4 reply to a stopped edge reader
 /// stops at the write deadline with partial accepted bytes and no media data.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn egress_mtv4_me_stopped_edge_receiver_times_out_with_partial_bytes() -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
     use tokio::io::AsyncWriteExt;
@@ -2772,7 +2774,7 @@ async fn egress_mtv4_me_stopped_edge_receiver_times_out_with_partial_bytes() -> 
 
 /// F-09/F-10, INV-04/05. Slow edge reader on egress MTV4 keeps writing the
 /// whole reply; ME mode still has no detailed media counters.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn egress_mtv4_me_slow_edge_receiver_keeps_progress_and_media_absence() -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
     use tokio::io::AsyncReadExt;
@@ -2832,7 +2834,7 @@ async fn egress_mtv4_me_slow_edge_receiver_keeps_progress_and_media_absence() ->
 
 /// F-09/F-10, INV-04/05. Edge source resumes after a 3 s pause on egress
 /// MTV4; both replies arrive exactly once and media_* stays absent.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn egress_mtv4_me_resume_after_pause_keeps_exact_replies() -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
     use tokio::io::AsyncReadExt;

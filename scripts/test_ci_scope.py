@@ -45,6 +45,8 @@ class ScopeTests(unittest.TestCase):
             "crates/data-plane/src/background.rs": SENSITIVE_DEPLOY,
             "crates/data-plane/src/config/runtime.rs": SENSITIVE_DEPLOY,
             "crates/data-plane/src/relay.rs": DATA_PLANE,
+            "crates/data-plane/src/ws_egress.rs": CORE,
+            "crates/proto/src/ws.rs": CORE,
             "tests/inv/chaos_egress.rs": DATA_PLANE,
             "crates/proto/src/wire.rs": CORE,
             "crates/me-pool/src/conn.rs": CORE,

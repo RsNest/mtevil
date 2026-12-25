@@ -208,66 +208,69 @@ impl MePool {
                 ) => res,
             };
 
-            match connect_res {
-                Ok(conn) => {
-                    failures = 0;
-                    {
-                        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        if self.stopped.load(Ordering::Relaxed) || guard.generation != generation {
-                            conn.close();
-                            break;
-                        }
-                        if let Some(vec) = guard.slots.get_mut(&dc) {
-                            if let Some(slot) = vec.get_mut(slot_idx) {
-                                slot.conn = Some(conn.clone());
-                            }
-                        }
-                    }
-                    // Wait until this connection dies, pool stops, or generation changes.
-                    loop {
-                        if !conn.is_alive() {
-                            break;
-                        }
-                        if self.stopped.load(Ordering::Relaxed)
-                            || !self.is_current_generation(generation)
-                        {
-                            // Note: on generation change, `update_config` moved `conn` to draining
-                            // and owns its graceful close; on pool shutdown, `shutdown()` closes it.
-                            return;
-                        }
-                        let stop_fut = self.stop_notify.notified();
-                        if !conn.is_alive() {
-                            break;
-                        }
-                        if self.stopped.load(Ordering::Relaxed)
-                            || !self.is_current_generation(generation)
-                        {
-                            return;
-                        }
-                        tokio::select! {
-                            biased;
-                            () = stop_fut => {}
-                            () = conn.wait_closed() => break,
-                        }
-                    }
-                    {
-                        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        if guard.generation == generation {
-                            if let Some(vec) = guard.slots.get_mut(&dc) {
-                                if let Some(slot) = vec.get_mut(slot_idx) {
-                                    slot.conn = None;
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(_) => {
-                    failures = failures.saturating_add(1);
-                    let delay = compute_egress_cooldown(base, max, failures);
-                    if !self.sleep_interruptible(delay, generation).await {
+            if let Ok(conn) = connect_res {
+                let connected_at = tokio::time::Instant::now();
+                {
+                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.stopped.load(Ordering::Relaxed) || guard.generation != generation {
+                        conn.close();
                         break;
                     }
+                    if let Some(vec) = guard.slots.get_mut(&dc) {
+                        if let Some(slot) = vec.get_mut(slot_idx) {
+                            slot.conn = Some(conn.clone());
+                        }
+                    }
                 }
+                // Wait until this connection dies, pool stops, or generation changes.
+                loop {
+                    if !conn.is_alive() {
+                        break;
+                    }
+                    if self.stopped.load(Ordering::Relaxed)
+                        || !self.is_current_generation(generation)
+                    {
+                        // Note: on generation change, `update_config` moved `conn` to draining
+                        // and owns its graceful close; on pool shutdown, `shutdown()` closes it.
+                        return;
+                    }
+                    let stop_fut = self.stop_notify.notified();
+                    if !conn.is_alive() {
+                        break;
+                    }
+                    if self.stopped.load(Ordering::Relaxed)
+                        || !self.is_current_generation(generation)
+                    {
+                        return;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = stop_fut => {}
+                        () = conn.wait_closed() => break,
+                    }
+                }
+                {
+                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.generation == generation {
+                        if let Some(vec) = guard.slots.get_mut(&dc) {
+                            if let Some(slot) = vec.get_mut(slot_idx) {
+                                slot.conn = None;
+                            }
+                        }
+                    }
+                }
+                // A completed handshake followed by a quick disconnect
+                // is still a failure. Rotate endpoints and back off just
+                // as for a failed handshake. Stable links reconnect immediately.
+                if connected_at.elapsed() >= Duration::from_secs(10) {
+                    failures = 0;
+                    continue;
+                }
+            }
+            failures = failures.saturating_add(1);
+            let delay = compute_egress_cooldown(base, max, failures);
+            if !self.sleep_interruptible(delay, generation).await {
+                break;
             }
         }
     }

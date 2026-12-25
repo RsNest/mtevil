@@ -63,6 +63,9 @@ def select(paths) -> set[str]:
             jobs.add("fuzz")
         elif path in {"Dockerfile", ".dockerignore"} or path.startswith("deploy/"):
             jobs.update(FULL_DEPLOY)
+        elif path == "crates/data-plane/src/ws_egress.rs":
+            # Keep the shared WS header and frame fuzzers coupled to their consumer.
+            jobs.update(CORE_CRATES)
         elif path.startswith("crates/data-plane/"):
             jobs.update(DATA_PLANE)
         elif path.startswith(("crates/proto/", "crates/me-pool/", "crates/egress/")):

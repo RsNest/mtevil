@@ -98,7 +98,7 @@ pub(crate) async fn probe_egress_endpoint_proto(
             }
         },
         EgressEndpoint::Ws(ws_ep) => {
-            match timeout(limit, dial_ws_endpoint(ws_ep, tls_connector)).await {
+            match timeout(limit, dial_ws_endpoint(ws_ep, tls_connector, false)).await {
                 Ok(Ok(ws)) => UpstreamStream::Ws(Box::new(ws)),
                 Ok(Err(err)) => {
                     return EgressProbe {
@@ -599,13 +599,40 @@ pub(crate) async fn monitor_dc_reachability(
     }
 }
 
+/// Only used inside a caller-owned deadline and before any protocol I/O.
+/// With alternatives, prefer the existing failover path over retrying a dead address.
+pub(crate) async fn dial_tcp<T, F: std::future::Future<Output = std::io::Result<T>>>(
+    single_target: bool,
+    mut connect: impl FnMut() -> F,
+) -> std::io::Result<T> {
+    use std::io::ErrorKind;
+    match connect().await {
+        Err(err)
+            if single_target
+                && matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionRefused
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::Interrupted
+                        | ErrorKind::TimedOut
+                ) =>
+        {
+            let base = Duration::from_millis(50);
+            tokio::time::sleep(mtevil_egress::compute_egress_cooldown(base, base, 1)).await;
+            connect().await
+        }
+        result => result,
+    }
+}
+
 pub(crate) async fn connect_dc_candidates(
     candidates: &[SocketAddr],
     handshake: Duration,
     counters: &telemetry::Counters,
 ) -> Result<TcpStream> {
     dial_dc(candidates, handshake, counters, |addr| async move {
-        let stream = TcpStream::connect(addr).await?;
+        let stream = dial_tcp(candidates.len() == 1, || TcpStream::connect(addr)).await?;
         configure_tcp_socket(&stream)?;
         Ok(stream)
     })
@@ -797,17 +824,22 @@ pub(crate) async fn dial_egress_candidate(
     let is_mtv4 = matches!(mode, EgressDialMode::FramedMe { .. });
 
     let attempt = timeout(per_try, async {
-        let preface = build_egress_wire_preface_for_mode(
-            &state.egress_token,
-            dc_id,
-            mode,
-            state.egress_use_mtv3,
-        )
-        .map_err(EgressAttemptErr::Node)?;
+        // Each socket gets its own handshake, including after a stale warm
+        // connection whose preface may already have reached the replay cache.
+        let new_preface = || {
+            build_egress_wire_preface_for_mode(
+                &state.egress_token,
+                dc_id,
+                mode,
+                state.egress_use_mtv3,
+            )
+            .map_err(EgressAttemptErr::Node)
+        };
 
         // Fast-path: try a pre-warmed WS/WSS connection first if available.
         if matches!(endpoint, EgressEndpoint::Ws(_)) {
             if let Some(mut warm_ws) = state.ws_pool.as_ref().and_then(|p| p.pop_warm(idx)) {
+                let preface = new_preface()?;
                 let warm_res: std::io::Result<u8> = async {
                     warm_ws.write_all(&preface).await?;
                     // F-09/F-23, INV-03/05. The warm path marks a completed
@@ -867,20 +899,23 @@ pub(crate) async fn dial_egress_candidate(
 
         let mut upstream = match endpoint {
             EgressEndpoint::Tcp(addr) => {
-                let tcp = TcpStream::connect(addr)
-                    .await
-                    .map_err(|e| EgressAttemptErr::Node(e.into()))?;
+                let tcp = dial_tcp(state.egress_upstreams.len() == 1, || {
+                    TcpStream::connect(addr)
+                })
+                .await
+                .map_err(|e| EgressAttemptErr::Node(e.into()))?;
                 configure_tcp_socket(&tcp).map_err(EgressAttemptErr::Node)?;
                 UpstreamStream::Tcp(tcp)
             }
             EgressEndpoint::Ws(ws_ep) => {
                 let tls_conn = state.ws_pool.as_ref().map(|p| p.tls_connector());
-                let ws = dial_ws_endpoint(ws_ep, tls_conn)
+                let ws = dial_ws_endpoint(ws_ep, tls_conn, state.egress_upstreams.len() == 1)
                     .await
                     .map_err(EgressAttemptErr::Node)?;
                 UpstreamStream::Ws(Box::new(ws))
             }
         };
+        let preface = new_preface()?;
         upstream
             .write_all(&preface)
             .await
@@ -1365,10 +1400,14 @@ async fn connect_egress_with_mode(
                 // Another connection is already running a forced probe; wait in single-flight
                 // until a node recovers or all active forced probes finish (bounded by handshake budget).
                 notified.await;
+                // A successful probe can wake hundreds of sessions at once.
+                // Bound the recovery burst inside the original handshake deadline.
+                static RECOVERY_DIALS: Semaphore = Semaphore::const_new(64);
                 loop {
                     let next_notified = state.egress_probe_notify.notified();
                     tokio::pin!(next_notified);
                     next_notified.as_mut().enable();
+                    let permit = RECOVERY_DIALS.acquire().await?;
 
                     for offset in 0..count {
                         let idx = if ordered {
@@ -1405,6 +1444,7 @@ async fn connect_egress_with_mode(
                             }
                         }
                     }
+                    drop(permit);
                     if !EgressHealth::any_probing(&state.egress_health) {
                         break;
                     }

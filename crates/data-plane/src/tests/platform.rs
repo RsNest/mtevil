@@ -14,12 +14,23 @@ async fn metrics_handlers_are_bounded_and_reaped_without_session_permits() -> Re
     tokio::time::sleep(Duration::from_millis(50)).await;
     // Handler slots are occupied by slow clients; an extra request is closed immediately.
     let mut extra = TcpStream::connect(addr).await?;
-    extra
-        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        .await?;
-    let mut buf = [0u8; 64];
-    let n = timeout(Duration::from_millis(300), extra.read(&mut buf)).await??;
-    assert_eq!(n, 0, "excess metrics handler must be rejected/closed");
+    // A close with unread request bytes may be reported as RST on macOS.
+    let rejected = timeout(Duration::from_millis(300), async {
+        extra
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await?;
+        extra.read(&mut [0u8; 64]).await
+    })
+    .await?;
+    match rejected {
+        Ok(n) => assert_eq!(n, 0, "excess metrics handler must be closed"),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ) => {}
+        Err(e) => return Err(e.into()),
+    }
     drop(slow);
     // After handlers finish/time out, normal metrics requests work again and tasks are reaped.
     let deadline = Instant::now() + Duration::from_secs(3);

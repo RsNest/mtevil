@@ -53,6 +53,36 @@ pub fn find_ws_http_header_end(buf: &[u8]) -> Option<usize> {
         .map(|pos| pos + 4)
 }
 
+fn ws_header(line: &str) -> Result<(&str, &str)> {
+    let Some((name, value)) = line.split_once(':') else {
+        bail!("malformed WebSocket HTTP header");
+    };
+    ensure!(
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)),
+        "invalid WebSocket HTTP field name"
+    );
+    ensure!(
+        value.bytes().all(|b| b == b'\t' || !b.is_ascii_control()),
+        "invalid WebSocket HTTP field value"
+    );
+    Ok((name, value.trim_matches([' ', '\t'])))
+}
+
+// A 16-byte nonce encodes to 21 full Base64 digits, two significant
+// bits in the last digit, and two padding characters (RFC 6455 §4.2.1).
+fn valid_ws_key(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 24
+        && bytes[..21]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/".contains(b))
+        && b"AQgw".contains(&bytes[21])
+        && bytes.ends_with(b"==")
+}
+
 /// Parse an HTTP/1.1 WebSocket Upgrade request header block (bounded to 8 KiB).
 ///
 /// Returns `Ok(None)` if the `\r\n\r\n` terminator has not been received yet and
@@ -61,35 +91,41 @@ pub fn parse_ws_upgrade_request(
     raw: &[u8],
     trust_forwarded_headers: bool,
 ) -> Result<Option<ParsedWsUpgradeRequest>> {
-    let Some(hdr_end) = find_ws_http_header_end(raw) else {
+    let Some(hdr_end) = find_ws_http_header_end(&raw[..raw.len().min(MAX_WS_HTTP_HEADER_BYTES)])
+    else {
         ensure!(
             raw.len() <= MAX_WS_HTTP_HEADER_BYTES,
             "inbound HTTP headers on egress exceeded 8 KiB bound"
         );
         return Ok(None);
     };
-    ensure!(
-        hdr_end <= MAX_WS_HTTP_HEADER_BYTES,
-        "inbound HTTP headers on egress exceeded 8 KiB bound"
-    );
     let hdr_text =
         std::str::from_utf8(&raw[..hdr_end]).context_utf8("non-UTF8 HTTP header on egress")?;
     let mut lines = hdr_text.split("\r\n");
     let req_line = lines.next().unwrap_or("");
-    let mut req_parts = req_line.split_whitespace();
+    let mut req_parts = req_line.split(' ');
     let method = req_parts.next().unwrap_or("");
     let raw_target = req_parts.next().unwrap_or("");
-    let _version = req_parts.next().unwrap_or("");
+    ensure!(
+        req_parts.next() == Some("HTTP/1.1") && req_parts.next().is_none(),
+        "invalid WebSocket request line"
+    );
     ensure!(
         method == "GET",
         "unsupported HTTP method for WebSocket upgrade"
     );
     let req_path = raw_target.split('?').next().unwrap_or("");
     ensure!(
-        !req_path.is_empty() && req_path.starts_with('/'),
+        req_path.starts_with('/')
+            && raw_target
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b'#'),
         "invalid HTTP request target for WebSocket upgrade"
     );
 
+    let mut has_host = false;
+    let mut version = None;
+    let mut has_content_length = false;
     let mut has_upgrade_websocket = false;
     let mut has_conn_upgrade = false;
     let mut ws_key: Option<String> = None;
@@ -100,18 +136,41 @@ pub fn parse_ws_upgrade_request(
         if line.is_empty() {
             break;
         }
-        let Some((name, val)) = line.split_once(':') else {
-            continue;
-        };
-        let v = val.trim();
-        if name.eq_ignore_ascii_case("upgrade") && v.eq_ignore_ascii_case("websocket") {
+        let (name, v) = ws_header(line)?;
+        if name.eq_ignore_ascii_case("host") {
+            ensure!(
+                !has_host && !v.is_empty() && v.bytes().all(|b| b.is_ascii_graphic() && b != b','),
+                "invalid or repeated Host"
+            );
+            has_host = true;
+        } else if name.eq_ignore_ascii_case("sec-websocket-version") {
+            ensure!(version.replace(v).is_none(), "repeated WebSocket version");
+        } else if name.eq_ignore_ascii_case("content-length") {
+            ensure!(
+                !has_content_length && v == "0",
+                "invalid WebSocket request length"
+            );
+            has_content_length = true;
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            bail!("WebSocket upgrade does not support a request body");
+        } else if name.eq_ignore_ascii_case("upgrade") {
+            ensure!(
+                !has_upgrade_websocket && v.eq_ignore_ascii_case("websocket"),
+                "invalid WebSocket Upgrade header"
+            );
             has_upgrade_websocket = true;
         } else if name.eq_ignore_ascii_case("connection")
-            && v.split(',')
-                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+            && v.split(',').any(|tok| {
+                tok.trim_matches([' ', '\t'])
+                    .eq_ignore_ascii_case("upgrade")
+            })
         {
             has_conn_upgrade = true;
-        } else if name.eq_ignore_ascii_case("sec-websocket-key") && !v.is_empty() && v.len() <= 64 {
+        } else if name.eq_ignore_ascii_case("sec-websocket-key") {
+            ensure!(
+                ws_key.is_none() && valid_ws_key(v),
+                "invalid or repeated WebSocket key"
+            );
             ws_key = Some(v.to_string());
         } else if trust_forwarded_headers && name.eq_ignore_ascii_case("x-real-ip") {
             if let Ok(ip) = v.parse::<IpAddr>() {
@@ -129,10 +188,11 @@ pub fn parse_ws_upgrade_request(
         }
     }
 
+    ensure!(has_host, "missing WebSocket Host");
     Ok(Some(ParsedWsUpgradeRequest {
         hdr_end,
         path: req_path.to_string(),
-        has_upgrade_websocket: has_upgrade_websocket && has_conn_upgrade,
+        has_upgrade_websocket: has_upgrade_websocket && has_conn_upgrade && version == Some("13"),
         ws_key,
         forwarded_ip: real_ip.or(xff_ip),
     }))
@@ -150,57 +210,71 @@ impl<T> StrResultExt<T> for std::result::Result<T, std::str::Utf8Error> {
 
 /// Parse and validate an HTTP/1.1 101 Switching Protocols response (bounded to 8 KiB).
 pub fn parse_ws_upgrade_response(raw: &[u8], expected_accept: &str) -> Result<Option<usize>> {
-    let Some(hdr_end) = find_ws_http_header_end(raw) else {
+    let Some(hdr_end) = find_ws_http_header_end(&raw[..raw.len().min(MAX_WS_HTTP_HEADER_BYTES)])
+    else {
         ensure!(
             raw.len() <= MAX_WS_HTTP_HEADER_BYTES,
             "WebSocket response headers exceeded 8 KiB bound"
         );
         return Ok(None);
     };
-    ensure!(
-        hdr_end <= MAX_WS_HTTP_HEADER_BYTES,
-        "WebSocket response headers exceeded 8 KiB bound"
-    );
     let hdr_text =
         std::str::from_utf8(&raw[..hdr_end]).context_utf8("non-UTF8 WebSocket HTTP response")?;
     let mut lines = hdr_text.split("\r\n");
     let status_line = lines.next().unwrap_or("");
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
+    let mut status = status_line.splitn(3, ' ');
     ensure!(
-        status_code == 101,
-        "WebSocket upgrade rejected with HTTP status '{status_line}'"
+        status.next() == Some("HTTP/1.1") && !status_line.bytes().any(|b| b.is_ascii_control()),
+        "invalid WebSocket HTTP status line"
+    );
+    let code = status.next().unwrap_or("");
+    ensure!(
+        code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()),
+        "invalid WebSocket status code"
+    );
+    // Upstream reason phrases can include the secret request URI.
+    ensure!(
+        code == "101",
+        "WebSocket upgrade rejected with HTTP status {code}"
     );
 
     let mut has_upgrade_ws = false;
     let mut has_conn_upgrade = false;
-    let mut accept_ok = false;
+    let mut accept = None;
     for line in lines {
         if line.is_empty() {
             break;
         }
-        if let Some((name, val)) = line.split_once(':') {
-            let v = val.trim();
-            if name.eq_ignore_ascii_case("upgrade") && v.eq_ignore_ascii_case("websocket") {
-                has_upgrade_ws = true;
-            } else if name.eq_ignore_ascii_case("connection")
-                && v.split(',')
-                    .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
-            {
-                has_conn_upgrade = true;
-            } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
-                accept_ok = ct_eq_bytes(v.as_bytes(), expected_accept.as_bytes());
-            }
+        let (name, v) = ws_header(line)?;
+        if name.eq_ignore_ascii_case("upgrade") {
+            ensure!(
+                !has_upgrade_ws && v.eq_ignore_ascii_case("websocket"),
+                "invalid WebSocket Upgrade header"
+            );
+            has_upgrade_ws = true;
+        } else if name.eq_ignore_ascii_case("connection")
+            && v.split(',').any(|tok| {
+                tok.trim_matches([' ', '\t'])
+                    .eq_ignore_ascii_case("upgrade")
+            })
+        {
+            has_conn_upgrade = true;
+        } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
+            ensure!(accept.replace(v).is_none(), "repeated WebSocket accept");
+        } else if name.eq_ignore_ascii_case("sec-websocket-extensions")
+            || name.eq_ignore_ascii_case("sec-websocket-protocol")
+        {
+            bail!("unsolicited WebSocket extension or subprotocol");
         }
     }
     ensure!(
         has_upgrade_ws && has_conn_upgrade,
         "WebSocket 101 response missing Upgrade/Connection headers"
     );
-    ensure!(accept_ok, "WebSocket Sec-WebSocket-Accept mismatch");
+    ensure!(
+        accept.is_some_and(|v| ct_eq_bytes(v.as_bytes(), expected_accept.as_bytes())),
+        "WebSocket Sec-WebSocket-Accept mismatch"
+    );
     Ok(Some(hdr_end))
 }
 
@@ -303,4 +377,94 @@ pub fn parse_ws_frame_header(avail: &[u8], is_client: bool) -> Result<WsFrameDec
         payload_len,
         total_len,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REQUEST: &str = "GET /stream?x=1 HTTP/1.1\r\nHost: example.org\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nX-Real-IP: 192.0.2.1\r\n\r\n";
+    const ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+    const RESPONSE: &str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+
+    #[test]
+    fn ws_upgrade_split_headers_and_coalesced_frame() -> Result<()> {
+        for end in 0..REQUEST.len() {
+            assert!(parse_ws_upgrade_request(&REQUEST.as_bytes()[..end], true)?.is_none());
+        }
+        for end in 0..RESPONSE.len() {
+            assert!(parse_ws_upgrade_response(&RESPONSE.as_bytes()[..end], ACCEPT)?.is_none());
+        }
+        let trailing = vec![0xff; MAX_WS_HTTP_HEADER_BYTES];
+        let raw = [REQUEST.as_bytes(), &trailing].concat();
+        for trust in [true, false] {
+            let req = parse_ws_upgrade_request(&raw, trust)?
+                .ok_or_else(|| anyhow::anyhow!("incomplete"))?;
+            assert_eq!(req.hdr_end, REQUEST.len());
+            assert_eq!(req.path, "/stream");
+            assert!(req.has_upgrade_websocket && req.ws_key.is_some());
+            assert_eq!(req.forwarded_ip, trust.then_some("192.0.2.1".parse()?));
+        }
+        let response = [RESPONSE.as_bytes(), &trailing].concat();
+        assert_eq!(
+            parse_ws_upgrade_response(&response, ACCEPT)?,
+            Some(RESPONSE.len())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ws_upgrade_requires_unambiguous_binary_handshake() {
+        for (from, to) in [
+            ("HTTP/1.1", "HTTP/1.0"),
+            ("HTTP/1.1", "HTTP/1.1 extra"),
+            ("Host: example.org\r\n", ""),
+            ("Host:", "Host: a\r\nhost:"),
+            ("Host:", "Host :"),
+            ("Upgrade:", "Upgrade: websocket\r\nUpgrade:"),
+            ("Version: 13", "Version: 12"),
+            ("Version: 13", "Version: 13\r\nsec-websocket-version: 13"),
+            ("Sec-WebSocket-Version: 13\r\n", ""),
+            ("dGhlIHNhbXBsZSBub25jZQ==", "AA=="),
+            ("ZQ==", "Z/=="),
+            ("ZQ==", "!Q=="),
+            (
+                "ZQ==",
+                "ZQ==\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            ),
+            ("Host:", "Transfer-Encoding: chunked\r\nHost:"),
+            ("Host:", "Content-Length: 1\r\nHost:"),
+            ("Host:", "X-Bad: x\nY: z\r\nHost:"),
+        ] {
+            let raw = REQUEST.replace(from, to);
+            assert!(
+                !matches!(parse_ws_upgrade_request(raw.as_bytes(), false),
+                Ok(Some(req)) if req.has_upgrade_websocket && req.ws_key.is_some()),
+                "{to:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ws_response_rejects_unsolicited_negotiation_and_redacts_errors() {
+        for (from, to) in [
+            ("HTTP/1.1", "HTTP/1.0"),
+            ("101", "0101"),
+            (
+                "Upgrade:",
+                "Sec-WebSocket-Extensions: permessage-deflate\r\nUpgrade:",
+            ),
+            ("Upgrade:", "Sec-WebSocket-Protocol: chat\r\nUpgrade:"),
+            ("Upgrade:", "Sec-WebSocket-Accept: wrong\r\nUpgrade:"),
+            ("Upgrade:", "Bad header\r\nUpgrade:"),
+            ("101 Switching Protocols", "403 /private-path"),
+        ] {
+            let raw = RESPONSE.replace(from, to);
+            let error = parse_ws_upgrade_response(raw.as_bytes(), ACCEPT).err();
+            assert!(
+                error.is_some_and(|e| !e.to_string().contains("private-path")),
+                "{to:?}"
+            );
+        }
+    }
 }
