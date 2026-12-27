@@ -1,0 +1,101 @@
+   Compiling version_check v0.9.5
+   Compiling typenum v1.20.1
+   Compiling libc v0.2.191
+   Compiling cfg-if v1.0.5
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling zerocopy v0.8.63
+   Compiling anyhow v1.0.104
+   Compiling crc32fast v1.5.5
+   Compiling cpufeatures v0.2.17
+   Compiling pin-project-lite v0.2.19
+   Compiling bytes v1.12.1
+   Compiling generic-array v0.14.7
+   Compiling syn v3.0.10
+   Compiling syn v2.0.119
+   Compiling crypto-common v0.1.7
+   Compiling block-padding v0.3.3
+   Compiling block-buffer v0.10.4
+   Compiling inout v0.1.4
+   Compiling digest v0.10.7
+   Compiling getrandom v0.2.17
+   Compiling mio v1.2.5
+   Compiling socket2 v0.6.5
+   Compiling cipher v0.4.4
+   Compiling sha1 v0.10.7
+   Compiling md-5 v0.10.6
+   Compiling rand_core v0.6.4
+   Compiling aes v0.8.4
+   Compiling cbc v0.1.2
+   Compiling tokio-macros v2.7.2
+   Compiling ppv-lite86 v0.2.21
+   Compiling tokio v1.54.1
+   Compiling rand_chacha v0.3.1
+   Compiling zeroize_derive v1.5.0
+   Compiling rand v0.8.8
+   Compiling zeroize v1.9.1
+   Compiling mtevil-egress v0.1.0 (/tmp/opencode/mtevil-old/crates/egress)
+   Compiling mtevil-me-pool v0.1.0 (/tmp/opencode/mtevil-old/crates/me-pool)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.23s
+     Running unittests src/lib.rs (/tmp/opencode/target-old/debug/build/mtevil-me-pool/7be01809ecc9b598/out/mtevil_me_pool-7be01809ecc9b598)
+
+running 33 tests
+Error: expected one close_ext, got []
+test conn::queue_budget_tests::close_with_accumulated_payloads_drains_and_emits_one_close ... ok
+test conn::queue_budget_tests::closed_rx_before_sender_sends_exactly_one_close ... FAILED
+test conn::queue_budget_tests::fast_session_unaffected_by_slow_backpressure_drop ... ok
+test conn::queue_budget_tests::full_outbound_queue_counts_dropped_close_without_blocking ... ok
+test conn::queue_budget_tests::full_queue_returns_reserved_bytes_and_closed_receiver_does_not_underflow ... ok
+test conn::queue_budget_tests::quick_ack_at_frame_cap_and_byte_budget ... ok
+
+thread 'conn::queue_budget_tests::review_late_overbudget' (137577) panicked at crates/me-pool/src/conn.rs:1082:9:
+assertion `left == right` failed
+  left: 2
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test conn::queue_budget_tests::sender_close_before_receiver_drop_sends_exactly_one_close ... ok
+
+thread 'conn::queue_budget_tests::review_closed_rx' (137575) panicked at crates/me-pool/src/conn.rs:1069:9:
+assertion `left == right` failed
+  left: 0
+ right: 1
+test conn::queue_budget_tests::review_late_overbudget ... FAILED
+test conn::queue_budget_tests::quick_ack_is_zero_bytes_but_frame_cap_and_drops_work ... ok
+test conn::queue_budget_tests::repeated_termination_paths_are_idempotent ... ok
+test conn::queue_budget_tests::review_closed_rx ... FAILED
+test tests::corrupted_conf_or_secret_never_overwrites_lkg_cache ... ok
+test conn::queue_budget_tests::many_sessions_close_once_with_correct_ids_and_shutdown_is_silent ... ok
+Error: iteration close count 2
+test conn::queue_budget_tests::local_close_and_backpressure_race_is_idempotent_1000_iterations ... FAILED
+test tests::inv03_cancelled_session_task_sends_one_close_and_keeps_fast_session ... ok
+test tests::kdf_and_rpc_frame_roundtrip_and_padding ... ok
+test tests::live_me_req_pq_multi_roundtrip ... ignored, live Telegram ME test: requires network access to Telegram ME and MTEVIL_ME_SECRET_FILE/MTEVIL_ME_CONF_FILE
+test tests::media_pool_reuses_idle_connection_before_busy_one ... ok
+test conn::queue_budget_tests::simultaneous_sender_and_receiver_drop_1000_iterations ... ok
+test tests::proxy_multi_conf_parser_and_lkg_disk_cache ... ok
+test conn::queue_budget_tests::remote_close_never_echoes_and_races_with_local_close_1000_iterations ... ok
+test tests::rpc_proxy_req_matches_independent_mit_reference_vectors ... ok
+test conn::queue_budget_tests::local_close_and_byte_budget_overflow_race_is_idempotent_1000_iterations ... ok
+test conn::queue_budget_tests::shutdown_race_with_delivery_is_silent_and_blocks_new_sessions_1000_iterations ... ok
+test tests::mock_me_multiplex_50_sessions_ad_tag_and_zero_remote_ip ... ok
+test tests::hot_swap_config_without_breaking_existing_sessions ... ok
+test tests::rapid_connect_shutdown_no_task_or_socket_leak ... ok
+test tests::inv03_slow_client_backpressure_drops_only_slow_session ... ok
+test conn::queue_budget_tests::concurrent_read_and_write_never_overflows_or_underflows_counter ... ok
+test tests::chaos_me_pool_reconnect_hot_swap_and_ping_timeout ... ok
+test tests::inv03_byte_budget_drops_slow_session_and_returns_after_delivery ... ok
+test tests::chaos_all_me_sockets_down_no_tight_loop_and_no_task_leaks ... ok
+test tests::chaos_stalled_me_under_load_times_out_eof_and_reconnects ... ok
+
+failures:
+
+failures:
+    conn::queue_budget_tests::closed_rx_before_sender_sends_exactly_one_close
+    conn::queue_budget_tests::local_close_and_backpressure_race_is_idempotent_1000_iterations
+    conn::queue_budget_tests::review_closed_rx
+    conn::queue_budget_tests::review_late_overbudget
+
+test result: FAILED. 28 passed; 4 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.24s
+
+error: test failed, to rerun pass `-p mtevil-me-pool --lib`

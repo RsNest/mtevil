@@ -45,13 +45,28 @@ pub struct ClientFrame {
     pub quick_ack: bool,
 }
 
-/// Decode one complete MTProto frame from decrypted client stream buffer `buf`.
-/// Returns `Ok(None)` when more bytes are needed, or `Err` on malformed/oversized length
-/// before allocating the payload (INV-08).
-pub fn decode_client_frame(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientFrameView {
+    pub header_len: usize,
+    pub payload_len: usize,
+    pub total_len: usize,
+    pub quick_ack: bool,
+}
+
+impl ClientFrameView {
+    pub fn payload<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
+        buf.get(self.header_len..self.header_len + self.payload_len)
+            .unwrap_or(&[])
+    }
+}
+
+/// Zero-copy view of one complete client frame. Unlike `decode_client_frame`
+/// this does not allocate or drain `buf`; the caller consumes `total_len`
+/// bytes after using `payload(buf)`.
+pub fn decode_client_frame_view(
     kind: ClientProtoKind,
-    buf: &mut Vec<u8>,
-) -> Result<Option<ClientFrame>> {
+    buf: &[u8],
+) -> Result<Option<ClientFrameView>> {
     match kind {
         ClientProtoKind::Abridged => {
             if buf.is_empty() {
@@ -83,9 +98,12 @@ pub fn decode_client_frame(
             if buf.len() < total_needed {
                 return Ok(None);
             }
-            let payload = buf[header_len..total_needed].to_vec();
-            buf.drain(..total_needed);
-            Ok(Some(ClientFrame { payload, quick_ack }))
+            Ok(Some(ClientFrameView {
+                header_len,
+                payload_len,
+                total_len: total_needed,
+                quick_ack,
+            }))
         }
         ClientProtoKind::Intermediate => {
             if buf.len() < 4 {
@@ -104,9 +122,12 @@ pub fn decode_client_frame(
             if buf.len() < total_needed {
                 return Ok(None);
             }
-            let payload = buf[4..total_needed].to_vec();
-            buf.drain(..total_needed);
-            Ok(Some(ClientFrame { payload, quick_ack }))
+            Ok(Some(ClientFrameView {
+                header_len: 4,
+                payload_len,
+                total_len: total_needed,
+                quick_ack,
+            }))
         }
         ClientProtoKind::PaddedIntermediate => {
             if buf.len() < 4 {
@@ -131,8 +152,6 @@ pub fn decode_client_frame(
                 return Ok(None);
             }
             let raw_slice = &buf[4..4 + total_payload_len];
-            // Unencrypted MTProto handshake messages (auth_key_id == 0) carry an exact
-            // message_data_length at bytes 16..20; strip full 0..=15 padding when it matches.
             let final_len = if total_payload_len >= 20 && raw_slice[..8] == [0u8; 8] {
                 let msg_len = u32::from_le_bytes([
                     raw_slice[16],
@@ -153,11 +172,32 @@ pub fn decode_client_frame(
             } else {
                 aligned_len
             };
-            let payload = raw_slice[..final_len].to_vec();
-            buf.drain(..total_needed);
-            Ok(Some(ClientFrame { payload, quick_ack }))
+            Ok(Some(ClientFrameView {
+                header_len: 4,
+                payload_len: final_len,
+                total_len: total_needed,
+                quick_ack,
+            }))
         }
     }
+}
+
+/// Decode one complete MTProto frame from decrypted client stream buffer `buf`.
+/// Returns `Ok(None)` when more bytes are needed, or `Err` on malformed/oversized length
+/// before allocating the payload (INV-08).
+pub fn decode_client_frame(
+    kind: ClientProtoKind,
+    buf: &mut Vec<u8>,
+) -> Result<Option<ClientFrame>> {
+    let Some(view) = decode_client_frame_view(kind, buf)? else {
+        return Ok(None);
+    };
+    let payload = view.payload(buf).to_vec();
+    buf.drain(..view.total_len);
+    Ok(Some(ClientFrame {
+        payload,
+        quick_ack: view.quick_ack,
+    }))
 }
 
 /// Encode an MTProto payload into the client's transport frame (plaintext, prior to obfuscated2 AES-CTR).
@@ -260,6 +300,43 @@ mod tests {
                 assert!(frame.quick_ack);
                 assert!(buf.is_empty());
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn view_decoder_is_zero_copy_and_matches_owned_frames() -> Result<()> {
+        for kind in [
+            ClientProtoKind::Abridged,
+            ClientProtoKind::Intermediate,
+            ClientProtoKind::PaddedIntermediate,
+        ] {
+            let payload: Vec<u8> = (0..256).map(|i| (i % 251) as u8).collect();
+            let pad = if kind == ClientProtoKind::PaddedIntermediate {
+                &[0xaa, 0xbb, 0xcc][..]
+            } else {
+                &[][..]
+            };
+            let mut encoded = encode_client_frame(kind, &payload, pad)?;
+            match kind {
+                ClientProtoKind::Abridged => encoded[0] |= 0x80,
+                ClientProtoKind::Intermediate | ClientProtoKind::PaddedIntermediate => {
+                    encoded[3] |= 0x80;
+                }
+            }
+            let before = encoded.clone();
+            let view = decode_client_frame_view(kind, &encoded)?
+                .ok_or_else(|| anyhow::anyhow!("missing view"))?;
+            assert_eq!(view.payload(&encoded), payload);
+            assert_eq!(view.total_len, encoded.len());
+            assert!(view.quick_ack);
+            assert_eq!(encoded, before, "view decoder must not mutate input");
+            let mut owned_buf = encoded;
+            let owned = decode_client_frame(kind, &mut owned_buf)?
+                .ok_or_else(|| anyhow::anyhow!("missing owned frame"))?;
+            assert_eq!(owned.payload, payload);
+            assert_eq!(owned.quick_ack, view.quick_ack);
+            assert!(owned_buf.is_empty());
         }
         Ok(())
     }

@@ -14,10 +14,10 @@ name = "inv_chaos"
 path = "../../tests/inv/chaos_egress.rs"
 
 [dependencies]
-mtevil-proto = { path = "../proto" }
-mtevil-egress = { path = "../egress" }
-mtevil-guard = { path = "../guard" }
-mtevil-me-pool = { path = "../me-pool" }
+mtevil-proto = { version = "=0.0.0", path = "../proto" }
+mtevil-egress = { version = "=0.1.0", path = "../egress" }
+mtevil-guard = { version = "=0.1.0", path = "../guard" }
+mtevil-me-pool = { version = "=0.1.0", path = "../me-pool" }
 anyhow.workspace = true
 clap.workspace = true
 hex.workspace = true
@@ -31,6 +31,10 @@ native-tls = "0.2"
 tokio-native-tls = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
 zeroize = { version = "1", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "=1.1.6", features = ["fs"] }
+openssl = "=0.10.82"
 
 [dev-dependencies]
 aes = "0.8"

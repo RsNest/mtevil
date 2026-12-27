@@ -146,6 +146,18 @@ pub fn authenticate_with_record_version(
     sni: &str,
     now: u64,
 ) -> Result<Hello> {
+    authenticate_candidates(hello, record_minor, std::iter::once(((), secret)), sni, now)
+        .map(|(_, hello)| hello)
+}
+
+/// Parse and validate the common fields once, then try the configured keys in order.
+pub fn authenticate_candidates<'a, T>(
+    hello: &[u8],
+    record_minor: u8,
+    candidates: impl IntoIterator<Item = (T, &'a [u8; 16])>,
+    sni: &str,
+    now: u64,
+) -> Result<(T, Hello)> {
     ensure!((1..=3).contains(&record_minor), "TLS record version");
     ensure!(
         handshake_length(hello)? == hello.len(),
@@ -231,33 +243,44 @@ pub fn authenticate_with_record_version(
     canonical.extend_from_slice(&(hello.len() as u16).to_be_bytes());
     canonical.extend_from_slice(hello);
     canonical[11..43].fill(0);
-    let replay_key = mac(secret, &canonical)?;
-    // Preserve the normalized digest for fragmented records and legacy clients.
-    // A single record may instead be signed with its original version bytes.
-    let digest = if record_minor != 1 && !bool::from(random[..28].ct_eq(&replay_key[..28])) {
-        canonical[2] = record_minor;
-        mac(secret, &canonical)?
-    } else {
-        replay_key
-    };
-    ensure!(
-        bool::from(random[..28].ct_eq(&digest[..28])),
-        "authentication failed"
-    );
-    let timestamp = u32::from_le_bytes([
-        random[28] ^ digest[28],
-        random[29] ^ digest[29],
-        random[30] ^ digest[30],
-        random[31] ^ digest[31],
-    ]);
-    ensure!(now.abs_diff(u64::from(timestamp)) <= 120, "timestamp skew");
-    Ok(Hello {
-        random,
-        session,
-        replay_key,
-        cipher_suite,
-        template: template_fingerprint(ciphers, &extension_kinds),
-    })
+    let mut skew = false;
+    for (candidate, secret) in candidates {
+        canonical[2] = 1;
+        let replay_key = mac(secret, &canonical)?;
+        // Preserve the normalized digest for fragmented records and legacy clients.
+        // A single record may instead be signed with its original version bytes.
+        let digest = if record_minor != 1 && !bool::from(random[..28].ct_eq(&replay_key[..28])) {
+            canonical[2] = record_minor;
+            mac(secret, &canonical)?
+        } else {
+            replay_key
+        };
+        if !bool::from(random[..28].ct_eq(&digest[..28])) {
+            continue;
+        }
+        let timestamp = u32::from_le_bytes([
+            random[28] ^ digest[28],
+            random[29] ^ digest[29],
+            random[30] ^ digest[30],
+            random[31] ^ digest[31],
+        ]);
+        if now.abs_diff(u64::from(timestamp)) > 120 {
+            skew = true;
+            continue;
+        }
+        return Ok((
+            candidate,
+            Hello {
+                random,
+                session,
+                replay_key,
+                cipher_suite,
+                template: template_fingerprint(ciphers, &extension_kinds),
+            },
+        ));
+    }
+    ensure!(!skew, "timestamp skew");
+    anyhow::bail!("authentication failed")
 }
 
 /// Short fingerprint of the client hello shape.
@@ -806,26 +829,28 @@ pub fn parse_mtv4_frame_header(header: &[u8; MTV4_FRAME_HEADER_LEN]) -> Result<(
 }
 
 /// Encode an `MTV4` frame into `[kind: u8][len: u32 BE][body]`.
+pub fn encode_mtv4_payload_frame(body: &[u8], quick_ack: bool) -> Result<Vec<u8>> {
+    ensure!(
+        (4..=crate::MAX_MTPROTO_FRAME_LEN).contains(&body.len()) && body.len().is_multiple_of(4),
+        "MTV4 payload length {} invalid",
+        body.len()
+    );
+    let kind = if quick_ack {
+        MTV4_FRAME_PAYLOAD_QUICK_ACK
+    } else {
+        MTV4_FRAME_PAYLOAD
+    };
+    let mut out = Vec::with_capacity(MTV4_FRAME_HEADER_LEN + body.len());
+    out.push(kind);
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
 pub fn encode_mtv4_frame(frame: &Mtv4Frame) -> Result<Vec<u8>> {
     match frame {
-        Mtv4Frame::Payload(body) | Mtv4Frame::PayloadQuickAck(body) => {
-            ensure!(
-                (4..=crate::MAX_MTPROTO_FRAME_LEN).contains(&body.len())
-                    && body.len().is_multiple_of(4),
-                "MTV4 payload length {} invalid",
-                body.len()
-            );
-            let kind = if matches!(frame, Mtv4Frame::PayloadQuickAck(_)) {
-                MTV4_FRAME_PAYLOAD_QUICK_ACK
-            } else {
-                MTV4_FRAME_PAYLOAD
-            };
-            let mut out = Vec::with_capacity(MTV4_FRAME_HEADER_LEN + body.len());
-            out.push(kind);
-            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-            out.extend_from_slice(body);
-            Ok(out)
-        }
+        Mtv4Frame::Payload(body) => encode_mtv4_payload_frame(body, false),
+        Mtv4Frame::PayloadQuickAck(body) => encode_mtv4_payload_frame(body, true),
         Mtv4Frame::QuickAck(confirm_key) => {
             let mut out = Vec::with_capacity(MTV4_FRAME_HEADER_LEN + 4);
             out.push(MTV4_FRAME_QUICK_ACK);
@@ -1116,6 +1141,19 @@ mod tests {
             *b = i as u8;
         }
         let body = &raw[5..];
+        let wrong = [99; 16];
+        let keys = [(0, &wrong), (1, &secret), (2, &secret)];
+        for version in [1, 2, 3] {
+            let (idx, matched) =
+                authenticate_candidates(body, version, keys, "example.com", 1700000000)?;
+            assert_eq!(idx, 1);
+            assert_eq!(
+                matched.replay_key,
+                authenticate(body, &secret, "example.com", 1700000000)?.replay_key
+            );
+        }
+        assert!(authenticate_candidates(body, 1, keys, "example.com", 1700000121).is_err());
+        assert!(authenticate_candidates(body, 1, keys, "wrong.example", 1700000000).is_err());
         assert!(authenticate(body, &secret, "example.com", 1700000000).is_ok());
         assert!(authenticate(body, &secret, "ya.ru, example.com, vk.com", 1700000000).is_ok());
         assert!(authenticate(body, &secret, "ya.ru,vk.com", 1700000000).is_err());

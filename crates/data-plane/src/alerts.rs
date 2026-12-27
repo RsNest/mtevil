@@ -1,19 +1,28 @@
-use super::*;
+use crate::{
+    probe_egress_endpoint_proto, telemetry, BackgroundProbeOutcome, EdgeAlertEvent, EdgeRouteState,
+    EgressCheck, EgressHealth, EgressStrategy, State,
+};
+use serde_json::json;
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::time::timeout;
 
 pub(crate) fn format_edge_alert_message(ev: &EdgeAlertEvent) -> String {
     if ev.reason == "background_egress_probe_dc2" {
         return match ev.next {
             EdgeRouteState::PrimaryOk => {
-                "Фоновая проверка DC2: доступность egress восстановилась.".into()
+                "Фоновая проверка маршрутов Telegram — доступность egress восстановилась.".into()
             }
             EdgeRouteState::FailoverBackup(_) => format!(
-                "Фоновая проверка DC2: основной egress ({}) недоступен, резервный отвечает.",
+                "Фоновая проверка маршрутов Telegram — основной egress ({}) недоступен, резервный отвечает.",
                 ev.primary
             ),
             EdgeRouteState::Degraded { healthy, total } => {
-                format!("Фоновая проверка DC2: доступно egress {healthy} из {total}.")
+                format!("Фоновая проверка маршрутов Telegram — доступно egress {healthy} из {total}.")
             }
-            EdgeRouteState::AllDown => "Фоновая проверка DC2: все egress недоступны.".into(),
+            EdgeRouteState::AllDown => "Фоновая проверка маршрутов Telegram — все egress недоступны.".into(),
         };
     }
     match ev.next {
@@ -38,6 +47,7 @@ pub(crate) fn format_edge_alert_message(ev: &EdgeAlertEvent) -> String {
                 "Основной egress ({}) восстановился — трафик вернулся на основной выход.",
                 ev.primary
             ),
+            EgressStrategy::Smart => "Все узлы egress снова доступны в режиме smart.".to_string(),
             EgressStrategy::RoundRobin => {
                 "Все узлы egress снова доступны в режиме round-robin.".to_string()
             }
@@ -198,9 +208,17 @@ pub(crate) fn emit_edge_route_alert(state: &State, ev: EdgeAlertEvent) {
         }
     }
 
-    if let Some(url) = state.alert_webhook_url.clone() {
+    dispatch_alert(&state.counters, state.alert_webhook_url.as_deref(), payload);
+}
+
+pub(crate) fn dispatch_alert(
+    counters: &telemetry::Counters,
+    url: Option<&str>,
+    payload: serde_json::Value,
+) {
+    if let Some(url) = url {
         let body = payload.to_string();
-        let _ = global_alert_webhook_dispatcher().try_enqueue(url, body, &state.counters);
+        let _ = global_alert_webhook_dispatcher().try_enqueue(url.to_owned(), body, counters);
     }
 }
 
@@ -223,9 +241,11 @@ pub(crate) async fn monitor_edge_egress(state: Arc<State>, period: Duration) {
         for (idx, endpoint) in state.egress_upstreams.iter().cloned().enumerate() {
             let token = state.egress_token;
             let use_mtv3 = state.egress_use_mtv3;
+            let multipath = state.egress_mptcp;
             let tls_conn = state.ws_pool.as_ref().map(|p| p.tls_connector().clone());
             probes.spawn(async move {
                 let limit = Duration::from_secs(4);
+                let started = tokio::time::Instant::now();
                 let outcome = match timeout(
                     limit,
                     probe_egress_endpoint_proto(
@@ -234,39 +254,43 @@ pub(crate) async fn monitor_edge_egress(state: Arc<State>, period: Duration) {
                         &token,
                         limit,
                         use_mtv3,
+                        multipath,
                         tls_conn.as_ref(),
                     ),
                 )
                 .await
                 {
-                    Ok(probe) if probe.dc_reachable => BackgroundProbeOutcome::PositiveAck,
-                    Ok(probe) if probe.tcp_reachable && probe.token_status == "ok" => {
-                        BackgroundProbeOutcome::NegativeAck
-                    }
-                    _ => BackgroundProbeOutcome::TransportFailure,
+                    Ok(probe) => probe.background_outcome(),
+                    Err(_) => BackgroundProbeOutcome::TransportFailure,
                 };
-                (idx, outcome)
+                (idx, EgressCheck::new(probe_dc, outcome, started.elapsed()))
             });
         }
         let mut available = vec![false; state.egress_upstreams.len()];
-        let mut any_degraded = false;
+
         while let Some(result) = probes.join_next().await {
-            if let Ok((idx, outcome)) = result {
-                available[idx] = outcome != BackgroundProbeOutcome::TransportFailure;
-                if outcome != BackgroundProbeOutcome::PositiveAck {
-                    any_degraded = true;
+            if let Ok((idx, check)) = result {
+                // Alerts reflect the tested route. Only a transport failure
+                // should open the breaker for unrelated DCs on this node.
+                available[idx] = check.outcome == BackgroundProbeOutcome::PositiveAck;
+                if available[idx] && state.strategy() == EgressStrategy::Smart {
+                    state
+                        .counters
+                        .routes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .recovered(probe_dc, idx);
                 }
                 EgressHealth::apply_background_probe(
                     &state.egress_health,
                     idx,
-                    probe_dc,
-                    outcome,
+                    check,
                     state.egress_cooldown,
                     state.egress_cooldown_max,
                 );
             }
         }
-        let any_down = any_degraded || available.iter().any(|ok| !*ok);
+        let any_down = available.iter().any(|ok| !*ok);
         next_wait = if any_down {
             state.egress_probe_degraded_interval.min(period)
         } else {
@@ -274,10 +298,8 @@ pub(crate) async fn monitor_edge_egress(state: Arc<State>, period: Duration) {
         };
         let route = match available.iter().position(|ok| *ok) {
             None => EdgeRouteState::AllDown,
-            Some(0) if state.egress_strategy == EgressStrategy::Ordered => {
-                EdgeRouteState::PrimaryOk
-            }
-            Some(idx) if state.egress_strategy == EgressStrategy::Ordered => {
+            Some(0) if state.strategy() == EgressStrategy::Ordered => EdgeRouteState::PrimaryOk,
+            Some(idx) if state.strategy() == EgressStrategy::Ordered => {
                 EdgeRouteState::FailoverBackup(idx)
             }
             Some(_) => {
@@ -298,7 +320,7 @@ pub(crate) async fn monitor_edge_egress(state: Arc<State>, period: Duration) {
                 route,
                 &state.egress_upstreams,
                 "background_egress_probe_dc2".to_string(),
-                state.egress_strategy,
+                state.strategy(),
                 None,
             ) {
                 emit_edge_route_alert(&state, event);

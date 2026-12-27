@@ -129,6 +129,7 @@ pub enum Role {
 pub enum EgressStrategy {
     #[default]
     RoundRobin,
+    Smart,
     Ordered,
 }
 
@@ -140,6 +141,10 @@ pub struct NamedSecret {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub egress_mptcp: bool,
+    #[serde(default)]
+    pub flow_mbps: u32,
     #[serde(default)]
     pub role: Role,
     #[serde(default = "default_listen")]
@@ -208,8 +213,7 @@ pub struct Config {
     /// Optional bulk-phase TCP MSS applied on the client socket after ServerHello completes.
     #[serde(default)]
     pub client_mss_bulk: Option<u16>,
-    /// Optional webhook URL on edge to receive one alert per egress state transition
-    /// (primary_ok, failover_backup, all_down).
+    /// Optional webhook URL for host warnings and edge route transitions.
     #[serde(default)]
     pub alert_webhook_url: Option<String>,
     /// Base cooldown in milliseconds for an egress upstream or DC after a failure.
@@ -489,6 +493,23 @@ impl Config {
         Ok(config)
     }
     pub fn validate(&self) -> Result<()> {
+        if self.egress_mptcp {
+            ensure!(
+                self.role == Role::Egress || self.egress_upstreams.iter().any(|ep| !ep.is_ws()),
+                "egress_mptcp requires egress or a TCP upstream"
+            );
+            if self.role == Role::Egress {
+                crate::multipath::socket(self.listen, true)
+                    .context("egress_mptcp listener unavailable")?;
+            } else {
+                for ep in &self.egress_upstreams {
+                    if let crate::ws_egress::EgressEndpoint::Tcp(addr) = ep {
+                        crate::multipath::socket(*addr, true)
+                            .context("egress_mptcp unavailable")?;
+                    }
+                }
+            }
+        }
         ensure!(
             (1..=4096).contains(&self.max_connections),
             "max-connections must be 1..4096"
@@ -526,6 +547,10 @@ impl Config {
             (1..=3600).contains(&self.egress_probe_degraded_interval_secs)
                 && self.egress_probe_degraded_interval_secs <= self.egress_probe_interval_secs,
             "egress_probe_degraded_interval_secs must be 1..=egress_probe_interval_secs"
+        );
+        ensure!(
+            self.flow_mbps <= 10000 && (self.role != Role::Egress || self.flow_mbps == 0),
+            "flow_mbps must be 0..=10000 on direct/edge only"
         );
         ensure!(
             self.egress_hedge_ms <= 30_000,
@@ -706,12 +731,12 @@ impl Config {
             });
         }
         if let Some(path) = &self.users_file {
-            if path.exists() || self.secret_file.is_none() {
+            if path.try_exists().context("users file")? || self.secret_file.is_none() {
                 let meta = std::fs::metadata(path).context("users file")?;
                 ensure!(meta.len() <= 262_144, "users file exceeds 256 KiB");
                 let text = Zeroizing::new(std::fs::read_to_string(path).context("users file")?);
-                let map: HashMap<String, String> =
-                    serde_json::from_str(&text).context("invalid users file JSON")?;
+                let map: HashMap<String, String> = serde_json::from_str(&text)
+                    .map_err(|_| anyhow::anyhow!("invalid users file JSON"))?;
                 let mut names: Vec<_> = map.keys().cloned().collect();
                 names.sort();
                 for name in names {
@@ -725,7 +750,7 @@ impl Config {
                     );
                     let mut key = Zeroizing::new([0u8; 16]);
                     hex::decode_to_slice(map[&name].trim(), &mut key[..])
-                        .with_context(|| format!("invalid 32-hex secret for user {name}"))?;
+                        .map_err(|_| anyhow::anyhow!("invalid 32-hex secret in users_file"))?;
                     ensure!(
                         !out.iter().any(|existing| *existing.key == *key),
                         "duplicate secret in users_file"
@@ -774,19 +799,35 @@ impl Config {
             .and_then(|p| p.parent().map(|dir| dir.join("allowed-sni.txt")))
     }
 
-    pub fn allowed_snis(&self) -> String {
+    pub fn allowed_snis(&self) -> Result<String> {
         let mut list = vec![self.sni.trim().to_ascii_lowercase()];
         if let Some(path) = self.allowed_sni_file() {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                for token in text.split(['\n', '\r', ',']) {
-                    let s = token.trim().to_ascii_lowercase();
-                    if is_valid_sni_hostname(&s) && !list.contains(&s) {
-                        list.push(s);
+            match std::fs::metadata(&path) {
+                Ok(meta) => {
+                    ensure!(meta.len() <= 262_144, "allowed-SNI file exceeds 256 KiB");
+                    let text =
+                        std::fs::read_to_string(&path).context("reading allowed-SNI file")?;
+                    for token in text.split(['\n', '\r', ',']) {
+                        let s = token.trim().to_ascii_lowercase();
+                        if s.is_empty() {
+                            continue;
+                        }
+                        ensure!(
+                            is_valid_sni_hostname(&s),
+                            "invalid SNI hostname in allowed-SNI file"
+                        );
+                        if !list.contains(&s) {
+                            list.push(s);
+                        }
                     }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err).context("reading allowed-SNI file metadata");
                 }
             }
         }
-        list.join(",")
+        Ok(list.join(","))
     }
 }
 
@@ -1044,6 +1085,113 @@ mod tests {
         assert!(v6_cidr.contains("2001:db8::1".parse()?));
         assert!(!v6_cidr.contains("10.203.0.42".parse()?));
         assert!(!v6_cidr.contains("::ffff:10.203.0.42".parse()?));
+        Ok(())
+    }
+
+    #[test]
+    fn allowed_snis_missing_read_error_parse_error_and_empty_are_distinct() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "mtevil-sni-parse-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let secret = dir.join("secret");
+        std::fs::write(&secret, "00112233445566778899aabbccddeeff\n")?;
+        let allowed = dir.join("allowed-sni.txt");
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "role": "direct",
+            "listen": "127.0.0.1:0",
+            "secret_file": secret,
+            "sni": "Example.COM",
+            "cover": "127.0.0.1:1",
+            "dc": ["2=127.0.0.1:1"]
+        }))?;
+        // Missing optional file: primary SNI only, no error.
+        assert_eq!(cfg.allowed_snis()?, "example.com");
+        // Explicitly empty file: primary SNI only.
+        std::fs::write(&allowed, " \n\n")?;
+        assert_eq!(cfg.allowed_snis()?, "example.com");
+        // Valid list: lowercased, deduplicated, primary always present.
+        std::fs::write(&allowed, "Old.Example.com\nexample.com,old.example.com\n")?;
+        assert_eq!(cfg.allowed_snis()?, "example.com,old.example.com");
+        // Parse error must not silently shrink the list.
+        std::fs::write(&allowed, "not a valid hostname\n")?;
+        let err = cfg.allowed_snis().err().context("invalid SNI must fail")?;
+        assert!(format!("{err:#}").contains("invalid SNI hostname"));
+        // Read error (directory in place of file) must not silently shrink.
+        std::fs::remove_file(&allowed)?;
+        std::fs::create_dir(&allowed)?;
+        let err = cfg
+            .allowed_snis()
+            .err()
+            .context("directory must be a read error")?;
+        assert!(format!("{err:#}").contains("allowed-SNI file"));
+        std::fs::remove_dir(&allowed)?;
+        // Permission denied on Unix when not running as root.
+        std::fs::write(&allowed, "old.example.com\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&allowed, std::fs::Permissions::from_mode(0o000))?;
+            let res = cfg.allowed_snis();
+            std::fs::set_permissions(&allowed, std::fs::Permissions::from_mode(0o600))?;
+            if res.is_err() {
+                assert!(
+                    format!("{:#}", res.err().unwrap_or_else(|| anyhow::anyhow!("")))
+                        .contains("allowed-SNI file")
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn optional_missing_users_file_does_not_resurrect_deleted_users() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "mtevil-users-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let secret = dir.join("secret");
+        std::fs::write(&secret, "00112233445566778899aabbccddeeff\n")?;
+        let users = dir.join("users.json");
+        let both: Config = serde_json::from_value(serde_json::json!({
+            "role": "direct", "listen": "127.0.0.1:0",
+            "secret_file": secret, "users_file": users,
+            "sni": "example.com", "cover": "127.0.0.1:1", "dc": ["2=127.0.0.1:1"]
+        }))?;
+        // Missing optional users file: only the default secret remains.
+        let secrets = both.load_secrets_allow_empty()?;
+        assert_eq!(secrets.len(), 1);
+        assert_eq!(secrets[0].name, "default");
+        // Explicitly empty users file with only users_file revokes everyone.
+        let only_users: Config = serde_json::from_value(serde_json::json!({
+            "role": "direct", "listen": "127.0.0.1:0",
+            "users_file": users,
+            "sni": "example.com", "cover": "127.0.0.1:1", "dc": ["2=127.0.0.1:1"]
+        }))?;
+        std::fs::write(&users, "{}\n")?;
+        assert!(only_users.load_secrets_allow_empty()?.is_empty());
+        std::fs::write(&users, r#""private-input""#)?;
+        let error = both
+            .load_secrets_allow_empty()
+            .err()
+            .context("missing load error")?;
+        ensure!(
+            !format!("{error:#}").contains("private-input"),
+            "users content in startup error"
+        );
+        // If the only users file disappears, loading fails instead of using stale values.
+        std::fs::remove_file(&users)?;
+        assert!(only_users.load_secrets_allow_empty().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

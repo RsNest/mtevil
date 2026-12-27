@@ -1,0 +1,14 @@
+{
+  "alloc_profile": {
+    "alloc_bytes": 218741502,
+    "alloc_ops": 4461,
+    "dealloc_bytes": 218464369,
+    "dealloc_ops": 4417,
+    "peak_live_bytes": 14995105
+  },
+  "bytes": 16777216,
+  "elapsed_ms": 762.895284,
+  "frames": 256,
+  "payload_bytes": 65536,
+  "throughput_mib_s": 20.972734181956223
+}

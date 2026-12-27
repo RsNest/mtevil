@@ -1,0 +1,66 @@
+name: Media Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Benchmark suite"
+        type: choice
+        default: quick
+        options:
+          - quick
+          - standard
+          - stress
+          - soak
+          - bad-network
+          - me-relay
+          - me-budget
+      soak_seconds:
+        description: "Soak duration in seconds (used for suite=soak)"
+        type: string
+        default: "600"
+      soak_rate_mbps:
+        description: "Soak upstream rate in Mbps (used for suite=soak)"
+        type: string
+        default: "80"
+      me_media_mib:
+        description: "ME media relay transfer size in MiB (used for suite=me-relay)"
+        type: string
+        default: "256"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: media-bench-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  media-bench:
+    name: Media benchmark (${{ inputs.suite }})
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.100.0
+        uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Run local mock-DC media benchmark
+        if: inputs.suite != 'me-budget'
+        env:
+          MTEVIL_MEDIA_BENCH_OUT_DIR: ${{ runner.temp }}/mtevil-media-bench
+          MTEVIL_MEDIA_SOAK_SECONDS: ${{ inputs.soak_seconds }}
+          MTEVIL_MEDIA_SOAK_RATE_MBPS: ${{ inputs.soak_rate_mbps }}
+          MTEVIL_ME_MEDIA_MIB: ${{ inputs.me_media_mib }}
+        run: scripts/run_media_bench.sh "${{ inputs.suite }}"
+      - name: Run ME queue budget matrix
+        if: inputs.suite == 'me-budget'
+        env:
+          MTEVIL_ME_BUDGET_OUT_DIR: ${{ runner.temp }}/mtevil-media-bench
+        run: scripts/run_me_budget_bench.sh
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: media-bench-${{ inputs.suite }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/mtevil-media-bench
+          if-no-files-found: warn

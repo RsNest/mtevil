@@ -111,17 +111,19 @@ fetch_url() {
 
 # Stage each release payload before replacing installed files or executing any of it.
 fetch_release_assets() {
-  python3 - "$MTEVIL_RELEASE_BASE_URL" "$@" <<'PYTHON'
+  python3 - "$MTEVIL_RELEASE_BASE_URL" "${MTEVIL_IMAGE:-}" "$@" <<'PYTHON'
+import fcntl
 import hashlib
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-base, version, directory, *assets = sys.argv[1:]
+base, image, version, directory, *assets = sys.argv[1:]
 tag = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)(?:-(?:alpha|beta|rc)\.\d+)?", version)
 if tag is None:
     sys.exit(f"Недопустимый тег релиза: {version}")
@@ -152,6 +154,8 @@ try:
             checksums[name] = digest.lower()
         if not set(assets).issubset(checksums):
             raise ValueError("в SHA256SUMS отсутствуют нужные файлы")
+        if "setup.py" in assets and "panel.pyz" in checksums:
+            assets.append("panel.pyz")
 
     with tempfile.TemporaryDirectory(prefix=".release-", dir=directory) as tmp:
         staged = []
@@ -164,14 +168,48 @@ try:
                 raise
             if manifest is not None and hashlib.sha256(data).hexdigest() != checksums[name]:
                 raise ValueError(f"контрольная сумма {name} не совпала")
+            if name == "setup.py":
+                marker = re.search(rb'^PANEL_SHA256 = "([0-9a-f]{64})"$', data, re.MULTILINE)
+                expected = marker.group(1).decode() if marker else ""
+                if expected != checksums.get("panel.pyz", ""):
+                    raise ValueError("panel.pyz отсутствует в SHA256SUMS или не соответствует setup.py")
+                compile(data, name, "exec")
             candidate = Path(tmp) / name
             candidate.write_bytes(data)
-            candidate.chmod(0o755)
+            candidate.chmod(0o644 if name == "panel.pyz" else 0o755)
             output = f"install.{version}.sh" if name == "install.sh" else name
             staged.append((candidate, Path(directory) / output))
-        for candidate, destination in staged:
-            os.replace(candidate, destination)
-except (OSError, ValueError) as exc:
+        # Share the update/rollback lock. Never expose a mixed set after
+        # ENOSPC or a failed rename, including a pin to a pre-panel release.
+        with (Path(directory) / ".traffic.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if "setup.py" in assets:
+                # Leave installed tools untouched if the image is unavailable.
+                print(f"Загрузка Docker-образа {image}...", flush=True)
+                interactive = sys.stdout.isatty()
+                pull = ["docker", "pull"] + ([] if interactive else ["-q"]) + [image]
+                if subprocess.run(pull, stdout=None if interactive else subprocess.DEVNULL).returncode:
+                    sys.exit(f"Не удалось загрузить Docker-образ {image}. Проверьте доступ к ghcr.io.")
+            published = []
+            try:
+                for candidate, destination in staged:
+                    backup = Path(tmp) / (destination.name + ".previous")
+                    if destination.is_symlink():
+                        raise ValueError(f"недопустимая символическая ссылка: {destination.name}")
+                    if destination.exists():
+                        backup.hardlink_to(destination)
+                    os.replace(candidate, destination)
+                    published.append((destination, backup))
+                if "setup.py" in assets and "panel.pyz" not in assets:
+                    (Path(directory) / "panel.pyz").unlink(missing_ok=True)
+            except BaseException:
+                for destination, backup in reversed(published):
+                    if backup.exists():
+                        os.replace(backup, destination)
+                    else:
+                        destination.unlink(missing_ok=True)
+                raise
+except (OSError, ValueError, SyntaxError) as exc:
     sys.exit(f"Не удалось проверить файлы релиза {version}: {exc}")
 PYTHON
 }
@@ -289,21 +327,6 @@ if [ -x "${MTEVIL_DIR}/mtevilctl" ]; then
       ln -sf -- "${MTEVIL_DIR}/mtevilctl" "$HOME/bin/mtevilctl" 2>/dev/null || true
     fi
   fi
-fi
-
-echo "Загрузка Docker-образа ${MTEVIL_IMAGE}..."
-pull_image() {
-  # Show Docker's progress only for an interactive terminal; keep logs clean otherwise.
-  if [ -t 1 ]; then
-    docker pull "$MTEVIL_IMAGE"
-  else
-    docker pull -q "$MTEVIL_IMAGE" >/dev/null
-  fi
-}
-if ! pull_image; then
-  echo "Не удалось загрузить Docker-образ ${MTEVIL_IMAGE}." >&2
-  echo "Дальше: проверьте интернет-соединение и доступ к ghcr.io, затем повторите запуск." >&2
-  exit 1
 fi
 
 exec python3 "${MTEVIL_DIR}/setup.py" \

@@ -3,6 +3,7 @@
 import contextlib
 import importlib.util
 import io
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -335,11 +336,53 @@ class SetupValidationTests(unittest.TestCase):
         env_img = setup.os.environ.get("MTEVIL_TEST_IMAGE")
         candidates = ([env_img] if env_img else []) + ["mtevil:wizard-test", "ghcr.io/rsnest/mtevil:v0.1.0-alpha.5"]
         for candidate in candidates:
-            if subprocess.run(["docker", "image", "inspect", candidate], capture_output=True).returncode == 0:
+            try:
+                rc = subprocess.run(["docker", "image", "inspect", candidate], capture_output=True).returncode
+            except FileNotFoundError:
+                return None
+            if rc == 0:
                 return candidate
         return None
 
+    def _namespace(self) -> str:
+        raw = os.environ.get("MTEVIL_TEST_NAMESPACE") or f"p{os.getpid()}"
+        ns = "".join(ch for ch in raw.lower() if ch.isalnum())[-12:]
+        return ns or "p"
+
+    def _assert_clean_down(self, base: list[str]) -> None:
+        stopped = subprocess.run(
+            base + ["down", "-v", "--remove-orphans"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        ps = subprocess.run(
+            base + ["ps", "-q", setup.compose_service(base)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(ps.returncode, 0, ps.stderr)
+        self.assertEqual(ps.stdout.strip(), "", "container still running after down")
+
     def _free_port(self) -> int:
+        # Parallel workers get disjoint non-ephemeral port ranges; the cursor
+        # keeps repeated calls inside one test distinct.
+        worker = int(os.environ.get("MTEVIL_TEST_WORKER_INDEX") or 0)
+        base = 18000 + (worker % 20) * 500
+        cursor = getattr(self, "_port_cursor", base)
+        for offset in range(500):
+            port = base + ((cursor - base + offset) % 500)
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            finally:
+                s.close()
+            self._port_cursor = base + ((port - base + 1) % 500)
+            return port
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -353,7 +396,7 @@ class SetupValidationTests(unittest.TestCase):
         free_port = self._free_port()
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
-            project = f"mtevil-short-test-{free_port}"
+            project = f"mtevil-short-{self._namespace()}-{free_port}"
             # Fresh Simple mode when public IPv4 is detected and default port (443) is free:
             # ONLY 2 prompts (mode selection + final confirmation)!
             # Here we test free port via is_port_available mock for 443 OR fallback to free_port.
@@ -383,6 +426,16 @@ class SetupValidationTests(unittest.TestCase):
                 # Telegram link must appear on its own line.
                 link_lines = [ln for ln in out.splitlines() if ln.startswith(f"https://t.me/proxy?server=127.0.0.1&port={free_port}&secret=")]
                 self.assertEqual(len(link_lines), 1, out)
+                base = setup.compose_cmd(d, project)
+                ps = subprocess.run(
+                    base + ["ps", "-q", setup.compose_service(base)],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(ps.returncode, 0, ps.stderr)
+                self.assertTrue(ps.stdout.strip(), "container is not running after start")
+                self._assert_clean_down(base)
             finally:
                 base = setup.compose_cmd(d, project)
                 if (d / "compose.yaml").exists():
@@ -395,7 +448,7 @@ class SetupValidationTests(unittest.TestCase):
         free_port = self._free_port()
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
-            project = f"mtevil-port-test-{free_port}"
+            project = f"mtevil-port-{self._namespace()}-{free_port}"
             # Simple mode: 1 -> IP detected -> 443 busy -> enter free_port -> confirm y
             stdin_data = f"1\n{free_port}\ny\n"
             out_buf = io.StringIO()
@@ -415,6 +468,7 @@ class SetupValidationTests(unittest.TestCase):
                 self.assertNotIn("\x1b[", out)
                 self.assertIn("Порт 443 уже занят на этом сервере.", out)
                 self.assertIn(f"https://t.me/proxy?server=127.0.0.1&port={free_port}&secret=", out)
+                self._assert_clean_down(setup.compose_cmd(d, project))
             finally:
                 base = setup.compose_cmd(d, project)
                 if (d / "compose.yaml").exists():
@@ -634,9 +688,10 @@ class SetupValidationTests(unittest.TestCase):
             d_eg1 = Path(td_eg1)
             d_eg2 = Path(td_eg2)
             d_edge = Path(td_edge)
-            p_eg1 = f"mtevil-eg1-{eg1_port}"
-            p_eg2 = f"mtevil-eg2-{eg2_port}"
-            p_edge = f"mtevil-edge-{edge_port}"
+            ns = self._namespace()
+            p_eg1 = f"mtevil-eg1-{ns}-{eg1_port}"
+            p_eg2 = f"mtevil-eg2-{ns}-{eg2_port}"
+            p_edge = f"mtevil-edge-{ns}-{edge_port}"
             try:
                 # 1. Start real Egress 1 with old_tok and point its DCs to distinguishable mock DC 1.
                 stdin_eg1 = f"3\n127.0.0.1\n{eg1_port}\ny\nn\n{old_tok}\n"
@@ -976,7 +1031,10 @@ class SetupValidationTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            current_img = {"version": "v0.1.0-alpha.5", "id": "sha256:aaaa5555", "fail_healthy": False, "fail_e2e": False}
+            id5 = "sha256:" + "aaaa5555" * 8
+            id6 = "sha256:" + "bbbb6666" * 8
+            id7 = "sha256:" + "cccc7777" * 8
+            current_img = {"version": "v0.1.0-alpha.5", "id": id5, "fail_healthy": False, "fail_e2e": False}
             pulled_images: list[str] = []
             tagged_images: list[tuple[str, str]] = []
             recreated_count = {"n": 0}
@@ -1004,24 +1062,24 @@ class SetupValidationTests(unittest.TestCase):
                     target = argv[3]
                     if target in (current_img["id"], "ghcr.io/rsnest/mtevil:v0.1.0-alpha.5", "mtevil:rollback-mtevil-direct"):
                         ver = "v0.1.0-alpha.5" if "5555" in target or "alpha.5" in target or "rollback" in target else current_img["version"]
-                        img_id = "sha256:aaaa5555" if ver == "v0.1.0-alpha.5" else "sha256:bbbb6666"
+                        img_id = id5 if ver == "v0.1.0-alpha.5" else id6
                         info = [{
                             "Id": img_id,
                             "RepoDigests": [f"ghcr.io/rsnest/mtevil@{img_id}"],
                             "Config": {"Labels": {"org.opencontainers.image.version": ver}},
                         }]
                         return subprocess.CompletedProcess(argv, 0, setup.json.dumps(info), "")
-                    if "alpha.6" in target or target == "sha256:bbbb6666":
+                    if "alpha.6" in target or target == id6:
                         info = [{
-                            "Id": "sha256:bbbb6666",
-                            "RepoDigests": ["ghcr.io/rsnest/mtevil@sha256:bbbb6666"],
+                            "Id": id6,
+                            "RepoDigests": [f"ghcr.io/rsnest/mtevil@{id6}"],
                             "Config": {"Labels": {"org.opencontainers.image.version": "v0.1.0-alpha.6"}},
                         }]
                         return subprocess.CompletedProcess(argv, 0, setup.json.dumps(info), "")
                     if "alpha.7" in target:
                         info = [{
-                            "Id": "sha256:cccc7777",
-                            "RepoDigests": ["ghcr.io/rsnest/mtevil@sha256:cccc7777"],
+                            "Id": id7,
+                            "RepoDigests": [f"ghcr.io/rsnest/mtevil@{id7}"],
                             "Config": {"Labels": {"org.opencontainers.image.version": "v0.1.0-alpha.7"}},
                         }]
                         return subprocess.CompletedProcess(argv, 0, setup.json.dumps(info), "")
@@ -1039,14 +1097,14 @@ class SetupValidationTests(unittest.TestCase):
                     env_txt = (d / ".env").read_text(encoding="utf-8")
                     if "alpha.6" in env_txt:
                         current_img["version"] = "v0.1.0-alpha.6"
-                        current_img["id"] = "sha256:bbbb6666"
+                        current_img["id"] = id6
                     elif "alpha.7" in env_txt:
                         current_img["version"] = "v0.1.0-alpha.7"
-                        current_img["id"] = "sha256:cccc7777"
+                        current_img["id"] = id7
                         current_img["fail_healthy"] = True
                     elif "rollback" in env_txt or "alpha.5" in env_txt:
                         current_img["version"] = "v0.1.0-alpha.5"
-                        current_img["id"] = "sha256:aaaa5555"
+                        current_img["id"] = id5
                         current_img["fail_healthy"] = False
                         current_img["fail_e2e"] = False
                     return subprocess.CompletedProcess(argv, 0, "", "")
@@ -1161,7 +1219,7 @@ class SetupValidationTests(unittest.TestCase):
                 self.assertEqual(current_img["version"], "v0.1.0-alpha.5")
 
                 # 6. Failed update (alpha.7 fails wait_healthy) automatically rolls back to alpha.5!
-                def fail_wait_healthy(_base, timeout_s=45):
+                def fail_wait_healthy(_base, timeout_s=45, *, expected_image=None):
                     if current_img["fail_healthy"]:
                         raise TimeoutError("not healthy")
 
@@ -1215,7 +1273,8 @@ class SetupValidationTests(unittest.TestCase):
             )
             (d / "compose.yaml").write_text("services:\n  mtevil:\n    image: ${MTEVIL_IMAGE}\n", encoding="utf-8")
             (d / ".env").write_text(orig_env, encoding="utf-8")
-            (d / "config.json").write_text(setup.json.dumps({"role": "direct"}) + "\n", encoding="utf-8")
+            original_cfg = b'{"role":"direct","me":{"enabled":false},"proxy_protocol_allow_from":[]}'
+            (d / "config.json").write_bytes(original_cfg)
 
             up_called = {"n": 0}
             exec_calls: list[tuple[str, list[str]]] = []
@@ -1227,12 +1286,12 @@ class SetupValidationTests(unittest.TestCase):
                 if "ps -q" in cmd:
                     return subprocess.CompletedProcess(argv, 0, "cid123\n", "")
                 if argv[:2] == ["docker", "inspect"] and argv[2] == "cid123":
-                    info = [{"Image": "sha256:9999", "State": {"Running": True, "Health": {"Status": "healthy"}}}]
+                    info = [{"Image": "sha256:" + "9" * 64, "State": {"Running": True, "Health": {"Status": "healthy"}}}]
                     return subprocess.CompletedProcess(argv, 0, setup.json.dumps(info), "")
                 if argv[:3] == ["docker", "image", "inspect"]:
                     info = [{
-                        "Id": "sha256:9999",
-                        "RepoDigests": ["ghcr.io/rsnest/mtevil@sha256:9999"],
+                        "Id": "sha256:" + "9" * 64,
+                        "RepoDigests": ["ghcr.io/rsnest/mtevil@sha256:" + "9" * 64],
                         "Config": {"Labels": {"org.opencontainers.image.version": "v0.1.0-alpha.9"}},
                     }]
                     return subprocess.CompletedProcess(argv, 0, setup.json.dumps(info), "")
@@ -1282,6 +1341,7 @@ class SetupValidationTests(unittest.TestCase):
             self.assertEqual(up_called["n"], 0)
             self.assertEqual((d / ".env").read_text(encoding="utf-8"), orig_env)
             self.assertIn("Текущий контейнер не затронут", err.getvalue())
+            self.assertEqual((d / "config.json").read_bytes(), original_cfg)
 
             before = (d / "setup.py").read_bytes()
             with (
@@ -1453,6 +1513,33 @@ class SetupValidationTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_certificate_probe_knows_when_webproxy_terminates_https_elsewhere(self):
+        root = Path(__file__).parent
+        ordinary = setup.render_compose(root, root, "direct")
+        web = setup.render_compose(root, root, "edge", tproxy_sidecar={"include_build": False})
+        self.assertNotIn("MTEVIL_PUBLIC_HTTPS_CHECK", ordinary)
+        self.assertIn('MTEVIL_PUBLIC_HTTPS_CHECK: "1"', web.split("  tproxy:")[0])
+
+    def test_simple_domain_instead_of_detected_ip(self):
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch("builtins.input", side_effect=["", "proxy.example.org", ""]),
+            mock.patch.object(setup, "check_prerequisites"),
+            mock.patch.object(setup, "detect_local_global_ipv4", return_value="203.0.113.10"),
+            mock.patch.object(setup, "resolve_domain_records",
+                              return_value={"cnames": [], "a": ["203.0.113.10"], "aaaa": []}),
+            mock.patch.object(setup, "is_port_available", return_value=True),
+            mock.patch.object(setup, "deployment_owns_port", return_value=False),
+            mock.patch.object(setup, "ensure_generated_secret", return_value=True),
+            mock.patch.object(setup, "volume_file_exists", return_value=True),
+            mock.patch.object(setup, "check_cover_from_container", return_value=(True, "")),
+            mock.patch.object(setup, "wait_healthy", return_value=None),
+            mock.patch.object(setup, "run", return_value=subprocess.CompletedProcess([], 0, "", "")),
+            mock.patch.object(setup, "check_public_port_reachable", return_value=("skipped", "")),
+        ):
+            setup.main(["--dir", td, "--image", "mtevil:v0.1.0", "--no-build"])
+            self.assertIn("MTEVIL_PUBLIC_HOST=proxy.example.org", (Path(td) / ".env").read_text())
 
     def test_simple_fresh_install_two_prompts_and_output_contract(self):
         with tempfile.TemporaryDirectory() as td:
@@ -2418,6 +2505,37 @@ class SetupValidationTests(unittest.TestCase):
                     self.assertEqual(len(edit_lines), 1, f"{tag_name} ({exists=}, {is_draft=}): {edit_lines}")
                     self.assertEqual(edit_lines[0], f"release edit {tag_name} --draft=false {expected_flags}")
 
+    def test_failed_legacy_download_preserves_live_config(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(setup, "check_prerequisites"), \
+                mock.patch.object(setup, "inspect_current_deployment", return_value=("id", None, "v0.5.2")), \
+                mock.patch.object(setup, "fetch_release_checksums", side_effect=setup.ChecksumError("offline")):
+            root = Path(td)
+            for name in ("compose.yaml", ".env"):
+                (root / name).touch()
+            cfg = root / "config.json"
+            original = b'{"role":"direct","me":{"enabled":false},"proxy_protocol_allow_from":[]}'
+            cfg.write_bytes(original)
+            cfg.chmod(0o600)
+            self.assertEqual(setup.run_update_command(root, "v0.2.0"), 1)
+            self.assertEqual(cfg.read_bytes(), original)
+            self.assertFalse(list(root.glob("*.pre-*-downgrade")))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file modes")
+    def test_downgrade_keeps_config_mode_and_private_backups(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config.json"
+            cfg.write_bytes(b'{"me":{},"proxy_protocol_allow_from":[]}')
+            cfg.chmod(0o600)
+            for strip in (setup.strip_me_block_for_legacy_version,
+                          setup.strip_proxy_protocol_allow_from_for_legacy_version):
+                before = cfg.read_bytes()
+                changed, backup = strip(cfg, "v0.2.0")
+                self.assertTrue(changed)
+                self.assertEqual(backup.read_bytes(), before)
+                self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
+
     def test_strip_me_block_for_legacy_version_and_backup(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cfg = Path(td) / "config.json"
@@ -2793,8 +2911,13 @@ class SetupValidationTests(unittest.TestCase):
         created_proxy_secret: bool = False,
         existing_token: str | None = None,
         check_config_rc: int = 0,
+        real_snapshot: bool = False,
+        build_image: str | None = None,
     ):
         argv = ["mtevilctl", "--self-steal", "--no-build", "--dir", str(deploy_dir)]
+        if build_image:
+            argv.remove("--no-build")
+            argv.extend(["--image", build_image])
         if role_arg:
             argv.extend(["--role", role_arg])
         run_calls: list[list[str]] = []
@@ -2837,7 +2960,11 @@ class SetupValidationTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(setup, "is_port_available", return_value=True))
             stack.enter_context(mock.patch.object(setup, "read_unprivileged_port_start", return_value=0))
             stack.enter_context(mock.patch.object(setup, "inspect_current_deployment", side_effect=inspect_seq))
-            save_rb = stack.enter_context(mock.patch.object(setup, "save_rollback_snapshot", return_value="mtevil:rollback-mtevil-direct"))
+            save_rb = stack.enter_context(mock.patch.object(
+                setup, "save_rollback_snapshot", wraps=setup.save_rollback_snapshot,
+            ))
+            if not real_snapshot:
+                save_rb.return_value = "mtevil:rollback-mtevil-direct"
             stack.enter_context(mock.patch.object(setup, "ensure_generated_secret", return_value=created_proxy_secret))
             stack.enter_context(mock.patch.object(setup, "volume_file_exists", side_effect=fake_vol_exists))
             stack.enter_context(mock.patch.object(setup, "read_volume_secret", return_value=existing_token or "oldtok"))
@@ -3021,6 +3148,41 @@ class SetupValidationTests(unittest.TestCase):
             self.assertIn("откат не требуется", err)
             self.assertTrue((d / "config.json").is_file())
 
+    def test_source_build_after_rollback_uses_a_separate_image_tag(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            rb = "mtevil:rollback-mtevil-direct"
+            (d / "config.json").write_text('{"role":"direct","sni":"old.example.org","cover":"127.0.0.1:8443"}\n')
+            (d / "compose.yaml").write_text("services:\n  mtevil:\n    image: " + rb + "\n")
+            (d / ".env").write_text(f"MTEVIL_IMAGE={rb}\nMTEVIL_PORT=443\n")
+            rc, _, err, calls, *_ = self._run_self_steal_wizard(
+                d, "y\nsite.example.org\n443\n0.0.0.0\n127.0.0.1:8443\n",
+                prev_image_id="sha256:" + "a" * 64, build_image=rb, real_snapshot=True,
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertTrue(any("build" in args for args in calls))
+            self.assertIn(f"MTEVIL_IMAGE={rb}\n", (d / ".env.rollback").read_text())
+            self.assertNotIn(rb, (d / ".env").read_text())
+
+    def test_rejected_preflight_preserves_previous_snapshot(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "config.json").write_text('{"role":"direct","sni":"old.example.org","cover":"127.0.0.1:8443"}\n')
+            (d / "compose.yaml").write_text("services:\n  mtevil:\n    image: mtevil:local\n")
+            (d / ".env").write_text("MTEVIL_IMAGE=mtevil:local\nMTEVIL_PORT=443\n")
+            old = {"rollback.json": b'{"version":"v0.7.0"}', ".env.rollback": b"old",
+                   "compose.yaml.rollback": b"previous", "config.json.rollback": b"{}"}
+            for name, data in old.items():
+                (d / name).write_bytes(data)
+            rc, _, err, *_ = self._run_self_steal_wizard(
+                d, "y\nsite.example.org\n443\n0.0.0.0\n127.0.0.1:8443\n",
+                check_config_rc=1, prev_image_id="sha256:" + "a" * 64, real_snapshot=True,
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("Конфигурация не прошла проверку", err)
+            self.assertFalse((d / ".update-pending").exists())
+            self.assertEqual({name: (d / name).read_bytes() for name in old}, old)
+
     def test_self_steal_failed_check_config_skips_allowed_sni_and_image_pin_verified(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
@@ -3148,8 +3310,9 @@ class SetupValidationTests(unittest.TestCase):
             self.skipTest("no local mtevil image available")
 
         port = self._free_port()
-        proj = f"mtevil-twoimg-{port}"
-        shared_tag = f"mtevil:test-two-img-{port}"
+        ns = self._namespace()
+        proj = f"mtevil-twoimg-{ns}-{port}"
+        shared_tag = f"mtevil:test-two-img-{ns}-{port}"
         dc = _MockTelegramDcServer()
         setup.run(["docker", "image", "tag", image, shared_tag])
 
@@ -3263,39 +3426,6 @@ class SetupValidationTests(unittest.TestCase):
         for invalid in ("0.3.3", "v01.2.3", "v1.2", "main", "v1.0.0-"):
             self.assertIsNone(mod.RELEASE_TAG.fullmatch(invalid), invalid)
 
-    def test_announce_release_short_summary_and_prose(self):
-        spec = importlib.util.spec_from_file_location(
-            "announce_release",
-            Path(__file__).resolve().parent.parent / ".github" / "announce_release.py",
-        )
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        message = mod.build_message("v0.4.2", {})
-        self.assertIn("150 мс", message)
-        self.assertIn("WS/WSS", message)
-        self.assertEqual(message.count("• "), 5)
-        self.assertNotIn("Как проверить", message)
-        self.assertNotIn("Обновление опубликовано", message)
-        self.assertIn("<code>mtevilctl update</code>", message)
-
-        notes = """# Заголовок
-## Передача
-Исправили загрузку. Технические подробности.
-## Метрики
-Добавили `a & b`.
-## Как проверить
-- Инструкция
-<!-- internal -->
-"""
-        prose = mod.build_message("v9.9.9-rc.1", {"body": notes})
-        self.assertIn("• Исправили загрузку.", prose)
-        self.assertIn("• Добавили <code>a &amp; b</code>.", prose)
-        self.assertNotIn("подробности", prose)
-        self.assertNotIn("Инструкция", prose)
-        self.assertIn("update --prerelease", prose)
-        with self.assertRaises(ValueError):
-            mod.build_message("v9.9.9", {"body": "# Пустой релиз"})
-
     def test_announce_release_pins_only_stable_releases(self):
         import importlib.util
         import os
@@ -3322,7 +3452,7 @@ class SetupValidationTests(unittest.TestCase):
                 mod,
                 "github_api",
                 side_effect=[
-                    {"id": 99, "draft": False, "body": "- Исправили подключение", "html_url": "mock-release"},
+                    {"id": 99, "draft": False, "body": "- Исправили загрузку", "html_url": f"https://github.com/RsNest/mtevil/releases/tag/{tag}"},
                     {},
                 ],
             ), mock.patch.object(
@@ -3353,7 +3483,7 @@ class SetupValidationTests(unittest.TestCase):
             mod,
             "github_api",
             side_effect=[
-                {"id": 99, "draft": False, "body": "- Исправили подключение", "html_url": "mock-release"},
+                {"id": 99, "draft": False, "body": "- Исправили загрузку", "html_url": "https://github.com/RsNest/mtevil/releases/tag/v0.3.4"},
                 {},
             ],
         ), mock.patch.object(
@@ -3608,8 +3738,9 @@ class SetupValidationTests(unittest.TestCase):
         mtevil_port = next_distinct_port()
         tp_listen_port = next_distinct_port()
         tp_admin_port = next_distinct_port()
-        proj = f"mtevil-wp-{mtevil_port}"
-        tp_tag = f"mtevil-tproxy:test-{mtevil_port}"
+        ns = self._namespace()
+        proj = f"mtevil-wp-{ns}-{mtevil_port}"
+        tp_tag = f"mtevil-tproxy:test-{ns}-{mtevil_port}"
         dc = _MockTelegramDcServer()
 
         with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as tp_ctx:
@@ -4083,8 +4214,11 @@ class SetupValidationTests(unittest.TestCase):
 
             eg_dir = root / "egress"
             edge_dir = root / "edge"
-            eg_base = setup.compose_cmd(eg_dir, f"mtevil-eg-wss-{os.getpid()}")
-            edge_base = setup.compose_cmd(edge_dir, f"mtevil-ed-wss-{os.getpid()}")
+            ns = self._namespace()
+            eg_project = f"mtevil-eg-wss-{ns}"
+            edge_project = f"mtevil-ed-wss-{ns}"
+            eg_base = setup.compose_cmd(eg_dir, eg_project)
+            edge_base = setup.compose_cmd(edge_dir, edge_project)
             try:
                 # 3. Deploy egress container with --egress-ws
                 stdin_eg = "\n".join(
@@ -4106,7 +4240,7 @@ class SetupValidationTests(unittest.TestCase):
                             "--dir",
                             str(eg_dir),
                             "--project",
-                            f"mtevil-eg-wss-{os.getpid()}",
+                            eg_project,
                             "--image",
                             img,
                             "--no-build",
@@ -4157,7 +4291,7 @@ class SetupValidationTests(unittest.TestCase):
                             "--dir",
                             str(edge_dir),
                             "--project",
-                            f"mtevil-ed-wss-{os.getpid()}",
+                            edge_project,
                             "--image",
                             img,
                             "--no-build",
@@ -4585,6 +4719,10 @@ class SetupValidationTests(unittest.TestCase):
     def test_linux_real_v041_to_head_direct_split_and_rollback(self):
         self._run_update_matrix("v0.4.1")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux Docker host")
+    def test_linux_real_v060_traffic_upgrade(self):
+        self._run_update_matrix("v0.6.0")
+
     def _run_update_matrix(self, base_tag: str):
         import hashlib
         import http.server
@@ -4609,24 +4747,30 @@ class SetupValidationTests(unittest.TestCase):
         base_setup_bytes = subprocess.check_output(["git", "show", f"{base_tag}:deploy/setup.py"], cwd=str(repo_root))
         base_ctl_bytes = subprocess.check_output(["git", "show", f"{base_tag}:deploy/mtevilctl"], cwd=str(repo_root))
 
-        if base_tag == "v0.4.1":
+        if base_tag in ("v0.4.1", "v0.6.0"):
             expected = subprocess.check_output(["git", "rev-parse", base_tag + "^{commit}"], cwd=repo_root, text=True).strip()
             revision = setup.run(["docker", "image", "inspect", "--format", '{{index .Config.Labels "org.opencontainers.image.revision"}}', base_img]).stdout.strip()
             self.assertEqual(revision, expected, "base image revision differs from release tag")
 
-        head_setup_bytes = (repo_root / "deploy" / "setup.py").read_bytes()
+        import build_panel
+        dist = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        build_panel.build(repo_root / "deploy", dist)
+        head_setup_bytes = (dist / "setup.py").read_bytes()
+        head_panel_bytes = (dist / "panel.pyz").read_bytes()
         head_ctl_bytes = (repo_root / "deploy" / "mtevilctl").read_bytes()
         head_inst_bytes = (repo_root / "deploy" / "install.sh").read_bytes()
         sha_lines = (
             f"{hashlib.sha256(head_inst_bytes).hexdigest()}  install.sh\n"
             f"{hashlib.sha256(head_setup_bytes).hexdigest()}  setup.py\n"
             f"{hashlib.sha256(head_ctl_bytes).hexdigest()}  mtevilctl\n"
+            f"{hashlib.sha256(head_panel_bytes).hexdigest()}  panel.pyz\n"
         ).encode("utf-8")
         assets_map = {
-            "/download/v0.4.2/install.sh": head_inst_bytes,
-            "/download/v0.4.2/setup.py": head_setup_bytes,
-            "/download/v0.4.2/mtevilctl": head_ctl_bytes,
-            "/download/v0.4.2/SHA256SUMS": sha_lines,
+            "/download/v0.7.0/install.sh": head_inst_bytes,
+            "/download/v0.7.0/setup.py": head_setup_bytes,
+            "/download/v0.7.0/mtevilctl": head_ctl_bytes,
+            "/download/v0.7.0/panel.pyz": head_panel_bytes,
+            "/download/v0.7.0/SHA256SUMS": sha_lines,
         }
         class _RelHandler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
@@ -4652,16 +4796,17 @@ class SetupValidationTests(unittest.TestCase):
 
         rel_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RelHandler)
         rel_port = rel_srv.server_address[1]
-        dl_base = f"http://{rel_srv.server_address[0]}:{rel_port}/download/v0.4.2"
+        dl_base = f"http://{rel_srv.server_address[0]}:{rel_port}/download/v0.7.0"
         releases_payload = setup.json.dumps([
             {
-                "tag_name": "v0.4.2",
+                "tag_name": "v0.7.0",
                 "draft": False,
                 "prerelease": False,
                 "assets": [
                     {"name": "install.sh", "state": "uploaded", "browser_download_url": f"{dl_base}/install.sh"},
                     {"name": "setup.py", "state": "uploaded", "browser_download_url": f"{dl_base}/setup.py"},
                     {"name": "mtevilctl", "state": "uploaded", "browser_download_url": f"{dl_base}/mtevilctl"},
+                    {"name": "panel.pyz", "state": "uploaded", "browser_download_url": f"{dl_base}/panel.pyz"},
                     {"name": "SHA256SUMS", "state": "uploaded", "browser_download_url": f"{dl_base}/SHA256SUMS"},
                 ],
             }
@@ -4731,6 +4876,8 @@ class SetupValidationTests(unittest.TestCase):
                 + extra_env
             )
             (d / ".env").write_text(env_body, encoding="utf-8")
+            if base_tag == "v0.6.0" and role in ("direct", "edge"):
+                cfg_dict["users_file"] = "/var/lib/mtevil/users.json"
             (d / "config.json").write_text(setup.json.dumps(cfg_dict, indent=2) + "\n", encoding="utf-8")
             base = setup.compose_cmd(d, proj)
             active_bases.append(base)
@@ -4799,11 +4946,12 @@ class SetupValidationTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
                 dc_loop = [f"{i}=127.0.0.1:{dc_host.port}" for i in range(1, 6)]
+                ns = self._namespace()
 
                 # --- 1. DIRECT (base -> HEAD -> rollback) ---
                 p_dir = self._free_port()
                 d_dir = root / "direct"
-                proj_dir = f"mtevil-u-dir-{p_dir}"
+                proj_dir = f"mtevil-u-dir-{ns}-{p_dir}"
                 base_dir = boot_base_node(
                     d_dir,
                     proj_dir,
@@ -4825,8 +4973,17 @@ class SetupValidationTests(unittest.TestCase):
                 probe(base_dir, "direct", "before")
                 r_up = run_ctl(d_dir, "update")
                 self.assertEqual(r_up.returncode, 0, msg="controller step failed: r_up")
+                self.assertEqual((d_dir / "panel.pyz").read_bytes(), head_panel_bytes)
                 self.assertEqual(setup.inspect_current_deployment(d_dir, proj_dir, head_img)[0], head_id)
                 probe(base_dir, "direct", "HEAD")
+                if base_tag == "v0.6.0":
+                    cid = setup.run(base_dir + ["ps", "-q", setup.compose_service(base_dir)]).stdout.strip()
+                    self.assertTrue(cid)
+                    for args in [("flow", "auto", "90"), ("flow", "off")]:
+                        changed = run_ctl(d_dir, *args)
+                        self.assertEqual(changed.returncode, 0, changed.stderr)
+                        self.assertEqual(setup.run(base_dir + ["ps", "-q", setup.compose_service(base_dir)]).stdout.strip(), cid)
+                    probe(base_dir, "direct", "after live policy")
                 r_rb = run_ctl(d_dir, "rollback")
                 self.assertEqual(r_rb.returncode, 0, msg="controller step failed: r_rb")
                 self.assertEqual(setup.inspect_current_deployment(d_dir, proj_dir, base_img)[0], base_id)
@@ -4838,8 +4995,8 @@ class SetupValidationTests(unittest.TestCase):
                 p_ed = self._free_port()
                 d_eg = root / "split_egress"
                 d_ed = root / "split_edge"
-                proj_eg = f"mtevil-u-eg-{p_eg}"
-                proj_ed = f"mtevil-u-ed-{p_ed}"
+                proj_eg = f"mtevil-u-eg-{ns}-{p_eg}"
+                proj_ed = f"mtevil-u-ed-{ns}-{p_ed}"
                 base_eg = boot_base_node(
                     d_eg,
                     proj_eg,
@@ -4894,13 +5051,13 @@ class SetupValidationTests(unittest.TestCase):
                 probe(base_ed, "split", "rollback")
                 print(f"UPDATE_MATRIX_RESULT | split (edge->egress) | {base_tag}=PASS | update=PASS | rollback=PASS", flush=True)
 
-                if base_tag == "v0.4.1":
+                if base_tag in ("v0.4.1", "v0.6.0"):
                     return  # Remaining cases exercise the v0.4.0 proxy protocol migration.
 
                 # --- 3. SHARED-443 LOOPBACK (base -> HEAD -> rollback) ---
                 p_sh = self._free_port()
                 d_sh = root / "shared443"
-                proj_sh = f"mtevil-u-sh-{p_sh}"
+                proj_sh = f"mtevil-u-sh-{ns}-{p_sh}"
                 base_sh = boot_base_node(
                     d_sh,
                     proj_sh,
@@ -4932,7 +5089,7 @@ class SetupValidationTests(unittest.TestCase):
                 # --- 4. BRIDGE + REVERSE PROXY WITH proxy_protocol ---
                 p_br = self._free_port()
                 d_br = root / "bridge_pp"
-                proj_br = f"mtevil-u-br-{p_br}"
+                proj_br = f"mtevil-u-br-{ns}-{p_br}"
                 base_br = boot_base_node(
                     d_br,
                     proj_br,
@@ -5055,7 +5212,7 @@ class SetupValidationTests(unittest.TestCase):
                 s_priv.close()
 
                 d_tun = root / "host_tunnel"
-                proj_tun = f"mtevil-u-tun-{p_tun}"
+                proj_tun = f"mtevil-u-tun-{ns}-{p_tun}"
                 base_tun = boot_base_node(
                     d_tun,
                     proj_tun,

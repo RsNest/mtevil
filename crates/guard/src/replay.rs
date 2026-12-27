@@ -325,16 +325,17 @@ mod tests {
         let key_a = [0x0au8; 32];
         let key_b = [0x0bu8; 32];
         let key_c = [0x0cu8; 32];
-        // Deliberately write A (expires in 120s) BEFORE B (expires in 1s).
-        let items: Vec<SnapshotEntry> = vec![(key_a, now_unix + 120), (key_b, now_unix + 1)];
+        // Leave room for filesystem latency and the whole-second wall clock.
+        // Deliberately write A (expires in 120s) BEFORE B (expires in 60s).
+        let items: Vec<SnapshotEntry> = vec![(key_a, now_unix + 120), (key_b, now_unix + 60)];
         write_snapshot_items(&path, &items)?;
 
         let (mut cache, status) =
             ReplayCache::load_with_status(path.clone(), 2, Duration::from_secs(120));
         assert_eq!(status, ReplayLoadStatus::Loaded(2));
 
-        // After 2 seconds, B has expired while A is still live; inserting C MUST succeed (Fresh).
-        let later = Instant::now() + Duration::from_secs(2);
+        // After 61 seconds, B has expired while A is still live; inserting C MUST succeed (Fresh).
+        let later = Instant::now() + Duration::from_secs(61);
         assert_eq!(cache.check_and_insert(key_c, later), Decision::Fresh);
         assert_eq!(cache.check_and_insert(key_a, later), Decision::Duplicate);
         let _ = fs::remove_file(&path);

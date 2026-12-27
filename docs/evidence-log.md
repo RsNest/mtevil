@@ -1212,3 +1212,534 @@ wire-точность. Перебор высоких портов сгорает
   - ресурсы контейнера: `~9 МиБ` RAM (`0.39% CPU`);
   - приватность логов: `grep -c` по значению `ad_tag` и внешнему IP клиента в логах контейнера — `0`.
 - **Что не проверялось:** `me.send_client_ip = false` (`0.0.0.0:0`) с реальным клиентом Telegram (остаётся экспериментальным режимом) и массовая пользовательская нагрузка.
+
+
+## 2026-12-19 · PR 1: прогресс записи клиенту после FIN (`v0.5.0`, `792d6af`)
+
+Метод: локальный Rust workspace (`rustc`/`cargo` 1.100.0), виртуальное время Tokio; исходная точка `792d6afc8ccc052118560de937a677fed845fc44`. Сеть, реальное устройство и Docker не использовались.
+
+### Воспроизведение до исправления
+- Применены только тесты из `relay-fin.patch` в отдельном рабочем дереве `v0.5.0`.
+- `cargo test --locked -p mtevil-data-plane fin_progress_inside_one_record -- --nocapture`: FAILED, `relay=Err(deadline has elapsed), received=6144/8197, payload_counter=0` — тест дошёл до расхода `CLIENT_EOF_REPLY_TIMEOUT`, а не падал на сборке или отсутствии теста.
+- `fin_progress_partial_header_then_stall`: FAILED, завершение через `5s` вместо ожидаемых `10s` (два окна).
+
+### Причина и изменение
+- `relay.rs::download` писал кадр одним `write_all` под `timeout(write_timeout, ...)`, а `relay_until_end_with_drain` каждые 5 с сравнивал только `downloaded`, который рос после завершения всей записи. Медленный клиент, принявший часть кадра, выглядел как полная остановка.
+- Запись кадра теперь идёт циклом по принятым байтам (`offset += sent`) в одном подготовленном буфере, без повторного шифрования; нулевая запись непустого остатка возвращает `WriteZero`; один общий дедлайн `write_timeout` действует на весь кадр; `Interrupted` повторяется.
+- Добавлен внутренний `RelayStats::client_write_progress` (все принятые байты, включая TLS-заголовок). Таймер FIN-окна сравнивает `(client_write_progress, downloaded, client_writes)`, поэтому учитывает частичный прогресс и сохраняет совместимость с путями, где растёт только `downloaded` (MTV4 egress); в `write_client_encrypted` и `relay_egress_mtv4_me` добавлена запись прогресса.
+- Внешние счётчики сохранены: `client_writes` — число полностью завершённых записей кадров, `downloaded` — только полезные байты без TLS-заголовка, `media_delivered_bytes` — только после успешной записи кадра; `downstream_tx_bytes` учитывает принятые байты по мере записи.
+- Таймауты конфигурации не менялись; прототип из `relay-fin.patch` не применялся к рабочей ветке целиком (изменение семантики `client_writes` не переносилось).
+
+### Проверки
+- `cargo test --locked -p mtevil-data-plane fin_progress_`: 9 passed (2 сценария из патча, таблица коротких записей для потока без заголовка и с заголовком на позициях 1/4/5/6/перед последним байтом, два разных кадра, WriteZero, RST, отмена, медленная передача дольше дедлайна кадра, путь с прогрессом только в `downloaded`).
+- `cargo test --locked -p mtevil-data-plane media_`: 10 passed, включая `media_download_after_client_fin_preserves_two_mib_across_windows` и `media_silent_dc_after_client_fin_still_times_out`.
+- `cargo fmt --all -- --check`: ok; `cargo clippy --workspace --all-targets --locked -- -D warnings`: 0 предупреждений; `git diff --check`: ok.
+- `cargo test --workspace --locked`: 169 passed, 0 failed, 4 ignored (main 117/119 + chaos 5 + egress 1 + guard 4 + harness 11 + me-pool 12/13 + proto 19/20).
+- `python3 scripts/check_repo_hygiene.py`: 0 нарушений; `python3 -m unittest discover -s scripts -p 'test_ci_scope.py'`: 2 OK.
+
+### Ограничения
+- Подтверждён только локальный дефект `relay.rs::download` в виртуальном времени; связь со всеми зависаниями Telegram на реальных устройствах не установлена.
+- Остальные пути (ME, upload, WS и т. п.) не переводились на общий обработчик записи; их поведение — предмет PR 2. Принятие данных локальным сокетом не доказывает просмотр на устройстве.
+- Docker, полный `deploy/run_tests.py`, реальный стенд и сравнение `doctor --compare` не запускались.
+
+
+## 2026-12-19 · PR 1, доработка по повторному ревью: общий helper, ME/MTV4 и EINTR
+
+Метод: локальный Rust workspace (`rustc`/`cargo` 1.100.0), виртуальное время Tokio и локальные mock-ME/duplex-тесты; сеть, Docker и реальные устройства не использовались. Ветка `fix/fin-progress`, предыдущий коммит `e85b4c5`.
+
+### Воспроизведение замечаний
+- `review-me-fin.patch` (тест `review_me_fin_progress`) на `e85b4c5`: FAILED, `relay=Err(deadline has elapsed), received=6144/8197` — `write_client_encrypted` обновлял счётчики только после завершения всего TLS-кадра.
+- Независимый ME-тест `work/independent-me.rs`: при `AsyncWrite`, немедленно возвращающем `Ready(Err(Interrupted))` в течение 50 мс, и `write_timeout=5 мс`, `write_client_encrypted` ошибочно возвращал успех и принимал байты после срока; `continue` без уступки не давал `timeout` проверить дедлайн.
+- Сценарий EOF сразу после запроса до первого байта ответа: в `relay_egress_mtv4_me` (`me_tx.close()`) и `relay_me_session` (`me_tx_sess.close()`) вызов при FIN удалял обработчик из `sessions` через `send_close_once` в `me-pool/src/conn.rs` и терял ещё не пришедший ответ; перенос sender в upload-future также закрывал его через `Drop` при завершении upload.
+
+### Изменения
+- `relay.rs::write_all_counted` — общий цикл частичной записи с одним дедлайном `write_timeout`, `WriteZero` на нулевой записи непустого остатка, повтором одиночного `Interrupted` через `yield_now` и асинхронной экспоненциальной задержкой (1..16 мс) для серии `Interrupted`; общий `timeout` ограничивает повторы и работает при `start_paused`.
+- `relay.rs::write_client_bytes` — единый учёт: `client_write_progress` по всем принятым байтам, `downstream_tx_bytes` по принятым байтам, `downloaded` только по payload без заголовка, `first_dn_us`/`last_dn_us` на принятом payload; используется в `download`, `write_client_encrypted` (оба режима), `relay_egress_mtv4_me` и `counted_copy` (последний через `write_all_counted`).
+- `MediaProgress`: `media_delivered_bytes`, `last_write` и `burst_bytes` обновляются по мере принятых payload-байтов; `finished` отвечает только за slow/failure и не добавляет байты повторно; `media_write_failures` фиксирует сбой кадра один раз.
+- `me.rs::write_client_encrypted`: оба режима (без заголовка и с TLS-записью) переведены на общий helper; `downloaded` больше не включает 5-байтовый TLS-заголовок.
+- `me.rs::relay_egress_mtv4_me` и `me.rs::relay_me_session`: `me_tx`/`me_tx_sess` остаются снаружи futures до завершения relay; явный `close()` после результата (успех/ошибка/drain), при отмене срабатывает `Drop`; таймауты не увеличены.
+- Тесты: таблица коротких записей с разными входными и выходными ключами/IV AES-CTR; частичный payload при сбое/таймауте и `media_delivered_bytes` без двойного учёта; оба режима `write_client_encrypted` на медленном чтении, частичном сбое и `WriteZero`; EINTR-регрессия в реальном и виртуальном времени; MTV4 egress — медленное чтение после первого байта с ожиданием штатного завершения (успешный EOF или предусмотренный FIN drain timeout) без abort, EOF сразу после запроса до первого байта ответа и полное содержимое ответа, явная отмена для остальных проверок; `relay_me_session` — немедленный FIN клиента до первого байта ответа; проверка `me_active_sessions == 0` после завершения/отмены.
+
+### Проверки
+- `cargo test --locked -p mtevil-data-plane fin_progress_`: 11 passed.
+- `cargo test --locked -p mtevil-data-plane me_write_`: 4 passed; отдельно прошли `review_me_fin_progress`, `mtv4_egress_slow_edge_reader_keeps_progress_and_counts_payload`, `mtv4_egress_immediate_eof_preserves_pending_reply`, `me_session_immediate_client_fin_preserves_pending_reply`.
+- `cargo test --workspace --locked`: 180 passed, 0 failed, 4 ignored (main 128/130 + chaos 5 + egress 1 + guard 4 + harness 11 + me-pool 12/13 + proto 19/20).
+- `cargo fmt --all -- --check`: ok; `cargo clippy --workspace --all-targets --locked -- -D warnings`: 0 предупреждений; `git diff --check`: ok.
+- `python3 scripts/check_repo_hygiene.py`: 0 нарушений; `python3 -m unittest discover -s scripts -p 'test_ci_scope.py'`: 2 OK.
+
+### Ограничения
+- Проверки локальные (mock ME, duplex, виртуальное время); реальный клиент Telegram, Docker и сравнение `doctor --compare` не запускались.
+- Изменения ограничены PR 1 и веткой `fix/fin-progress`; push, merge и release не выполнялись.
+
+
+## 2026-12-19 · PR 2: где остановилась передача (ветка `feat/progress-diagnostics`, база `992de8e`)
+
+Метод: локальный Rust workspace (`rustc`/`cargo` 1.100.0), виртуальное время Tokio (`start_paused`), локальные потоки `duplex`/loopback TCP и mock-ME; Python-тесты `deploy/test_doctor.py` на фиксированных JSON без сети. Docker и реальные устройства не использовались.
+
+### Карта путей (источник, получатель, владелец записи, таймер, счётчик, FIN)
+
+| Функция | Источник | Получатель | Владелец записи | Таймер | Точка обновления счётчика | Реакция на FIN |
+|---|---|---|---|---|---|---|
+| `relay.rs::upload` | клиент (`r`, при FakeTLS — `TlsReader`) | DC/upstream (`w`) | задача `upload` | `write_timeout` записи порции (`RELAY_WRITE_TIMEOUT` в бою) + общий `idle` через `last_activity_us` | чтение: `downstream_rx_bytes`, `client_reads`; принятая запись (`write_all_counted`): `upstream_tx_bytes`, `uploaded`, `first_up_us`/`last_up_us`; `dc_writes` — после всей порции | `read=0`: `client_eof`, `w.shutdown()` под `write_timeout`; `relay_until_end_with_drain` оставляет `download` в окнах FIN с проверкой `reply_progress` |
+| `relay.rs::download` | DC/Egress (`r`) | клиент/Edge (`w`) | задача `download` | `write_timeout` кадра + общий `idle` + окна `CLIENT_EOF_REPLY_TIMEOUT` (5 с) | чтение: `upstream_rx_bytes`, `dc_reads`; принятые payload-байты (`write_client_bytes`): `downstream_tx_bytes`, `client_write_progress`, `downloaded`, `first_dn_us`/`last_dn_us`, `media_delivered_bytes`; `MediaProgress`: паузы чтения, медленные записи, ошибки, `media_completed_frames`/`media_completed_bytes` | `read=0`: `first_eof=2`, `w.shutdown()` не дольше `min(write_timeout, 1 с)`; FIN клиента обрабатывается внешним drain-циклом по `(client_write_progress, downloaded, client_writes)` |
+| `relay.rs::counted_copy` | `r` (DC или Edge) | `w` (Edge или DC) | задача `counted_copy` (две на Egress-сессию) | `idle` одновременно для чтения и `write_all_counted`; общий `last_activity_ms` | чтение: `rx_counter`, `last_activity_ms`; принятая запись: `tx_counter`; для медиа-DC дополнительно `MediaProgress` (`media_*`, завершённые кадры) | `read=0`: `w.shutdown()` под `idle`, сэмпл ретрансмиссий, выход; простой другой стороны — `egress_relay_idle_timeout` |
+| `me.rs::write_client_encrypted` | декодированные события ME/MTV4 от вызывающего | клиент (`cw`, Direct ME) или Edge | задача `download` вызывающего (`relay_me_session`/`relay_edge_mtv4_session`) | `write_timeout` через `write_client_bytes` | принятые payload-байты: `downstream_tx_bytes`, `client_write_progress`, `downloaded`, `first_dn_us`/`last_dn_us`; `client_writes` — завершённая запись/TLS-запись; `media_*` не ведутся | FIN-логики нет: ошибки записи возвращаются вызывающему; при EOF ME/MTV4 вызывающий закрывает `cw.shutdown()`; FIN клиента держит `client_write_progress` |
+| `me.rs::relay_edge_mtv4_session` | клиент (`cr`) / Egress (`ur`) | Egress (`uw`) / клиент (`cw`) | две futures в `relay_until_end_with_drain`: upload и download | upload: `write_all_counted` с `RELAY_WRITE_TIMEOUT` + общий `idle`; download: `write_client_encrypted` с `RELAY_WRITE_TIMEOUT` + FIN-окна | upload: чтение — `uploaded`, `client_reads`, `downstream_rx_bytes`; принятая запись — `first_up_us`/`last_up_us`, `upstream_tx_bytes`; `dc_writes` — после кадра. download: `write_client_bytes`; `media_*` не ведутся | FIN клиента: отправка MTV4 `Eof` и `shutdown` upstream под таймаутом, download продолжает отвечать в FIN-окнах; MTV4 `Eof` от Egress закрывает `cw`; простой — `session idle timeout` |
+| `me.rs::relay_egress_mtv4_me` | Edge (`er`) / `MeSession` (`me_rx`) | ME-очередь (`me_tx`) / Edge (`ew`) | две futures в `relay_until_end`; `me_tx` живёт до конца relay | upload: `send_frame_with_flags` под `RELAY_WRITE_TIMEOUT`; download: `write_client_bytes` под `RELAY_WRITE_TIMEOUT`; общий `idle` + FIN-окна | upload: чтение — `uploaded`, `downstream_rx_bytes`; после успешной постановки в ME — `first_up_us`/`last_up_us`, `upstream_tx_bytes`. download: `upstream_rx_bytes` на событие ME, `write_client_bytes` на принятую запись Edge; `media_*` не ведутся | FIN Edge: upload выходит, `me_tx` не закрывается до завершения relay, чтобы не потерять поздний ответ; после результата `me_tx.close()`; FIN ME-потока закрывает `ew`; окна drain видят `client_write_progress`/`downloaded`/`client_writes` |
+
+### Что исправлено и проверено
+- `relay.rs::upload` и `me.rs::relay_edge_mtv4_session` (upload) переведены на общий `write_all_counted`: смещение двигается только по принятым байтам в одном буфере, один дедлайн на порцию, `WriteZero` на нулевой записи непустого остатка, `Interrupted` повторяется с уступкой; счётчики и `first_up`/`last_up` обновляются по принятым байтам, а не после всей записи. Рукопожатия и служебные сообщения (включая существующие записи `Eof`) не изменялись.
+- `relay_egress_mtv4_me`: `first_up`/`last_up` и `upstream_tx_bytes` теперь фиксируются только после успешной постановки кадра в ME-очередь; заблокированная отправка не выглядит прогрессом.
+- `MediaProgress::finished`: дополнительно учитывает `media_completed_frames` и `media_completed_bytes`; `media_delivered_bytes` по-прежнему учитывает каждый принятый payload-байт один раз, поэтому `media_delivered_bytes − media_completed_bytes` — байты, принятые за часть незавершённого/оборванного кадра. Новые поля экспортируются в `runtime-stats.json` и Prometheus (`mtevil_media_completed_*_total`) только как необязательные дополнения.
+- Временные отметки: `first_dn_us`/`last_dn_us` выставляются только при принятых payload-байтах (заголовок FakeTLS их не двигает); `first_up_us`/`last_up_us` — при принятых байтах записи; при молчании источника и нулевом принятом объёме остаются `null`. Время в `RelayStats` — реальные микросекунды процесса, поэтому в тестах с виртуальным временем проверяются наличие/порядок отметок, а длительности пауз — по `media_*_ms` и тестовым часам.
+
+### Воспроизведение четырёх состояний на локальных потоках (виртуальное время)
+Во всех сценариях проверялось раздельное измерение ожидания данных и блокировки записи; на путях ME/MTV4 `media_*` остаются нулевыми (детальные счётчики для них не собираются) и это проверяется явно.
+
+| Путь | Источник молчит | Получатель перестал читать | Получатель читает медленно | Возобновление после паузы |
+|---|---|---|---|---|
+| `upload` | 3 с ожидания чтения — таймаут, 0 записей, `first_up`/`last_up` = null, `media_*`=0 (ожидание источника вне медиа-направления) | блокировка записи 2.5 с: принято 2 байта, `dc_write_idle`/`timed_out`, `dc_writes=0`, отметки по принятому, 0 пауз | медленное чтение 8 КиБ: запись растянута ≥2 с, все байты приняты, `dc_writes=1`, `client_reads=1`, 0 пауз | пауза источника 3 с между порциями: интервал между принятыми записями 3 с (ожидание данных), блокировка записи 0, 11 байт без потерь |
+| `download` | 3 с ожидания чтения — таймаут, `downloaded=0`, `first_dn`/`last_dn` = null, `media_*`=0 | таймаут 2.5 с: `media_delivered_bytes=3`, `media_completed_frames=0`, `media_completed_bytes=0`, `media_slow_writes=1`, `media_slow_write_ms=2500`, `media_write_failures=1`, `media_read_gaps=0` | 8 КиБ: `slow_writes=1`, `slow_write_ms≥2000`, `write_failures=0`, `read_gaps=0`, `completed_frames=1`, `completed_bytes=8192` | 64 КиБ + пауза 3 с + 128 Б: `read_gaps=1`, `read_gap_ms=3000`, `slow_writes=0`, `delivered=completed=65664`, байты не дублируются |
+| `counted_copy` | 3 с ожидания чтения — `egress_relay_idle_timeout`, `rx=tx=0`, `media_*`=0 | таймаут 2.5 с: принято 3 байта, `rx=6`, `tx=3`, `completed_frames=0`, `slow_writes=1`, `slow_write_ms=2500`, `write_failures=1`, `read_gaps=0` | 8 КиБ: `completed_frames=1`, `completed_bytes=8192`, `slow_writes=1`, `slow_write_ms≥2000`, `read_gaps=0`, `write_failures=0` | 64 КиБ + пауза 3 с + 128 Б: `read_gaps=1`, `read_gap_ms=3000`, `slow_writes=0`, `rx=tx=delivered=completed=65664`, `last_activity_ms=3000` |
+| `write_client_encrypted` | ожидание источника принадлежит вызывающему; покрыто тестами `relay_edge_mtv4_session`/`relay_egress_mtv4_me` ниже | оба режима (без заголовка и TLS): таймаут 2.5 с, принято 8 байт (payload 8/3), `client_writes=0`, `media_*=0` | 8 КиБ: оба режима, 8192/8197 байт, длительность ≥2 с, `downloaded=8192`, `client_writes=1`, отметки `first_dn`/`last_dn` есть, `media_*`=0 | пауза 3 с между двумя ответами: `first_dn` не сбрасывается, 192 payload / 202 wire байта, `client_writes=2`, `media_*`=0 |
+| `relay_edge_mtv4_session` | реальные 120 мс простоя + drain: `session idle timeout`, общие байты 0, `media_*`=0 | остановленный получатель: upload 64 КиБ — таймаут 30 с с частично принятыми байтами и `edge_mtv4_upload_timeout`; download 32 КиБ — таймаут 30 с с частично принятыми байтами и `me_download_write_timeout`; `media_*`=0 | download 64 КиБ при медленном клиенте: все 65540 байт доставлены за ~7.5 с виртуального времени, `media_*`=0 | пауза источника 3 с: download — 2 payload-кадра (200 wire байт) без потерь; upload — 2 кадра (202/200 байт) и `Eof`; `media_*`=0 |
+| `relay_egress_mtv4_me` | реальные 150 мс простоя: `session idle timeout`, общие байты 0, `media_*`=0 | остановленный Edge: 16 КиБ ответ блокируется на 30 с, `egress_mtv4_edge_write_timeout`, частично принятые байты, `media_*`=0 | Edge читает 4096 Б медленно (≥2 с): ответ 4101 Б доставлен полностью, `media_*`=0 | пауза Edge 3 с между кадрами: оба ответа (138 Б) получены ровно один раз, `media_*`=0 |
+
+Дополнительно проверено, что медленная запись не учитывается одновременно как пауза чтения (`slow_writes=1` при `read_gaps=0`), пауза чтения не считается медленной записью (`read_gaps=1` при `slow_writes=0`), а частично принятые байты (`delivered − completed`) не смешиваются с завершёнными кадрами.
+
+### `deploy/setup.py` и `docs/media-check.md`
+- Каждая рекомендация `doctor` и `doctor --compare` теперь содержит «Основание» и «Следующий замер». При блокировке/ошибке записи предложен повтор с другой клиентской сети (для Egress дополнительно другой канал до Edge); при паузах чтения — сопоставление DC 1–5 и маршрута; при нескольких клиентах/сессиях выводится признак агрегата (`aggregate`/`active_sessions`/завершённые сессии).
+- Для ME-режимов отчёт явно указывает отсутствие детальных `media_*` («данных нет»), не подменяя их выводом «передачи не видно»; общие `downstream_tx_bytes`/`upstream_rx_bytes` остаются доступны. В `doctor_report` добавлено санитизированное поле `me {enabled, mode}`, в текстовый вывод — строка об отсутствии детальных счётчиков в ME.
+- `docs/media-check.md` дополнен таблицей сценариев «основание → следующий замер», различением `media_delivered_bytes`/`media_completed_*`, агрегатом и отсутствием данных ME; существующие пороги 2 с и 64 КиБ не менялись.
+
+### `doctor --compare` и старые/неполные отчёты
+- Скорости и частоты считаются по фактическому `media.elapsed_ms` каждого замера; разные длительности (например, 20 с → 40 с) дают корректные Б/с и события/мин с фактическими `counts`.
+- `load_measurement` принимает старый JSON без `media_completed_frames`/`media_completed_bytes`, без `me` и без `aggregate`: общие и прежние медиа-поля сравниваются, отсутствие полей завершённых кадров отмечается в `limitations` (`completed_fields_missing`) и рекомендации; приватные строки/ключи не переносятся (`me.mode` только из белого списка).
+- Нулевой трафик/нулевой медиа-трафик, `quiet_tail_ms`, отсутствие детальных полей и ME-режим дают `comparable=false` и `limitations`; в таких случаях победитель не выбирается и фразы «Скорость медиа снизилась/выросла» не выводятся.
+- Отчёты с `media.error` (`counter_reset`, `stale_stats`, `process_restarted`, `missing_stats`) отклоняются как `invalid_measurement` (код 1), как и разные роли; `media_interval` по-прежнему различает `process_restarted`, `stale_stats`, `counter_reset` для живого замера.
+- Синтетические проверки DC/HTTPS после замера сопровождаются оговоркой в рекомендациях и `basis`, что они не устанавливают причину предыдущей паузы.
+
+### Проверки
+- `cargo fmt --all -- --check`: ok.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: 0 предупреждений.
+- `cargo test --workspace --locked`: 205 passed, 0 failed, 4 ignored (main 153/155 + chaos 5 + egress 1 + guard 4 + harness 11 + me-pool 12/13 + proto 19/20).
+- Новые Rust-тесты: `upload_*` (4), `download_*` (4), `counted_copy_*` (4), `me_write_client_encrypted_*` (3), `edge_mtv4_*` (6), `egress_mtv4_me_*` (4), обновлённый `media_progress_tests`.
+- `cd deploy && python3 -m unittest test_doctor.py`: 23 OK (включая новые тесты фиксированных JSON: рекомендации, ME-отсутствие, агрегат, разные длительности, нулевой трафик, `quiet_tail`, старый JSON, `counter_reset`/`stale_stats`, санитизация, `doctor_report`).
+- `python3 -m unittest discover -s deploy -p 'test_*.py'`: 88 тестов, 9 ошибок — все из-за отсутствия `docker` в локальном окружении (как и до PR 2).
+- `python3 scripts/check_repo_hygiene.py`: 0 нарушений; `python3 -m unittest discover -s scripts -p 'test_ci_scope.py'`: 2 OK; `git diff --check`: ok.
+
+### Ограничения и откат
+- Подтверждение локальное: `duplex`, loopback TCP, mock-ME и виртуальное время; реальный клиент Telegram, Docker и сеть не запускались. Принятие байта локальным сокетом не доказывает просмотр на устройстве.
+- На путях ME/MTV4 детальные `media_*` отсутствуют по дизайну; отчёт показывает это явно. Четыре состояния на этих путях различимы по общим счётчикам/ошибкам и проверены тестами, но не по `media_read_gap_ms`/`media_slow_write_ms`.
+- Пороги 2 с и 64 КиБ не изменялись; для их пересмотра нужен отдельный замер на стенде (`docs/media-check.md`).
+- Откат: изменения PR 2 независимы от новых необязательных полей отчёта. Старый `deploy/setup.py` игнорирует `media_completed_*`, `media.aggregate` и `me` в JSON (белый список полей), а новый код читает старый JSON без этих полей; откат Rust и Python можно выполнить одним revert PR 2 без миграции данных/конфигурации.
+
+
+## 2026-12-19 · PR 3: одинаковый класс таймаута ACK на новом и прогретом WebSocket
+
+Метод: локальный Rust workspace (`rustc`/`cargo` 1.100.0), локальный mock WS-egress на loopback (`WsStream` + HTTP Upgrade), реальное локальное время для коротких дедлайнов; сеть, Docker и реальный Telegram не использовались. База: свежий `main` после PR 2 (`a3b11fd`), ветка `fix/ws-ack-timeout-classification`.
+
+### Воспроизведение до исправления
+- `inv10_f23_ws_ack_timeout_after_preface_is_dc_level_for_empty_and_filled_pool`: FAILED на заполненном WS-пуле: `filled=true: ACK timeout after preface must be DcAckTimeout, got Node`. В `connect.rs::dial_egress_candidate` прогретая ветка выставляла `preface_written` и `upstream_tx_bytes` только после успешного `read_exact` ACK; при таймауте после успешного `write_all` флаг оставался `false`, ошибка становилась `EgressAttemptErr::Node` (`egress_connect_timeout`). Для пустого пула свежая ветка уже давала `DcAckTimeout`.
+- `inv10_f23_ws_warm_ack_timeouts_escalate_on_two_distinct_dcs`: FAILED на первом же DC: `DC 2: expected DcAckTimeout`. Из-за класса `Node` первый же таймаут прогретого сокета переводил весь узел в cooldown вместо DC-уровневого окна и эскалации после двух разных DC.
+- `inv10_f23_ws_stale_warm_socket_resets_stage_and_keeps_single_budget`: FAILED: `left: 0, right: 88` — успешная отправка preface в прогретый сокет не учитывалась в `upstream_tx_bytes` до получения ACK, хотя байты уже были записаны в сокет.
+- `inv10_f23_ws_stale_warm_retry_does_not_duplicate_client_data`: FAILED: `left: 88, right: 176` — тот же пропуск счётчика отправки на устаревшем прогретом сокете перед повторным подключением.
+- Существовавшие `inv10_f23_ack_timeout_after_preface_is_dc_level_while_connect_timeout_is_node_level`, `inv10_f23_hung_egress_ack_timeout_escalation_and_isolated_dc_isolation` и `ws_egress_e2e_path_guard_warm_pool_stale_retry_and_failover` проходили до и после исправления, но не покрывали таймаут ACK на прогретом WS-сокете.
+
+### Изменения
+- В `connect.rs::dial_egress_candidate` прогретая WS-ветка теперь сразу после успешного `write_all(&preface)` отмечает `preface_written=true` и увеличивает `upstream_tx_bytes` — до чтения ACK, как и свежая ветка. `upstream_rx_bytes` по-прежнему учитывается только после фактически прочитанного байта ACK.
+- При ошибке устаревшего прогретого сокета перед переходом к свежему подключению сбрасывается `preface_written=false`; это не позволяет ошибке/зависанию нового соединения до записи preface унаследовать класс `DcAckTimeout`. Внешний `timeout(per_try, ...)` остался один на обе попытки, таймер не перезапускается.
+- `egress_health.rs`, пороги эскалации (2 разных DC / 3 подряд за 10 с без успеха), `cooldown`, hedge и число попыток не менялись. После фиксации маршрута клиентские данные не повторяются: повторяется только handshake-preface при переходе со старого сокета.
+- Добавлен только `#[cfg(test)]` helper `WsWarmPool::push_warm_for_test` в `ws_egress.rs` для детерминированного заполнения пула в тестах.
+
+### Новые тесты (F-23/F-33, INV-03/05; `dial_egress_candidate` / `egress_health.rs`)
+- `inv10_f23_ws_ack_timeout_after_preface_is_dc_level_for_empty_and_filled_pool`: один WS-узел, DC 2 принимает preface и задерживает ACK дольше дедлайна, DC 4 отвечает `ACK_OK`; проверены пустой и заполненный (2 прогретых сокета) пул. Оба дают `EgressAttemptErr::DcAckTimeout`, `upstream_tx_bytes=88`, `upstream_rx_bytes=0`, cooldown только `(узел 0, DC 2)`, `node_down` не сигналится, в окне эскалации 1 запись; затем DC 4 успешно подключается через тот же узел и получает ACK.
+- `inv10_f23_ws_warm_ack_timeouts_escalate_on_two_distinct_dcs`: два разных DC на прогретых сокетах дают `DcAckTimeout`; после второго срабатывает действующая эскалация `failures=1`, узел в cooldown, `node_down` сигналится.
+- `inv10_f23_ws_stale_warm_socket_resets_stage_and_keeps_single_budget`: устаревший сокет пишет preface, через 250 мс закрывается, новое WS-подключение зависает до ответа на Upgrade при `per_try=500 мс`; итог — `Node` (отказ до записи нового preface), общий бюджет ~500 мс, а не 750 мс, `upstream_tx_bytes=88`, `upstream_rx_bytes=0`, узел в cooldown и `node_down`.
+- `inv10_f23_ws_stale_warm_then_fresh_ack_hang_is_dc_ack_timeout`: после устаревшего сокета новый пишет preface и зависает на ACK — класс `DcAckTimeout`, `upstream_tx_bytes=176` (оба успешных `write_all`), `upstream_rx_bytes=0`, 2 preface, только DC-уровневый cooldown.
+- `inv10_f23_ws_ack_errors_and_mtv4_rejection_match_warm_and_fresh`: для прогретого и свежего сокета — отрицательный ACK (`EGRESS_ACK_ERR`) даёт `Dc` и cooldown только DC; неверный байт `0x7f` — `Node` и cooldown узла; отказ MTV4 (`ACK_ERR`) — `Mtv4Unsupported`, только `mtv4_cooldown`, `EgressHealth` не меняется; закрытие до ответа на Upgrade — `Node`, `upstream_tx_bytes=0`, `upstream_rx_bytes=0`.
+- `inv10_f23_ws_stale_warm_retry_does_not_duplicate_client_data`: после устаревшего сокета свежее соединение получает ACK, клиентский payload записывается один раз и фиксируется mock-сервером ровно один раз; повторяется только preface.
+
+### Проверки
+- `cargo fmt --all -- --check`: ok; `cargo clippy --workspace --all-targets --locked -- -D warnings`: 0 предупреждений; `git diff --check`: ok.
+- `cargo test --workspace --locked`: 211 passed, 0 failed, 4 ignored (main 159/161 + chaos 5 + egress 1 + guard 4 + harness 11 + me-pool 12/13 + proto 19/20).
+- Целевые приёмочные тесты: все три (`inv10_f23_ack_timeout_after_preface_is_dc_level_while_connect_timeout_is_node_level`, `inv10_f23_hung_egress_ack_timeout_escalation_and_isolated_dc_isolation`, `ws_egress_e2e_path_guard_warm_pool_stale_retry_and_failover`) и все 6 новых `inv10_f23_ws_*` — passed.
+- `python3 scripts/check_repo_hygiene.py`: 0 нарушений; `python3 -m unittest discover -s scripts -p 'test_ci_scope.py'`: 2 OK.
+
+### Ограничения и откат
+- Проверка локальная (loopback WS mock); реальный TLS/WSS, внешняя сеть, Docker и реальный Telegram не запускались. Изменение общее для `ws://` и `wss://` (обе проходят через `dial_ws_endpoint`/`WsStream`), но TLS-путь отдельно на стенде не измерялся.
+- Масштаб влияния на живом трафике неизвестен; прототип не меняет таймауты, hedge, cooldown и правила эскалации.
+- Откат: один revert PR 3; изменения только в выборе класса ошибки/счётчиках прогретого handshake и тестах, конфигурация и протокол не меняются.
+
+
+## 2026-12-19 · PR 4а: медленный диск и достоверность runtime-stats
+
+Метод: локальный Rust workspace (`rustc`/`cargo` 1.100.0), тестовый Tokio runtime с одним рабочим потоком (`current_thread`), подменяемый `RuntimeStatsIo` с задержкой/ошибкой, реальный temp-каталог; для замера до исправления — отдельное временное дерево на базе `81645f1` с синхронной задержкой 2 с и тем же тестом латентности. Реальный Docker/сеть не использовались; процесс завершения проверялся локальным бинарником с FIFO вместо файла статистики.
+
+### Замер до и после (один рабочий поток)
+| Режим | Запись статистики | Задержка таймера (сон 50 мс) | Задержка локальной передачи 32 КиБ |
+|---|---:|---:|---:|
+| До PR, обычная запись | 0.2 мс | 51.4 мс | 0.3 мс (от планирования) |
+| До PR, синхронная запись 2 с | 2000.3 мс | 2000.5 мс | 2000.5 мс (от планирования) |
+| После PR, обычная запись | — (в `spawn_blocking`) | 51.4 мс | 0.1 мс |
+| После PR, задержка диска 2 с | 2000 мс в blocking-потоке | 51.2 мс | 0.1 мс |
+
+- Ограничение замера: короткие реальные интервалы на локальном loopback/duplex; это подтверждает устранение блокировки Tokio-worker синхронным диском, а не поведение конкретного физического диска.
+- Ограниченная остановка: при выключении во время блокирующей записи задача writer завершилась через `500.7 мс`, сама blocking-операция осталась выполняться; локальный процесс `mtevil` с FIFO на месте tmp-файла (запись никогда не завершается) после `SIGTERM` завершился с кодом 0 за `1014.9 мс` (500 мс ожидания writer + 500 мс `Runtime::shutdown_timeout`).
+
+### Изменения
+- `main.rs`: добавлен `RuntimeStatsIo` с продакшн-реализацией `RealRuntimeStatsIo` и `write_runtime_stats_atomic_with_io`; `write_runtime_stats_atomic` оставлен обёрткой. Исходы теперь различаются явно: `Published`, `MissingDirectory` и ошибка записи/сериализации.
+- `spawn_stats_writer` больше не пишет синхронно в рантайме: снапшот, сериализация и атомарная публикация (`tmp` + `rename`, очистка `tmp` при ошибке) выполняются в `spawn_blocking`; writer ждёт завершения операции и не запускает следующую параллельно (не более одной записи одновременно).
+- Накопленные тики пропускаются: следующий дедлайн считается как ближайшая граница периода строго после завершения записи (`next_stats_deadline`), без очереди снимков и без burst-догонки.
+- Блокировки сессий/`State` при работе с диском не удерживаются: снимок и сериализация завершаются до файловых операций; `io.publish` работает только с подготовленным буфером.
+- При остановке writer ждёт текущую/финальную запись не дольше `RUNTIME_STATS_SHUTDOWN_WAIT = 500 мс`, затем выходит; `main` заменён на явный `Runtime` с `shutdown_timeout(500 мс)`, чтобы уже запущенная blocking-операция не удерживала завершение процесса (отмена ожидания `JoinHandle` её не останавливает — blocking-поток продолжает работу и отсоединяется).
+- Ошибки и возраст последней успешной записи экспортируются независимо от файла через Prometheus/`Counters`: `mtevil_runtime_stats_writes_total{kind="published|missing_dir|write_failed"}`, `mtevil_runtime_stats_last_success_timestamp_seconds`, `mtevil_runtime_stats_last_success_age_seconds` (`-1`, если успешной записи ещё не было).
+- Журнал: `RuntimeStatsReporter` ограничивает сообщения об ошибках интервалом 60 с, считает подавленные повторы, пишет одно событие восстановления и не спамит при чередовании ошибка/восстановление внутри интервала.
+- `deploy/setup.py`: `doctor` распознаёт старый `runtime-stats.json` по `ts_unix_ms` старше `RUNTIME_STATS_STALE_AFTER_MS = 5000 мс` (порог writer 500 мс + запас на медленную запись), очищает `counters`, выставляет `stats_stale_ms` (и `media.error = "stale_stats"` для `--media`), возвращает код 1 и выдаёт рекомендацию с основанием/следующим замером. Старый JSON без `ts_unix_ms` не считается устаревшим по возрасту.
+
+### Тесты
+- `runtime_stats_slow_disk_does_not_stall_single_worker_timer_or_transfer` — сравнение обычной записи и задержки 2 с на `current_thread`, проверка границ задержки таймера/передачи и ограниченной остановки; выводит `PR4A_MEASURE`.
+- `runtime_stats_writer_reports_missing_dir_write_failure_and_recovers` — отсутствие каталога → `missing_dir`, сбой публикации → `write_failed` при сохранном читаемом старом JSON, затем восстановление каталога и свежий снимок; проверяются Prometheus-метрики и возраст.
+- `runtime_stats_error_logs_are_rate_limited_and_recovery_is_logged` — 5 ошибок за интервал дают 1 лог, повтор после 60 с с `suppressed=5`, восстановление и подавление flapping.
+- `runtime_stats_deadline_skips_accumulated_ticks_without_burst` — чистая проверка пропуска накопленных тиков.
+- `runtime_stats_writer_keeps_one_write_in_flight` — при периоде 10 мс и записи 80 мс максимум одновременно активных записей = 1.
+- `runtime_stats_atomic_replace_keeps_json_readable_for_concurrent_reader` — 300 замен при параллельном чтении: JSON всегда парсится, временный файл не остаётся.
+- `runtime_stats_writer_shutdown_is_bounded_while_blocking_write_continues` — writer завершается <1 с при заблокированной записи; blocking-операция продолжает работать до явного освобождения.
+- `metrics_endpoint_serves_prometheus_text_and_returns_404_on_other_paths` — дополнен проверкой новых метрик записи статистики и возраста.
+- `deploy/test_doctor.py`: 25 OK, включая `doctor` со старым `ts_unix_ms` (код 1, пустые counters, `stats_stale_ms`, `media.error=stale_stats` без ожидания `--media`) и свежий файл.
+
+### Проверки
+- `cargo fmt --all -- --check`: ok; `cargo clippy --workspace --all-targets --locked -- -D warnings`: 0 предупреждений; `git diff --check`: ok.
+- `cargo test --workspace --locked`: 218 passed, 0 failed, 4 ignored (main 166/168 + chaos 5 + egress 1 + guard 4 + harness 11 + me-pool 12/13 + proto 19/20).
+- `python3 -m unittest test_doctor.py`: 25 OK; `python3 -m unittest discover -s deploy -p 'test_*.py'`: 90 тестов, 9 ошибок — только отсутствие `docker` локально.
+- `python3 scripts/check_repo_hygiene.py`: 0 нарушений; `python3 -m unittest discover -s scripts -p 'test_ci_scope.py'`: 2 OK.
+- Локальный бинарник с FIFO на tmp-файле: завершение по `SIGTERM` за 1014.9 мс, код 0, событие `runtime_stats_shutdown_timeout`.
+
+### Ограничения и откат
+- Локальные замеры на `current_thread` и temp/FIFO; влияние на реальном медленном диске/VPS требует отдельного стенда. Порог устаревания 5 с выбран с запасом к периоду 500 мс и задержке 2 с; при другом периоде/диске его стоит пересмотреть по журналу/метрикам.
+- Изменения затрагивают `main.rs`, `telemetry.rs`, `serve` не менялся (метрики рендерятся в существующем `/metrics`), `deploy/setup.py` и тесты; протокол и таймауты relay/egress не менялись.
+- Откат: отдельный revert PR 4а. Новые поля/метрики необязательны; старый `runtime-stats.json` без `ts_unix_ms` читается doctor как раньше, новые Prometheus-метрики additive.
+
+
+## 2026-12-19 · PR 4б: согласованная перезагрузка пользователей и SNI
+
+Метод: локальный Rust workspace (`rustc`/`cargo` 1.100.0), временные каталоги, `spawn_blocking` для загрузки кандидата, конкурентные читатели; сеть и Docker не использовались. Решение и порядок публикации описаны в `docs/adr/006-runtime-config-snapshot.md`.
+
+### Изменения
+- `State` хранит один `RwLock<Arc<AccessSnapshot>>` c `generation`, `secrets` и `allowed_snis`. `serve.rs` в handshake один раз вызывает `current_access()` и использует секреты и SNI одного поколения (включая DD-ветку).
+- Hot-reload собирает кандидата целиком вне обработчика соединений через `spawn_blocking`: `users_file` (если настроен) и `allowed-sni.txt` проверяются до публикации; при любой ошибке не публикуется ничего, сохраняется прежний снимок.
+- `users.json`: отсутствующий необязательный файл при наличии `secret_file` даёт только default-секрет; явно пустой валидный `{}` публикует пустой список (отзыв всех, без возврата старых значений); исчезнувший единственный users-файл даёт ошибку загрузки и не воскрешает удалённых пользователей.
+- `allowed-sni.txt`: отсутствие файла — основной SNI; явно пустой файл — основной SNI; ошибка чтения (включая каталог/запрет чтения) и ошибка разбора не сокращают список до основного SNI, а отклоняют весь кандидат. Дубликаты/регистр нормализуются.
+- Публикация одной записью увеличивает `generation`; события `users_reloaded`/`allowed_sni_reloaded` содержат поколение. Ошибки пишутся событием `users_reload_failed` с безопасным кодом (`users_file_invalid_json`, `users_file_invalid_secret`, `allowed_sni_invalid`, `allowed_sni_unreadable`, и т. п.) и текущим `generation` без ключей, имён пользователей и содержимого файлов.
+- Уже аутентифицированные сессии продолжают работать; новые handshake после публикации используют новое поколение. Файлы пользователей/SNI при откате программы не переписываются.
+
+### Тесты
+- `allowed_snis_missing_read_error_parse_error_and_empty_are_distinct` (`config.rs`): missing/empty/valid/parse-error/read-error/permission.
+- `optional_missing_users_file_does_not_resurrect_deleted_users`: missing optional users file, `{}` revocation, удаление единственного файла как ошибка без fallback.
+- `reload_publishes_atomic_generation_and_rejects_bad_allowed_sni`: смена пользователей + битый/нечитаемый allowed-sni не публикует половину; исправление публикует оба изменения под одним `generation`; старый Arc-снимок сохраняет старую пару; `{}` отзывает всех; отсутствие allowed-sni даёт основной SNI.
+- `access_snapshot_readers_never_see_mixed_generation`: 4 конкурентных читателя и 200 переключений кандидатов не видят смеси «пользователи одного поколения + SNI другого».
+- `users_hot_reload_add_and_delete_during_active_download` — без изменений проходит (активная загрузка переживает удаление последнего пользователя, новый handshake уходит в cover).
+
+### Проверки
+- `cargo fmt --all -- --check`: ok; `cargo clippy --workspace --all-targets --locked -- -D warnings`: 0 предупреждений; `git diff --check`: ok.
+- `cargo test --workspace --locked`: 222 passed, 0 failed, 4 ignored (main 170/172 + chaos 5 + egress 1 + guard 4 + harness 11 + me-pool 12/13 + proto 19/20).
+
+### Ограничения и откат
+- Проверки локальные; реальный Docker/init-сервис и VPS не запускались.
+- Откат: отдельный revert PR 4б; формат файлов и CLI не меняются, ADR-006 фиксирует поведение; откат не восстанавливает отозванных пользователей (живые файлы остаются актуальными).
+
+
+## 2026-12-19 · PR 5: дескрипторы и вспомогательные задачи
+
+Метод: локальный Rust workspace, loopback-тесты; RLIMIT-стенд в отдельном дочернем процессе и Docker не запускались (ограничение ниже).
+
+### Изменения
+- `serve.rs::spawn_metrics_server`: отдельный `Semaphore` на `METRICS_MAX_INFLIGHT_HANDLERS = 8` обработчиков (разрешение берётся до `spawn`, освобождается RAII на всех выходах), `JoinSet` с `try_join_next()` для сбора завершённых задач, при остановке `abort_all()` + дожидание. Таймауты чтения/записи 2 с сохранены. Запросы метрик не занимают лимит рабочих сессий `serve`.
+- `configured_fd_reserve(&Config)` учитывает одновременно возможные ресурсы: базовые FD (stdio/слушатели/файлы), `EXTRA_DIALS=32`, прогретый WS-пул (`ws_nodes * (ws_pool_size + 1)`), ME-пул (`pool_size * 5`) и обработчики метрик (`8+1`); резерв не опускается ниже прежних 128 FD. `compute_effective_max_connections_with_reserve` сохраняет формулу `min(config, (nofile - reserve) / 2)` и порог 16; main использует расчёт по конфигу. Для обычного конфига резерв остаётся 128 (ёмкость не меняется без подтверждённого дефицита).
+- Добавлены тесты границ: малый лимит/порог 16/большой лимит и рост резерва при большом WS-пуле + ME + метриках; отдельный тест заполнения всех 8 слотов метрик медленными клиентами, закрытия 9-го запроса и восстановления после освобождения.
+
+### Проверки
+- `cargo fmt --all -- --check`: ok; `cargo clippy --workspace --all-targets --locked -- -D warnings`: 0 предупреждений.
+- `cargo test --workspace --locked`: 223 passed, 0 failed, 4 ignored (main 171/173 + chaos 5 + egress 1 + guard 4 + harness 11 + me-pool 12/13 + proto 19/20).
+- `git diff --check`: ok.
+
+### Ограничения и откат
+- Не выполнен отдельный дочерний процесс с пониженным `RLIMIT_NOFILE`, одновременно с медленными запросами метрик и загрузкой через прокси, и не снят пик FD по ролям на изолированном стенде; формула резерва проверена unit-тестами и должна быть подтверждена стендом перед изменением порогов. ME-оценка `pool_size * 5` — консервативная верхняя граница по числу DC.
+- Откат: отдельный revert PR 5; метрики и формат отчётов не меняются, порог 16 и базовый резерв 128 сохранены.
+
+
+## 2026-12-20 · PR 6: локальные измерения гипотез производительности
+
+Метод: локальный `current_thread`/однопоточный Rust-замер в `pr6_local_micro_measurements_replay_snapshot_and_adaptive_sort`; реальный стенд, Docker, сеть и нагрузка не использовались. По правилу «оптимизировать только измеренное» код не усложнялся, пока эффект не подтверждён на стенде.
+
+| Гипотеза | Локальный результат | Вывод |
+|---|---|---|
+| `ReplayCache::dirty_snapshot` задерживает handshake | 65536 записей: снимок под lock ≈ 6.9 мс; периодическая запись уже вынесена в `spawn_blocking`, но snapshot копируется под `state.replay.lock()` | Требует стендового замера задержки handshake при 5-секундном flush и реальной заполненности; локально в одиночном прогоне без разброса оптимизация не вводилась |
+| `adaptive_per_try` сортирует под lock | 32 сэмпла: 10000 вызовов ≈ 4.19 мс, ≈ 0.42 мкс/вызов | В пределах шума/микросекунды; усложнение (сортировка на копии) не требуется |
+| Байтовый бюджет очередей ME | Не измерялся локально; текущая очередь ограничена 64 сообщениями на сессию и сбрасывает медленного клиента, но размер сообщения переменный | Нужен стенд с медленным и быстрым клиентом и замером RSS/отказов; код не менялся |
+
+Проверки: новый измерительный тест проходит; `cargo fmt --check`/clippy/workspace-тесты будут подтверждены в CI. Ограничение: один локальный прогон, без p50/p95/p99 и без реального ME-стенда; PR 7 (разделение модулей) в этот PR не входит.
+## 2026-12-19 · Оптимизация GitHub Actions CI (`perf/ci-optimization`)
+
+Метод: локальные Python-тесты и три реальных запуска GitHub Actions (полный CI, сокращённый data-plane PR, docs-only PR). Docker-сборки и deploy-тесты выполнялись на `ubuntu-latest` в GitHub Actions; в локальном окружении Docker отсутствует.
+
+### Исходные показатели (CI #50521495001)
+- Общее время: 8m40s по журналу (created→updated 8m51s); Rust/Clippy/Tests ~56s; Docker build ~83s; deploy suite ~390s (79 тестов последовательно).
+- Крупнейшие deploy-тесты: v0.4.0 update matrix 131.5s, v0.4.1 update matrix 64.2s, WebProxy/tproxy 54.6s, token rotation Edge/Egress 48.3s, two-image rollback 31.3s, WSS/shared-443 29.5s.
+- Runner-minutes по job'ам (округление вверх): scope 1 + check 1 + Docker Build & Deploy 9 + CI result 1 = **12**.
+
+### Изменения и результаты
+- `scripts/ci_scope.py`: категории путей и наборы проверок (docs → hygiene; data-plane/tests → rust+docker+deploy smoke; proto/me-pool/egress → rust+docker+deploy smoke+fuzz; guard → rust+docker+deploy smoke; deploy/ и Dockerfile → docker+полный deploy suite; Cargo.toml/Cargo.lock, workflow, release-файлы и неизвестные пути → полный CI); объединение нескольких категорий; тесты в `scripts/test_ci_scope.py` проверяют правила и распределение всех 79 deploy-тестов по группам без потерь и дублей.
+- `deploy/run_tests.py`: режимы `--suite unit|smoke|integration|upgrade|full` и `--jobs N`; без аргументов — прежний `full`. Группы: unit 70, smoke 4 (старт контейнера, Direct, Edge/Egress + probe-telegram, проверка конфигурации/cover, корректная остановка), integration 2 (WebProxy/tproxy, WSS/shared-443), upgrade 3 (v0.4.0→HEAD, v0.4.1→HEAD, two-image rollback). Параллельные workers получают disjoint-диапазоны портов и уникальные compose-проекты/образы/тома.
+- `ci.yml`: Docker-образ собирается один раз; при smoke-only scope выполняется inline в Docker job, при полном deploy — параллельная matrix `smoke`/`integration`/`upgrade` с передачей образа через artifact; unit выполняется в scope job. `CI result` строго проверяет выбранные job'ы и matrix. Добавлены `workflow_call`, `workflow_dispatch`, ночной `schedule`; Docker GHA cache пишется на main/scheduled/manual запусках и читается в PR.
+- `release.yml`: перед публикацией добавлен обязательный `preflight` с вызовом полного `ci.yml`; при ошибке CI job публикации блокируется.
+- `Dockerfile`: отдельный слой сторонних Rust-зависимостей по манифестам и dummy-исходникам; изменения исходников пересобирают только workspace-крейты и бинарник; `--locked`, digest'ы и версия Rust сохранены.
+
+### Замеры после
+
+| Сценарий | Время | Runner-minutes | Результат |
+|---|---:|---:|---|
+| Полный CI (PR #14, critical files, все jobs) | 3m55s (235s) | 16 | success |
+| Полный CI (повтор с concurrent probe, худший случай) | 3m46s (227s) | 18 | success |
+| Обычный Rust/data-plane PR (временный PR, smoke inline) | 2m34s (154s) | 6 | success |
+| Docs-only PR (временный PR) | 23s | 2 | success |
+
+- Декомпозиция полного CI: Docker build step 6s при прогретом GHA cache (холодный data-plane build step 52s), smoke 46-58s, integration 60-65s, upgrade 136-144s, fuzz 145-153s при 6 параллельных workers (11 целей, 60s каждая), security 182-198s, Rust/Clippy 49-57s, unit 10-11s.
+- Цели достигнуты: обычный Rust PR ≤3 мин (2m34s), docs ≤30s (23s), полный CI ≤5 мин (3m46-3m55s). Увеличение runner-minutes в полном CI относительно #50521495001 связано с тем, что baseline PR #13 не запускал security/fuzz (они skipped); после включения полного набора jobs и параллелизации matrix суммарная billed-оценка 16-18 минут.
+- Временные PR для проверки scope (#15 docs, #16/#17 data-plane) закрыты без merge, ветки удалены; merge/release PR #14 не выполнялись.
+
+### Ограничения
+- GitHub-hosted runner timings включают очередь и вариативность; при одновременном запуске двух workflow полный CI занял 3m46s против 3m55s в одиночном прогретом прогоне.
+- Первый холодный Docker build после смены Dockerfile/исходников дольше (data-plane probe: build step 52s); ускорение слоя зависимостей зависит от доступности GHA cache на основной ветке.
+- Кэш Docker на PR только читается; запись выполняется на main/schedule/dispatch, поэтому первый PR после смены Dockerfile может быть холодным.
+- `workflow_dispatch`, `schedule` и `workflow_call` проверены статически/юнит-тестами scope; отдельный tag-release запуск не выполнялся (release запрещён условиями задачи).
+
+### Обновление после PR #18–23 (rebase на main `e68081f`)
+- Ветка `perf/ci-optimization` перебазирована на свежий `main`; конфликт в `docs/evidence-log.md` разрешён сохранением обеих историй (PR 2–6 и записей CI-оптимизации).
+- Проверена совместимость scope: новые изменения/тесты в `crates/data-plane/**`, `crates/me-pool/**`, `deploy/setup.py`, `deploy/test_doctor.py` попадают в `rust+docker+deploy_smoke` или полный deploy как положено; `docs/adr/006-*.md` — docs-only группа. `test_ci_scope.py`: 9 OK; `deploy/run_tests.py --suite unit`: 81 passed (все 90 deploy-тестов распределены: 4 smoke, 2 integration, 3 upgrade, 81 unit).
+
+### Повторные замеры CI после rebase (2026-12-20)
+- Полный CI PR #14 (run 50603168569): `08:41:23 → 08:45:43` = **4m20s (260s)**, success. Jobs: scope 11s, Rust/Clippy/Tests 48s, Docker build 64s, security 173s, fuzz 173s, deploy smoke 58s, integration 56s, upgrade 141s, CI result 4s.
+- Сокращённый data-plane PR (временный PR #24, run 50603183650): `08:41:33 → 08:43:58` = **2m25s (145s)**, success; fuzz/security/deploy matrix skipped, smoke inline в Docker job (Docker job 116s).
+- Docs-only PR (временный PR #25, run 50603183972): `08:41:33 → 08:42:01` = **28s**, success; выполнялись только scope и CI result.
+- Временные PR #24/#25 закрыты без merge, ветки удалены. Цели достигнуты: данные/обычный Rust ≤3 мин, docs ≤30 с, полный CI ≤5 мин. PR #14 оставлен открытым для независимого ревью (merge не выполнялся).
+
+
+## 2026-12-20 · Stage 4 / PR 7 (шаг 2): вынос фоновых задач в background.rs
+
+- Новый `crates/data-plane/src/background.rs` содержит `spawn_users_reloader`, `spawn_stats_writer`, `spawn_stats_writer_with_io`, типы/константы runtime-stats (`RuntimeStatsIo`, `RuntimeStatsOutcome`, `RuntimeStatsLogEvent`, `RuntimeStatsReporter`, `write_runtime_stats_atomic*`, `next_stats_deadline`, пути/периоды) с явными импортами crate-зависимостей вместо `use super::*`.
+- `main.rs` использует явный `use background::{...}`; `tests.rs` импортирует используемые типы/функции из `crate::background` явно. Поведение reload (атомарный `AccessSnapshot`, `spawn_blocking`, `MissedTickBehavior::Skip`) и записи runtime-stats (один writer, пропуск тиков, ограниченная остановка, атомарная замена) не менялось.
+- Проверки: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (data-plane 172 passed/2 ignored + chaos 5 + egress 1 + guard 4 + harness 11 + me-pool 12/1 + proto 19/1), `git diff --check`. Протокол, CLI, конфигурация, таймауты и формат отчётов не менялись.
+
+
+## 2026-12-20 · Stage 4 / PR 7 (шаг 3): модуль access для снимка доступа
+
+- Новый `crates/data-plane/src/access.rs` содержит `AccessSnapshot`, `AccessCandidate`, `AccessStore`, `access_lock`, загрузку кандидата, коды ошибок reload, сравнение секретов и атомарную публикацию с generation и событиями `users_reloaded`/`allowed_sni_reloaded`/`users_reload_failed` (ADR-006).
+- `State.access` теперь `access::AccessStore`; методы `State` (`current_access`, `load_access_candidate`, `access_error_code`, `publish_access_candidate`, `record_reload_failure`, `reload_secrets`) остались тонкими делегатами с прежними сигнатурами, поэтому `serve.rs`, `background.rs` и тесты не меняли контракт. В `tests.rs` обновлена единственная прямая запись `sm.access` на `AccessStore::from_snapshot`.
+- Проверки: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (data-plane 172 passed/2 ignored + остальные крейты ok), `git diff --check`. Протокол, CLI, конфигурация, таймауты и JSON-форматы не менялись.
+
+
+## 2026-12-20 · Stage 4 / PR 7 (шаг 4): явные импорты в alerts/egress_health/cover
+
+- Убран `use super::*` в `alerts.rs`, `egress_health.rs`, `cover.rs`; зависимости перечислены явно (`crate::...`, `std::...`, `tokio::...`, `serde_json::json`, `mtevil_egress::compute_egress_cooldown`). В `cover.rs` тестовые `inactive_drain_rx`/`TcpListener` импортируются только под `cfg(test)`/в тестовом модуле.
+- В `main.rs` удалён ставший неиспользуемым root-импорт `compute_egress_cooldown`; `tests.rs` импортирует его явно. В `egress_health.rs` и `cover.rs` сохранён тип `tokio::time::Instant`, как было через `use super::*` (важно для paused-time тестов и сигнатур).
+- Проверки: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (data-plane 172 passed/2 ignored + остальные крейты ok), `git diff --check`. Поведение, протокол, CLI и таймауты не менялись.
+
+
+## 2026-12-20 · Stage 4 / PR 7 (шаг 7): явные импорты в relay/serve/connect/egress_server/ws_egress/me
+
+- Убран `use super::*` из оставшихся рабочих модулей: `relay.rs`, `serve.rs`, `connect.rs`, `egress_server.rs`, `ws_egress.rs`, `me.rs`. Зависимости от других модулей/крейтов перечислены явно (`crate::...`, `mtevil_*`, `tokio::...`, `std::...`); типы `Instant` сохранены как `tokio::time::Instant`, `Mutex` в `egress_server` — `tokio::sync::Mutex`, как было через glob.
+- Импорты, используемые только тестовыми модулями, помечены `#[cfg(test)]` (или перенесены в тестовый модуль), чтобы production-сборка оставалась без неиспользуемых импортов; из `main.rs` удалены дубли `sha2`, тестовые `bail`/`Decision`/`AesCtr` оставлены под `#[cfg(test)]`. `connect.rs` использует `#[cfg(test)] use crate::config;` для тестовых хелперов.
+- В этих шести рабочих модулях `use super::*` убран; в `alerts.rs`/`egress_health.rs`/`cover.rs` он убирается отдельным параллельным PR #31. Внутри тестовых модулей/файлов `use super::*` остаётся для доступа к фикстурам.
+- Проверки: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (data-plane 172 passed/2 ignored + остальные крейты ok), `git diff --check`. Протокол, CLI, конфигурация, таймауты и формат отчётов не менялись; `cover::tests::silent_first_address_leaves_time_for_backup` и остальные paused-time тесты прошли.
+
+
+## 2026-12-20 · Stage 4 / PR 7 (шаг 1): ADR-007 и карта зависимостей State
+
+- Добавлен `docs/adr/007-module-boundaries.md`: карта полей `State` по группам (доступ, покрытие, маршрутизация, лимиты, replay/счётчики, ME, телеметрия), зависимости `serve`/`relay`/`connect`/`me`/фоновых задач и план поэтапного механического разделения без изменения протокола/CLI/конфигурации/отчётов.
+- Зафиксировано решение по `deploy/setup.py`: оставить единым файлом, пока не будет воспроизводимой проверки состава релизных ассетов, `SHA256SUMS`, установки, обновления и отката на чистой системе; в релизе публикуется отдельный `setup.py` и self-update скачивает его целиком.
+- Проверки: `python3 scripts/check_repo_hygiene.py`, `git diff --check` (docs-only). Код, тесты, таймауты и протокол не менялись; следующие шаги — `background.rs`, `access.rs`, явные импорты и разнесение тестов отдельными PR.
+
+
+## 2026-12-20 · Stage 4 / PR 7 (шаг 5): разделение тестов и логики me.rs
+
+- `crates/data-plane/src/me.rs` сокращён с 4 676 до 1 262 строк: рабочая логика ME-рантайма/relay осталась в `me.rs`, тесты вынесены в подмодули:
+  - `crates/data-plane/src/me/tests.rs` (2 877 строк) — бывший встроенный `mod tests` (имя пути тестов `me::tests::*` сохранено);
+  - `crates/data-plane/src/me/me_fin_review_tests.rs` (516 строк) — `me_fin_review_tests` и тест `review_me_fin_progress` (его путь стал `me::me_fin_review_tests::review_me_fin_progress`; фильтров CI на старое имя не было).
+- В `me.rs` остались только `#[cfg(test)] mod tests;` и `#[cfg(test)] mod me_fin_review_tests;`. Код тестов не менялся (кроме форматирования), mock ME/HTTP и все проверки сохранены.
+- Проверки: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (data-plane 172 passed/2 ignored + chaos 5 + egress 1 + guard 4 + harness 11 + me-pool 12/1 + proto 19/1; `me::me_fin_review_tests::review_me_fin_progress` passed), `git diff --check`. Протокол/CLI/конфигурация/таймауты не менялись.
+
+
+## 2026-12-20 · Stage 4 / PR 7 (шаг 6): разнесение tests.rs по тематическим модулям
+
+- `crates/data-plane/src/tests.rs` (8 365 строк) оставлен корнем с общими локальными стендами (`fixture`, `secret`, `hello`, `fragmented`, `state`, `proxy`, `cover_mock`, `closed_port`, `read_record`, `flight`, `roundtrip`) и 13 тематическими подмодулями в `crates/data-plane/src/tests/`:
+  `handshake.rs`, `direct.rs`, `edge.rs`, `reload.rs`, `runtime_stats.rs`, `telemetry_alerts.rs`, `routing.rs`, `egress_health.rs`, `perf.rs`, `platform.rs`, `hedge_egress.rs`, `ws_ack.rs`, `fin_media.rs`.
+- Сверка набора тестов до/после: 125 тестов до и 125 после, пропавших/добавленных нет; пути тестов изменились на `tests::<topic>::<name>` (в CI и скриптах фильтров по старым именам нет). Общие тестовые хелперы `ShortWriter`/`ZeroAfterWriter`/`ResetAfterWriter`/`media_zero`/`prometheus_metric_value` доступны через `crate::tests` re-export, чтобы `me.rs`-тесты не меняли импорт.
+- Проверки: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (data-plane 172 passed/2 ignored + остальные крейты ok), `git diff --check`. Код тестов не менялся (кроме форматирования), ни один тест не отключён; протокол/CLI/конфигурация/таймауты не менялись.
+
+
+## 2026-12-20 · Stage 2: воспроизводимый локальный стенд и измерения PR 6
+
+Метод: локальный loopback-стенд с изолированным дочерним процессом сервера и mock DC/ME, без Docker, VPS, реальной сети и Telegram. Команда:
+
+```bash
+MTEVIL_BENCH_OUT_DIR=/tmp/opencode/mtevil-local-bench scripts/run_local_bench.sh
+```
+
+Скрипт собирает release-тестовый бинарник `mtevil-data-plane` и запускает два игнорируемых теста: `tests::bench::perf_bench_local_isolated` (сервер `serve()` в отдельном дочернем процессе, mock DC и клиенты — в родительском процессе, протокол `intermediate`, ответ 65 536 байт одним кадром, запрос 32 байта) и `me::tests::pr6_me_queue_memory_measurement` (ME runtime и mock ME в свежем дочернем процессе на каждый прогон, payload 4 / 16 / 64 КиБ, 65 кадров в очередь с лимитом 64). Для каждого сценария выполнялись прогрев и 3 независимых прогона; квантили — nearest-rank `ceil(n*p/100)-1`; CPU/RSS/FD и число живых задач Tokio снимались с процесса сервера, частота тиков CPU — `getconf CLK_TCK` (100 Гц). Старый одиночный микротест `pr6_local_micro_measurements_replay_snapshot_and_adaptive_sort` заменён этим набором (исторический результат PR 6 по `adaptive_per_try` сохранён выше; сортировка 0.42 мкс/вызов не менялась).
+
+### Подключения 10 / 100 / 500 / 1000 (3 прогона, всего 30 / 300 / 1500 / 3000 наблюдений)
+| n | samples | TCP connect p50/p95/p99, мс | Handshake ready p50/p95/p99, мс | TTFB p50/p95/p99, мс | total p50/p95/p99, мс | скорость клиента p50, МиБ/с | aggregate, МиБ/с |
+|---:|---:|---|---|---|---|---:|---:|
+| 10 | 30 | 0.09 / 0.16 / 0.16 | 0.40 / 0.65 / 0.66 | 0.31 / 0.50 / 0.51 | 0.41 / 0.61 / 0.63 | 144.19 | 572.27 |
+| 100 | 300 | 1.16 / 1.95 / 2.28 | 2.43 / 5.44 / 5.83 | 3.02 / 4.52 / 4.89 | 3.08 / 4.59 / 4.94 | 20.13 | 743.35 |
+| 500 | 1500 | 3.12 / 7.13 / 8.09 | 19.64 / 31.33 / 33.77 | 5.72 / 9.84 / 11.53 | 5.79 / 9.99 / 11.59 | 10.79 | 724.36 |
+| 1000 | 3000 | 5.99 / 14.24 / 17.13 | 26.77 / 63.02 / 70.37 | 16.59 / 29.33 / 34.72 | 16.64 / 29.43 / 34.80 | 3.75 | 731.71 |
+
+| n | runs | CPU avg, мс | RSS before min → peak, КиБ | RSS delta max, КиБ | peak FD | Tokio tasks peak | wall avg, мс |
+|---:|---:|---:|---|---:|---:|---:|---:|
+| 10 | 3 | 3.3 | 21932 → 23412 | 796 | 10 | 2* | 1.1 |
+| 100 | 3 | 33.3 | 31256 → 41368 | 5064 | 203 | 102 | 8.4 |
+| 500 | 3 | 156.7 | 72344 → 125012 | 27972 | 535 | 412 | 43.1 |
+| 1000 | 3 | 316.7 | 149404 → 216208 | 33640 | 1345 | 895 | 85.4 |
+
+- `*` Сэмплер задач в дочернем процессе опрашивает `num_alive_tasks()` раз в 1 мс; на n=10 пакет завершается быстрее интервала и пик задач не наблюдался (2 — фон). Для n≥100 пик виден.
+- После завершения всех сценариев: `idle_fds_before=10`, `idle_fds_after=10`, `tasks_baseline=2`, `tasks_after_shutdown=0`, `serve_shutdown_ms=0.055`, `child_exit_after_stop_ms=14.06`. Утечки FD/задач после остановки не наблюдалось.
+- RSS и peak FD включают накопление аллокатором памяти между сценариями: в таблице приведены минимум перед прогонами, пик и максимальная дельта; для n=1000 прирост RSS ≈33 МиБ на 1000 одновременных сессий (с учётом уже прогретого replay-кэша на 65 536 записей — базовая RSS пустого стенда ≈22 МиБ).
+
+### Медленный клиент (100 клиентов, 10 из них читают через 200 мс; 3 прогона)
+| Группа | samples | TCP connect p50/p95/p99, мс | Handshake ready p50/p95/p99, мс | TTFB p50/p95/p99, мс | total p50/p95/p99, мс | скорость p50, МиБ/с |
+|---|---:|---|---|---|---|---:|
+| быстрые (90×3) | 270 | 1.15 / 1.81 / 2.00 | 3.61 / 6.29 / 6.77 | 1.66 / 2.36 / 2.64 | 1.73 / 2.42 / 2.68 | 36.20 |
+| медленные (10×3) | 30 | 0.82 / 1.08 / 1.15 | 2.13 / 2.51 / 2.99 | 201.19 / 201.76 / 201.83 | 201.24 / 201.82 / 201.88 | 0.311 |
+
+Ресурсы сценария: CPU avg 33.3 мс, RSS delta max 8 КиБ (после предыдущих нагрузок базовая RSS 179 276 КиБ), peak FD 130, Tokio tasks peak 102, wall avg 203.6 мс. Быстрые клиенты не деградировали из-за 10 медленных; общий wall определяется задержкой медленных читателей.
+
+### Влияние снимка replay (100 клиентов, 65 536 записей, 3 прогона)
+| Сценарий | samples | Handshake ready p50/p95/p99, мс | TTFB p50/p95/p99, мс | total p50/p95/p99, мс | CPU avg, мс | aggregate, МиБ/с |
+|---|---:|---|---|---|---|---:|
+| baseline | 300 | 2.18 / 5.58 / 6.86 | 2.40 / 4.06 / 4.79 | 2.47 / 4.14 / 4.88 | 33.3 | 781.81 |
+| snapshot contention* | 300 | 3.23 / 7.01 / 7.95 | 1.79 / 3.52 / 4.55 | 1.85 / 3.60 / 4.59 | 30.0 | 687.45 |
+
+- `*` Искусственная частота снимка 2 мс вместо production-периода 5000 мс (усиление в 2500 раз): фоновая задача под `state.replay.lock()` вызывает `dirty_snapshot()` каждые ~2 мс. Замеры: удержание блокировки `snapshot_hold_us` p50/p95/p99 = 510.6 / 1017.5 / 1017.5 мкс (15 удержаний), ожидание блокировки `lock_wait_us` p50/p95/p99 = 0.2 / 3338.5 / 4929.0 мкс (24 наблюдения ждущей задачи).
+- При такой усиленной нагрузке p95 handshake вырос на ~1.4 мс, но TTFB/total не ухудшились (разница в пределах шума/порядка прогрева), а при реальном периоде 5 с эффект должен быть существенно меньше. Вывод: подтверждённого узкого места, требующего усложнения кода, нет; замер сохранён.
+
+### Память очереди ME (лимит 64 сообщения, 65 кадров, 3 прогона на размер)
+| payload, КиБ | samples | ΔRSS p50/p95/p99, КиБ | min/max, КиБ | raw ΔRSS по прогонам, КиБ | backpressure_drops |
+|---:|---:|---|---|---|---|
+| 4 | 3 | 580 / 644 / 644 | 448 / 644 | 644, 448, 580 | 1,1,1 |
+| 16 | 3 | 1788 / 2020 / 2020 | 1488 / 2020 | 2020, 1788, 1488 | 1,1,1 |
+| 64 | 3 | 7952 / 8084 / 8084 | 5204 / 8084 | 5204, 8084, 7952 | 1,1,1 |
+
+- Очередь ограничена 64 сообщениями, поэтому при 65-м ответе сессия сбрасывается (`backpressure_drops=1`, `active_sessions=0`), но RSS растёт с размером payload: при 64 КиБ на кадр измеренный прирост ≈5.2–8.1 МиБ на одну медленную сессию. Это подтверждает зависимость памяти от размера кадра при фиксированном лимите числа сообщений; кандидат на байтовый бюджет очереди ME рассматривается в Stage 3 с отдельным before/after замером.
+
+### Ограничения
+- Локальный loopback на одной машине; mock DC/ME и mock config HTTP не проверяют реальную сеть, Telegram, TLS/WSS и Docker. CPU/RSS/FD сервера изолированы дочерним процессом, но родительский процесс клиентов и mock DC разделяет ту же машину и влияет на планирование.
+- RSS очереди ME измерен в процессе, где рядом работают ME runtime, mock ME и тестовый harness; это измеренное влияние на процесс, а не точный размер аллокаций очереди. RSS прокси включает удержание памяти glibc между сценариями (поэтому приведены before/peak/delta).
+- Сэмплирование RSS/FD идёт раз в 2 мс, задач Tokio — раз в 1 мс; короткие пики могут быть пропущены (см. n=10). Для n=10 и 30 наблюдений p99 не следует переоценивать; для медленных клиентов n=30.
+- Длительные многосекундные/многоминутные загрузки и реальные устройства не измерялись; replay-контеншн синтетически усилен и не равен production-частоте сброса.
+
+## 2026-12-20 · Stage 3: байтовый бюджет очереди ME и разбор результатов стенда
+
+### Изменение
+- В `crates/me-pool/src/conn.rs` добавлен `SESSION_INBOUND_QUEUE_BYTES = 2 МиБ` на сессию (INV-03 backpressure) в дополнение к лимиту `SESSION_INBOUND_QUEUE_CAP = 64` сообщения. При постановке в очередь учитываются только payload-байты `MeInboundEvent::Payload`; `QuickAck` учитывается лимитом числа сообщений.
+- Учёт ведётся атомарным счётчиком в `SessionEntry` и в `MeSession`/`MeSessionReceiver`: байты возвращаются при `recv_event`/`recv_frame` (включая split-получатель), при отказе `try_send` возврат выполняется до удаления сессии, при закрытии/удалении сессии счётчик освобождается вместе с очередью. При превышении бюджета или заполнении очереди вызывается общий путь `drop_slow_session`: счётчик `backpressure_drops`, удаление сессии, `RPC_CLOSE_EXT` с учётом `dropped_close_ext`; быстрые сессии на том же ME-соединении не затрагиваются.
+- Добавлен тест `me_pool::tests::inv03_byte_budget_drops_slow_session_and_returns_after_delivery`: 64-КиБ кадры превышают 2 МиБ бюджет раньше 64-кадрового лимита, проверяется `backpressure_drops=1`, удаление сессии, `RPC_CLOSE_EXT`, работоспособность быстрой сессии, ровно 32 кадра на границе бюджета, возврат бюджета после чтения через `MeSessionReceiver` и приём следующего кадра.
+
+### До/после (ME queue memory, свежий дочерний процесс на прогон, 3 прогона + прогрев)
+| payload, КиБ | До: ΔRSS p50/p95/p99, КиБ | После: ΔRSS p50/p95/p99, КиБ | До raw, КиБ | После raw, КиБ |
+|---:|---|---|---|---|
+| 4 | 580 / 644 / 644 | 580 / 636 / 636 | 644, 448, 580 | 580, 576, 636 |
+| 16 | 1788 / 2020 / 2020 | 1972 / 2036 / 2036 | 2020, 1788, 1488 | 2036, 1500, 1972 |
+| 64 | 7952 / 8084 / 8084 | 3220 / 4760 / 4760 | 5204, 8084, 7952 | 4760, 3152, 3220 |
+
+- На 64-КиБ кадрах очередь теперь сбрасывает медленную сессию после 32 кадров вместо 64: медианный ΔRSS снизился с ≈7.95 до ≈3.22 МиБ (p95 8.08 → 4.76 МиБ), при этом `backpressure_drops=1`, `active_sessions=0` во всех прогонах. На 4 / 16 КиБ лимит сообщений (64) остаётся более строгим (64×16 КиБ = 1 МиБ < 2 МиБ), поэтому изменения в пределах разброса. Худший случай для максимального MTProto-кадра 1 МиБ ограничен 2 кадрами (≈2 МиБ) вместо 64 (≈64 МиБ).
+- Повторный прогон прокси-стенда после изменения: 10 / 100 / 500 / 1000 подключений — TTFB p50 0.34 / 2.24 / 7.91 / 12.62 мс, aggregate 632 / 735 / 739 / 732 МиБ/с; idle FD 10→10, tasks after shutdown 0. Регрессии в пределах межпрогонного разброса не видно.
+
+### Решения по остальным пунктам Stage 3 (без изменения кода)
+- **Mutex/RwLock**: replay-snapshot contention при 65 536 записях и искусственном периоде 2 мс даёт удержание lock p95 ≈1.02 мс и ожидание p95/p99 ≈3.34 / 4.93 мс, но end-to-end TTFB/total не ухудшаются (в пределах шума), а production-период сброса 5 с в 2500 раз реже. `adaptive_per_try` по историческому замеру PR 6 ≈0.42 мкс/вызов (32 сэмпла, 10 000 вызовов); усложнение не требуется.
+- **Копии буферов и аллокации на передачу**: отдельного доминирующего узкого места не выявлено; на 1000 подключений aggregate ≈732 МиБ/с, прирост RSS с учётом удержания аллокатора ≈33 МиБ на 1000 сессий. Профилирование аллокаций не проводилось; менять размеры буферов без before/after замера и риска для throughput не стали.
+- **Отмена/очистка ресурсов**: idle FD 10 до и после, `tasks_after_shutdown=0`, `serve_shutdown_ms=0.055`; утечки не наблюдалось, изменений нет.
+- **Backpressure/изоляция**: медленные 10 из 100 клиентов не ухудшают быстрых (TTFB быстрых p50/p95/p99 1.66 / 2.36 / 2.64 мс против 201.2 / 201.8 / 201.8 мс у медленных); после байтового бюджета быстрая сессия продолжает работать при сбросе медленной.
+- **Время остановки**: на idle-стенде serve shutdown 0.055 мс, процесс завершается за ~14 мс после stop; таймауты не менялись.
+- **Длительные загрузки**: новый стенд измеряет одиночный 64-КиБ ответ и 200-мс задержку чтения; многоминутные/многосессионные загрузки на реальном канале не измерялись. Для оптимизаций в этой области данных недостаточно, код не менялся.
+
+### Ограничения и откат
+- Локальный loopback/mock; 2 МиБ бюджет выбран с запасом на 2 максимальных кадра MTProto (1 МиБ), но на реальном ME-трафике распределение размеров кадров не измерялось. Для медленного клиента с частыми крупными кадрами сессия теперь может сбрасываться раньше по байтам; это осознанная плата за ограничение памяти, счётчики `backpressure_drops`/`dropped_close_ext` сохранены.
+- Откат: отдельный revert PR; константа и учёт байтов аддитивны, протокол и лимит числа сообщений 64 не менялись (при откате поведение возвращается к 64 сообщениям).
+
+### Повторное ревью CI: уточнение scope и защита от ложных пропусков
+- `scripts/ci_scope.py`: изменения `crates/data-plane/src/{config,main,access,background}.rs` (и одноимённых подкаталогов) теперь выбирают полный deploy-набор (`rust+docker+deploy_unit+deploy_smoke+deploy_integration+deploy_upgrade`), а не только smoke; изменения `deploy/**`, `Dockerfile`, `.dockerignore` — полный deploy; `Cargo.toml`/`Cargo.lock`, release-скрипты/workflow и неизвестные пути — полный CI; `docs/**` (включая `docs/releases/`) остаются docs-only.
+- `git diff --no-renames --name-only -z` сохраняет полное множество путей для удалённых/переименованных файлов; смешанные docs+code объединяют выбранные jobs.
+- `scripts/test_ci_scope.py`: 12 тестов — категории, чувствительные файлы запуска, удаление/переименование, смешанные изменения, fallback, распределение deploy-тестов.
+
+## 2026-12-20 · Повторное ревью: синхронизация PR #14/#26–34 (integration/review-fixes)
+
+- Интеграционная ветка `integration/review-fixes` создана от `origin/main` (`e68081f`) и последовательно объединила #14, #29, #30, #31, #34, #28, #32, #33, #26, #27. Все конфликты разрешены вручную; `ours`/`theirs` целиком не применялись.
+- `docs/evidence-log.md`: сохранены все записи PR 2–6, CI-оптимизации, PR 7 шагов 1–7 и Stage 2/3/5; при объединении объединены оба набора записей без удаления. Десятичные отношения метрик записаны с пробелами вокруг `/`, чтобы hygiene-check не принимал их за CIDR.
+- `me.rs`/`me/tests.rs`: сохранены объявления `mod tests;` и `mod me_fin_review_tests;` из #32; ME queue benchmark из #26/#27 перенесён в `me/tests.rs`, `queue_cap_frames`/`queue_cap_bytes` берутся из констант me-pool; `review_me_fin_progress` не дублируется.
+- `tests.rs`/`tests/*`: корневой модуль сохранил общие фикстуры и явные импорты #29/#31/#34; `#[path = "bench.rs"] mod bench;` добавлен в корень; обновление `sm.access` из #30 перенесено в `tests/routing.rs` (`AccessStore::from_snapshot`); все 13 тематических файлов #33 сохранены; сверка имён тестов 125/125 без потерь.
+- Проверены точные пути дочерних benchmark-процессов: `tests::bench::bench_proxy_child`, `me::tests::pr6_me_queue_memory_measurement`, `me::tests::me_queue_budget_matrix`, `me::tests::me_relay_loopback_throughput`. `scripts/run_local_bench.sh`, `scripts/run_media_bench.sh`, `scripts/run_me_budget_bench.sh` требуют ровно `1 passed` и наличия JSON-результата; несуществующий фильтр завершает скрипт ошибкой (проверено).
+- CI scope (PR #14): чувствительные пути data-plane (`config.rs`, `main.rs`, `access.rs`, `background.rs` и подкаталоги) запускают rust+docker+deploy unit/smoke/integration/upgrade; deploy/Dockerfile — полный deploy; Cargo.toml/Cargo.lock/release workflows/unknown — полный CI; docs/** — docs-only; удалённые/переименованные пути обрабатываются через `--no-renames --name-only -z`. `test_ci_scope.py`: 12 OK.
+
+## 2026-12-20 · Stage 2/3: media benchmark и симуляция плохого соединения
+
+- Добавлены `crates/data-plane/src/media_bench.rs`, `scripts/run_media_bench.sh`, `.github/workflows/media-bench.yml` (ручной workflow_dispatch, не запускается на обычных PR), suites `quick`, `standard`, `stress`, `soak`, `bad-network`.
+- Stream 10 МиБ / 100 МиБ / 1 ГиБ проверен по байтам: 1 ГиБ передан за ~907 мс (~1128 МиБ/с), RSS delta ≈1.46 МБ, FD 10→10, tasks 2→2; 10 МиБ direct alloc profile ~149 КБ / 233–234 операции на весь сценарий (proxy+mock+клиент). Пауза чтения 0.8–1.5 с с буфером 64 КиБ восстанавливается без потери целостности (recovery ~0.008–0.01 мс после возобновления), отмена на 1–2 МиБ и half-close FIN завершаются без утечек FD/задач. Остановка сервера с 1 и 4 активными клиентами: shutdown wall ~3.2 мс, serve shutdown ~0.2 мс, tasks_after=0.
+- Bad-network матрица: RTT 20/80/150/300 мс (TTFB ~28.7 / 89.4 / 160.8 / 308.1 мс), скорость 1/5/20/100 Мбит/с (1 МиБ за ~8.46 с, 2 МиБ ~3.56 с, 5 МиБ ~2.52 с, 10 МиБ ~1.61 с), jitter/limited buffer, slow upstream/downstream 5 Мбит/с, временная недоступность upstream 1.5 с дала ровно одну остановку ~1508.8 мс и полное восстановление. `network_namespace_available=false`; использован user-space BDP shaper, packet loss/congestion control не моделируются; сетевые настройки хоста не менялись.
+
+## 2026-12-20 · Stage 5: матрица бюджетов ME, 4 МиБ и исправление двойного закрытия
+
+- Матрица `me_queue_budget_matrix` (fresh child process, прогрев + 3 прогона, `scripts/run_me_budget_bench.sh`): main/unlimited, 1, 2, 4, 8 МиБ.
+  - `video_pause_4mib_burst` (клиент не читает 300 мс при 4 МиБ burst): 1 МиБ и 2 МиБ отключают сессию 3/3 (принято 1/2 МиБ), 4 МиБ и 8 МиБ не отключают (принято 4 194 304 Б); ΔRSS p50 6 480 / 6 608 против 4 496 при 2 МиБ.
+  - `memory_64k`: accepted 4 194 304 Б (ΔRSS p50 6 672) у unlimited/4/8 МиБ; 2 МиБ — 2 097 152 Б, ΔRSS p50 4 424, 3/3 отключений.
+  - `memory_256k` (16 МиБ поток): unlimited принял 16 777 216 Б, ΔRSS p50 25 096; 1/2/4/8 МиБ приняли 1/2/4/8 МиБ, ΔRSS p50 17 424 / 18 576 / 20 632 / 25 356, 3/3 отключений.
+- Вывод: 2 МиБ преждевременно отключает исправного клиента при временной паузе во время воспроизведения видео; `SESSION_INBOUND_QUEUE_BYTES` изменён на **4 МиБ**, что сохраняет 4-МиБ burst без отключений при умеренной цене памяти и ограничивает 1-МиБ кадры 4 кадрами вместо 64.
+- Исправлено повторное `RPC_CLOSE_EXT` (отправляется только если сессия реально удалена из map), добавлены `open_session_with_budget` (тестовый hook, не настройка), `queued_bytes()`, возврат бюджета при `try_send` Full/Closed/чтении/split; unit-тесты на QuickAck=0, границу/переполнение, ошибку отправки, закрытый receiver, отсутствие underflow/double-close, конкурентное чтение/запись.
+
+## 2026-12-20 · Stage 6: профилирование и оптимизация ME relay
+
+- Добавлен тестовый counting allocator `crates/data-plane/src/alloc_profile.rs` (только `cfg(test)`, production не затронут) и команды `alloc_reset`/`alloc_report` в дочернем процессе сервера; метрики включены в media/ME benchmark JSON.
+- Подтверждённая проблема: `decode_client_frame` копировал payload каждого кадра в новый `Vec` + `drain`; ME upload делал лишнюю копию 64 КиБ на кадр. Решение: zero-copy `decode_client_frame_view` (proto transport), `encode_mtv4_payload_frame`, использование view в `relay_me_session`/`relay_edge_mtv4_session`; регрессионный тест `view_decoder_is_zero_copy_and_matches_owned_frames`.
+- ME relay benchmark `me::tests::me_relay_loopback_throughput` (256×64 КиБ, 3 прогона): throughput медиана 20.76 → 21.29 МиБ/с (в пределах шума, без регрессии), alloc_bytes 235 518 718 → 218 741 502 (−16 777 216 Б = ровно 256×64 КиБ), alloc_ops 4717 → 4461 (−256), peak_live_bytes ~14.98–14.995 МБ без роста.
+- Остальные проверенные пункты (locks/await, лишние задачи, очереди, очистка, timeout, backpressure, graceful shutdown, FD/tasks) подтверждённых проблем не показали; direct-путь уже использует переиспользуемые буферы и in-place crypt, поэтому архитектура не переписывалась. Для framed ME download `wire::record` остаётся кандидатом на оптимизацию при появлении подтверждённой регрессии.
+
+## 2026-12-20 · Stage 7: сравнительные замеры origin/main vs integration/review-fixes
+
+- Условия: один хост, release-сборка, одинаковый harness (`bench.rs` + `media_bench.rs` + `alloc_profile.rs`, скопированные в отдельный worktree `origin/main`), отдельный дочерний процесс сервера, mock DC, ответ 64 КиБ. 3 независимых запуска на версию; в каждом прогрев и 5 прогонов нагрузки → 150 / 1500 / 7500 / 15000 наблюдений для n=10/100/500/1000. Сырые JSON: `docs/bench-results/stage7-{main,integ}-load-{1,2,3}.json` и `.../stage7-*-media-quick-{1,2,3}.json`.
+- Таблица (медианы по 3 запускам; подробности и разброс — в `docs/performance-review.md`):
+  - n=10: main TTFB p50/p95/p99 0.37 / 0.57 / 0.65 мс, aggregate 503.4 (501.9–535.1) МиБ/с, CPU 4 мс, peak FD 10, tasks 12, RSS 22.5→24.8 МБ; integ 0.41 / 0.58 / 0.67 мс, 564.2 (523.9–570.3) МиБ/с, CPU 4 мс, FD 10, tasks 12, RSS 22.5→24.2 МБ.
+  - n=100: main TTFB 2.89 / 5.10 / 5.56 мс, aggregate 654.9 (638.7–688.7), CPU 30 мс, FD 197, tasks 102, RSS 31.5→47.9 МБ; integ 3.04 / 4.95 / 5.51 мс, 652.4 (638.0–707.1), CPU 36 мс, FD 201, tasks 102, RSS 31.8→45.6 МБ.
+  - n=500: main TTFB 8.55 / 14.90 / 18.15 мс, aggregate 766.1 (759.6–772.6), CPU 154 мс, FD 692, tasks 502, RSS 74.4→109.0 МБ; integ 8.32 / 17.01 / 20.51 мс, 739.2 (732.6–774.6), CPU 158 мс, FD 696, tasks 502, RSS 71.4→130.6 МБ.
+  - n=1000: main TTFB 9.78 / 23.22 / 26.60 мс, aggregate 765.5 (746.2–779.5), CPU 302 мс, FD 1342, tasks 969, RSS 153.9→207.3 МБ; integ 9.63 / 23.54 / 28.11 мс, 761.5 (757.5–767.7), CPU 304 мс, FD 1252, tasks 975, RSS 138.3→199.6 МБ.
+- Ошибок/таймаутов/разрывов в load-сценариях 0 (harness проверяет каждый ответ и падает при ошибке/несовпадении); передано 150/1500/7500/15000×64 КиБ (≈9.4 / 93.8 / 468.8 / 937.5 МиБ) на версию. Разбросы перекрываются; статистически подтверждённой регрессии нет; на n=500 медиана aggregate ниже на 3.5% при совпадающих CPU/задачах и перекрывающемся разбросе, на n=1000 разница −0.5%.
+- Media quick (3 запуска на версию): stream_10mib 626.8–657.3 МиБ/с (main 659.9–674.8), alloc 232–234 op / ~148.9 КБ в обоих; pause_resume_limited_buffer 8 388 608 Б integrity ok recovery ~0.008–0.010 мс; отмена 1 МиБ, FD 10→10, tasks 2→2; shutdown wall 2.15–3.48 мс, serve shutdown 0.17–0.26 мс, tasks_after 0.
+- Вывод: регрессий не обнаружено; отличия в пределах межпрогонного разброса/удержания аллокатора. Сравнение выполнено до финальных docs-only изменений; production-код интеграции с тех пор не менялся.
+
+## 2026-12-20 · Stage 3/8: soak 10 минут и финальные локальные проверки интеграции
+
+- Soak (`continuous_soak_600s_80mbps`, `docs/bench-results/media-soak-600s.json`): 600.0 с непрерывной потоковой передачи, 6 000 017 408 Б (91 553 кадра), integrity_ok=true, errors=[], duration_reached=true, TTFB 0.27 мс, 9.54 МиБ/с (~80 Мбит/с), CPU 11 510 мс за 600 с, RSS 11 176→12 564 КиБ (delta 1 388 КиБ), FD 10→10 (peak 12), tasks 2→2 (peak 3), alloc 143 605 Б / 254 операции, serve shutdown 0.076 мс. В сохранённом JSON 600-с прогона `mock_bytes_sent=0` из-за снятия счётчика mock DC до конца прогона; harness исправлен, контрольный 10-с прогон `media-soak-10s-validation.json` подтвердил корректные счётчики (client 100 007 936 Б / mock 100 073 472 Б, integrity_ok=true).
+- Локальные проверки на интеграционной ветке (перед финальным docs-коммитом):
+  - `cargo fmt --all -- --check` — ok;
+  - `cargo clippy --workspace --all-targets --locked -- -D warnings` — ok;
+  - `cargo test --workspace --locked` — data-plane 172 passed / 12 ignored, chaos 5, egress 1, guard 4, harness 11, me-pool 16 passed / 1 ignored, proto 20 passed / 1 ignored; 0 failed;
+  - `cargo build --release --locked` — ok;
+  - `python3 scripts/check_repo_hygiene.py` — 0 нарушений; `python3 -m unittest discover -s scripts -p 'test_ci_scope.py'` — 12 OK;
+  - `MTEVIL_REQUIRE_ALL_TESTS=1 python3 deploy/run_tests.py --suite unit --jobs 1` — total=81 passed=81 failed=0 errors=0 skipped=0;
+  - `python3 -m unittest discover -s deploy -p 'test_*.py'` — Ran 90 tests, OK (skipped=9: Docker-зависимые smoke/integration/upgrade локально без Docker);
+  - `git diff --check` — ok.
+- Не выполнено локально: Docker build и deploy smoke/integration/upgrade (нет docker/podman), cargo audit/deny/fuzz smoke (нет cargo-audit/cargo-deny/cargo-fuzz и nightly). Эти проверки должны выполняться в GitHub Actions (полный CI на интеграционной ветке).
+
+## 2026-12-20 · Stage 9: финальные проверки интеграционной ветки и CI
+
+- Интеграционная ветка `integration/review-fixes` отправлена в origin; полный CI запущен через `workflow_dispatch` на SHA `d86874e` (docs/bench-results + media harness fix + все Stage 1–7 изменения): run 50611258844 — **success**, все jobs зелёные: Repository checks, CI scope & deploy unit (81), Format/Clippy/Tests (data-plane 172 passed/12 ignored, me-pool 16/1, proto 20/1, chaos 5, egress 1, guard 4, harness 11), Cargo Deny & Audit, Fuzz Smoke, Docker build & smoke runner, Deploy tests (smoke, integration, upgrade), CI result.
+- Обновлённые существующие PR и их CI: #14 `d435d78` run 50607972432 success; #26 `506ec0e` run 50607985644 success; #27 `36c3c77` run 50610103846 success; #28 `ef72aba` run 50605209492 success; #29 `4535625` run 50605327528 success; #30 `55f5740` run 50605429452 success; #31 `2d22578` run 50605654199 success; #32 `940d834` run 50605747970 success; #33 `07b43e9` run 50605896718 success; #34 `c0cc7c2` run 50606215400 success.
+- PR #14 дополнительно исправлен по ревью (см. раздел «Повторное ревью CI»); PR #26 — fail-closed benchmark запуск; PR #27 — 4 МиБ бюджет, двойное закрытие, матрица и тесты. Остальные PR Stage 4 остаются независимыми механическими изменениями с зелёным CI; их пересечения разрешены в интеграционной ветке.
+- Статусы PR для повторного Codex review: #14, #26, #27, #28–#34 — READY FOR REVIEW; merge/release не выполнялись.
+
+## 2026-12-20 · Финальный цикл ревью: P1 lifecycle fix, ME media relay, A/B/C и полный CI
+
+- Codex P1-дефекты ME-сессий воспроизведены на `1964146` тестами `review_closed_rx` (0 CLOSE вместо 1) и `review_late_overbudget` (2 вместо 1); исправление в `crates/me-pool/src/conn.rs` (`d9d7846`) вводит единого владельца удаления записи сессии и единственный `RPC_CLOSE_EXT`, receiver `Drop`, атомарный shutdown под lock, корректный `backpressure_drops`/`dropped_close_ext`. Подробный разбор и аудит путей — в `docs/final-validation.md`.
+- Добавлено 15 сценариев lifecycle-тестов (1000 итераций в конкурентных сценариях, `Barrier`/`Notify`/scoped threads, без sleep-маскировки гонок); на старой реализации новые тесты дали 4 отказа (`docs/bench-results/new-tests-on-old-implementation.log`); после исправления `me-pool`: 32 passed / 1 ignored, Codex-тесты `2 passed`.
+- Media/bad-network/ME relay/soak/budget/local bench и A/B/C перезапущены на финальной версии; все сырые JSON и логи сохранены в `docs/bench-results/`; невалидный `media-soak-600s.json` (`mock_bytes_sent=0`) заменён новым валидным 600-с прогоном и перемещён в `docs/bench-results/invalid/`.
+- Результаты: `docs/final-validation.md`, `docs/performance-review.md` (раздел 8, A/B/C), `docs/media-benchmark.md` (раздел 5), `docs/integration-review.md` (раздел 7). Статус: READY FOR FINAL CODEX REVIEW (локальные проверки и A/B/C завершены; финальный CI на HEAD документационного коммита проверен через workflow_dispatch, run id/SHA — в итоговом отчёте).

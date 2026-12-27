@@ -1,4 +1,28 @@
-use super::*;
+#[cfg(test)]
+use crate::connect::default_media_override_map;
+use crate::connect::{
+    connect_dc_candidates, lookup_dc_candidates_with_overrides, EGRESS_ACK_ERR, EGRESS_ACK_OK,
+};
+use crate::me;
+use crate::relay::{counted_copy, stream_raw_fd};
+use crate::serve::{configure_tcp_socket, ct_eq_16, AcceptDecision, AcceptLoopState, Acceptor};
+use crate::ws_egress::server_ws_accept;
+use crate::{config, telemetry, wire};
+use anyhow::{bail, ensure, Context, Result};
+use mtevil_guard::replay::{Decision, ReplayCache};
+use serde_json::json;
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+    sync::{Mutex, Semaphore},
+    time::{timeout, Instant},
+};
 
 #[derive(Clone)]
 pub(crate) struct EgressSecurityConfig {
@@ -257,7 +281,10 @@ pub(crate) async fn serve_egress_with_security(
                 &runtime_sec,
             )
             .await;
-            session.finish(&res);
+            match res.transpose() {
+                Some(outcome) => session.finish(&outcome),
+                None => session.finish_unused(),
+            }
         });
     }
     drop(listener);
@@ -276,6 +303,50 @@ pub(crate) async fn serve_egress_with_security(
     Ok(())
 }
 
+// A TCP liveness check closes before sending anything. Likewise a warm
+// WebSocket can expire unused. Keep the existing aborted-preface metric,
+// but do not report either as a failed transfer. Partial headers still fail.
+async fn preface_magic<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    limit: Duration,
+    counters: &telemetry::Counters,
+    websocket: bool,
+) -> Result<Option<[u8; 4]>> {
+    let mut magic = [0u8; 4];
+    let mut n = 0;
+    let result = timeout(limit, async {
+        while n < magic.len() {
+            let count = stream.read(&mut magic[n..]).await?;
+            if count == 0 {
+                break;
+            }
+            n += count;
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+    if n < magic.len() {
+        counters
+            .egress_preface_aborted
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    match result {
+        Ok(Ok(())) if n == 4 => Ok(Some(magic)),
+        Ok(Ok(())) if n == 0 => Ok(None),
+        Err(_) if websocket && n == 0 => Ok(None),
+        Err(_) => bail!(if websocket {
+            "egress_ws_inner_header_timeout"
+        } else {
+            "egress_header_timeout"
+        }),
+        _ => bail!(if websocket {
+            "egress_ws_inner_header_eof"
+        } else {
+            "egress_header_eof"
+        }),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn egress_connection(
     mut edge: TcpStream,
@@ -286,7 +357,7 @@ pub(crate) async fn egress_connection(
     idle: Duration,
     counters: Arc<telemetry::Counters>,
     security: &EgressRuntimeSecurity,
-) -> Result<()> {
+) -> Result<Option<()>> {
     use std::sync::atomic::Ordering::Relaxed;
     if !peer_ip.is_loopback() || security.cfg.ws_path.is_none() {
         security.check_peer_allowed(peer_ip)?;
@@ -295,15 +366,9 @@ pub(crate) async fn egress_connection(
         bail!("egress unauthenticated handshake limit reached");
     };
     configure_tcp_socket(&edge)?;
-    let mut magic = [0u8; 4];
-    if let Err(err) = timeout(handshake, edge.read_exact(&mut magic))
-        .await
-        .context("egress_header_timeout")
-        .and_then(|r| r.context("egress_header_eof"))
-    {
-        counters.egress_preface_aborted.fetch_add(1, Relaxed);
-        return Err(err);
-    }
+    let Some(magic) = preface_magic(&mut edge, handshake, &counters, false).await? else {
+        return Ok(None);
+    };
     counters
         .downstream_rx_bytes
         .fetch_add(magic.len() as u64, Relaxed);
@@ -339,15 +404,10 @@ pub(crate) async fn egress_connection(
             .fetch_add(tx_resp as u64, Relaxed);
         security.check_peer_allowed(effective_ip)?;
         let edge_fd = stream_raw_fd(ws_edge.inner_ref());
-        let mut inner_magic = [0u8; 4];
-        if let Err(err) = timeout(handshake, ws_edge.read_exact(&mut inner_magic))
-            .await
-            .context("egress_ws_inner_header_timeout")
-            .and_then(|r| r.context("egress_ws_inner_header_eof"))
-        {
-            counters.egress_preface_aborted.fetch_add(1, Relaxed);
-            return Err(err);
-        }
+        let Some(inner_magic) = preface_magic(&mut ws_edge, handshake, &counters, true).await?
+        else {
+            return Ok(None);
+        };
         counters
             .downstream_rx_bytes
             .fetch_add(inner_magic.len() as u64, Relaxed);
@@ -364,7 +424,8 @@ pub(crate) async fn egress_connection(
             security,
             unauth_permit,
         )
-        .await;
+        .await
+        .map(Some);
     }
 
     if peer_ip.is_loopback() {
@@ -385,6 +446,7 @@ pub(crate) async fn egress_connection(
         unauth_permit,
     )
     .await
+    .map(Some)
 }
 
 #[cfg(unix)]
@@ -469,6 +531,11 @@ async fn egress_connection_after_magic<E: AsyncRead + AsyncWrite + Unpin>(
         }
         drop(unauth_permit);
 
+        let Some(_relay) = counters.admission.enter() else {
+            timeout(handshake, edge.write_all(&[EGRESS_ACK_ERR])).await??;
+            counters.downstream_tx_bytes.fetch_add(1, Relaxed);
+            return Ok(());
+        };
         let Some(me_rt) = &security.cfg.me else {
             let _ = timeout(handshake, edge.write_all(&[EGRESS_ACK_ERR])).await;
             bail!("egress MTV4 rejected: ME mode disabled on egress");
@@ -492,7 +559,7 @@ async fn egress_connection_after_magic<E: AsyncRead + AsyncWrite + Unpin>(
             .context("egress_v4_ack_write_timeout")?
             .context("egress_v4_ack_write_failed")?;
         counters.downstream_tx_bytes.fetch_add(1, Relaxed);
-        return me::relay_egress_mtv4_me(edge, me_session, idle, counters).await;
+        return me::relay_egress_mtv4_me(edge, me_session, idle, counters.clone()).await;
     }
 
     let (raw_dc_id, mtv3_dc_header) = if magic == wire::EGRESS_MAGIC_V3 {
@@ -602,6 +669,11 @@ async fn egress_connection_after_magic<E: AsyncRead + AsyncWrite + Unpin>(
         let _ = edge.shutdown().await;
         return Ok(());
     }
+    let Some(_relay) = counters.admission.enter() else {
+        timeout(handshake, edge.write_all(&[EGRESS_ACK_ERR])).await??;
+        counters.downstream_tx_bytes.fetch_add(1, Relaxed);
+        return Ok(());
+    };
     let seq = counters.next_media_seq(raw_dc_id);
     let candidates =
         lookup_dc_candidates_with_overrides(dcs, &security.cfg.dc_media_overrides, raw_dc_id, seq);
@@ -657,6 +729,7 @@ async fn egress_connection_after_magic<E: AsyncRead + AsyncWrite + Unpin>(
             &counters.upstream_tx_bytes,
             dc_fd,
             &counters.upstream_retrans_segs,
+            None,
         ),
         counted_copy(
             dr,
@@ -668,6 +741,7 @@ async fn egress_connection_after_magic<E: AsyncRead + AsyncWrite + Unpin>(
             &counters.downstream_tx_bytes,
             edge_fd,
             &counters.downstream_retrans_segs,
+            (raw_dc_id < 0).then_some(&*counters),
         ),
     )?;
     Ok(())

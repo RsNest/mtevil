@@ -1,4 +1,19 @@
-use super::*;
+use crate::access::UserSession;
+use crate::connect::{connect_upstream, connect_upstream_mtv4};
+use crate::me;
+use crate::serve::{
+    apply_bulk_mss, graceful_fin_close, inactive_drain_rx, wait_for_drain, DrainRx,
+};
+use crate::{telemetry, wire, State};
+use anyhow::{bail, ensure, Context, Result};
+use mtevil_proto::AesCtr;
+use serde_json::json;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+    time::{timeout, Instant},
+};
 
 // Query TCP_INFO on Linux to measure TCP retransmissions on mtevil's own sockets only,
 // excluding unrelated VPS traffic even when running with network_mode: host.
@@ -109,7 +124,7 @@ pub(crate) fn stream_raw_fd(_stream: &TcpStream) -> Option<i32> {
 }
 
 pub(crate) struct ClientSession {
-    pub(crate) user: String,
+    pub(crate) user: UserSession,
     pub(crate) transport: wire::ClientTransport,
     pub(crate) tls: Option<TlsReader>,
     /// Client peer address from PROXY protocol v2 when enabled; otherwise `None` (falls back to `TcpStream::peer_addr`).
@@ -236,7 +251,7 @@ pub(crate) async fn relay_client(
         "authenticated",
         session_id,
         json!({
-            "user":user,
+            "user":user.name.as_ref(),
             "dc":transport.dc,
             "route":route,
             "transport":transport.kind.as_str(),
@@ -260,8 +275,10 @@ pub(crate) async fn relay_client(
     let relay = RelayStats {
         counters: Some(state.counters.clone()),
         client_fd,
+        media_dc: transport.dc < 0,
         upstream_fd,
-        diagnostics: state.diagnostics,
+        user: Some(user),
+        diagnostics: state.live_diagnostics(),
         ..RelayStats::default()
     };
     let relay_start_us = us();
@@ -385,17 +402,30 @@ pub(crate) async fn relay_until_end_with_drain(
                 // A client FIN still allows the DC to finish its reply.
                 // Keep the same download future across windows. Recreating it
                 // would lose partially written records and cipher state.
-                use std::sync::atomic::Ordering::Relaxed;
-                let mut bytes = stats.downloaded.load(Relaxed);
+                // F-09/F-10. Track accepted client-write bytes internally so
+                // partial records are progress without changing the external
+                // downloaded/client_writes counters.
+                let mut previous = stats.reply_progress();
+                let mut paced = stats.flow_delay();
+                let mut window = CLIENT_EOF_REPLY_TIMEOUT;
                 loop {
-                    match timeout(CLIENT_EOF_REPLY_TIMEOUT, &mut download).await {
+                    match timeout(window, &mut download).await {
                         Ok(result) => break result,
                         Err(error) => {
-                            let current = stats.downloaded.load(Relaxed);
-                            if current == bytes {
+                            let current = stats.reply_progress();
+                            let delay = stats.flow_delay();
+                            // INV-03/04. Reimburse only the local queue time
+                            // since the last check. Each turn still has its own
+                            // deadline, and idle and server drain stay armed.
+                            window = if current != previous {
+                                CLIENT_EOF_REPLY_TIMEOUT
+                            } else if delay > paced {
+                                (delay - paced).min(CLIENT_EOF_REPLY_TIMEOUT)
+                            } else {
                                 break stats.failed("dc_reply_drain_timeout", error.into());
-                            }
-                            bytes = current;
+                            };
+                            paced = delay;
+                            previous = current;
                         }
                     }
                 }
@@ -420,6 +450,11 @@ pub(crate) async fn relay_until_end_with_drain(
 /// Counters here measure bytes handed to a socket or read from it. A
 /// successful write does not prove the peer received the data.
 pub(crate) struct RelayStats {
+    /// Only client-facing relays know the authenticated account.
+    pub(crate) user: Option<UserSession>,
+    pub(crate) flow_epoch: Instant,
+    pub(crate) flow_wait_started_ns: std::sync::atomic::AtomicU64,
+    pub(crate) flow_wait_ns: std::sync::atomic::AtomicU64,
     pub(crate) uploaded: std::sync::atomic::AtomicU64,
     pub(crate) downloaded: std::sync::atomic::AtomicU64,
     pub(crate) first_eof: std::sync::atomic::AtomicU64,
@@ -428,6 +463,9 @@ pub(crate) struct RelayStats {
     pub(crate) dc_writes: std::sync::atomic::AtomicU64,
     pub(crate) dc_reads: std::sync::atomic::AtomicU64,
     pub(crate) client_writes: std::sync::atomic::AtomicU64,
+    /// Bytes accepted by client-socket writes, including TLS record headers.
+    /// Internal progress signal for FIN reply windows; not exported.
+    pub(crate) client_write_progress: std::sync::atomic::AtomicU64,
     pub(crate) first_up_us: std::sync::atomic::AtomicU64,
     pub(crate) last_up_us: std::sync::atomic::AtomicU64,
     pub(crate) first_dn_us: std::sync::atomic::AtomicU64,
@@ -439,6 +477,7 @@ pub(crate) struct RelayStats {
     pub(crate) first_up_frame_len: std::sync::atomic::AtomicU64,
     pub(crate) first_dn_frame_len: std::sync::atomic::AtomicU64,
     pub(crate) counters: Option<Arc<telemetry::Counters>>,
+    pub(crate) media_dc: bool,
     pub(crate) client_fd: Option<i32>,
     pub(crate) upstream_fd: Option<i32>,
     pub(crate) diagnostics: bool,
@@ -449,6 +488,10 @@ impl Default for RelayStats {
     fn default() -> Self {
         use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64};
         Self {
+            user: None,
+            flow_epoch: Instant::now(),
+            flow_wait_started_ns: AtomicU64::new(u64::MAX),
+            flow_wait_ns: AtomicU64::new(0),
             uploaded: AtomicU64::new(0),
             downloaded: AtomicU64::new(0),
             first_eof: AtomicU64::new(0),
@@ -457,6 +500,7 @@ impl Default for RelayStats {
             dc_writes: AtomicU64::new(0),
             dc_reads: AtomicU64::new(0),
             client_writes: AtomicU64::new(0),
+            client_write_progress: AtomicU64::new(0),
             first_up_us: AtomicU64::new(NONE_US),
             last_up_us: AtomicU64::new(NONE_US),
             first_dn_us: AtomicU64::new(NONE_US),
@@ -468,6 +512,7 @@ impl Default for RelayStats {
             first_up_frame_len: AtomicU64::new(0),
             first_dn_frame_len: AtomicU64::new(0),
             counters: None,
+            media_dc: false,
             client_fd: None,
             upstream_fd: None,
             diagnostics: false,
@@ -482,6 +527,7 @@ pub(crate) fn io_kind(error: &anyhow::Error) -> &'static str {
         None => "protocol",
         Some(ConnectionReset) => "reset",
         Some(BrokenPipe) => "broken_pipe",
+        Some(WriteZero) => "write_zero",
         Some(UnexpectedEof) => "unexpected_eof",
         Some(TimedOut) => "timed_out",
         Some(ConnectionAborted) => "aborted",
@@ -489,7 +535,85 @@ pub(crate) fn io_kind(error: &anyhow::Error) -> &'static str {
     }
 }
 
+// A session has a single downstream writer. Its FIN monitor polls the same
+// future, so it can sample both completed and pending turns without a lock.
+struct WaitingForFlow<'a>(&'a RelayStats);
+
+impl Drop for WaitingForFlow<'_> {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let start = self.0.flow_wait_started_ns.swap(u64::MAX, Relaxed);
+        self.0
+            .flow_wait_ns
+            .fetch_add(self.0.flow_now_ns().saturating_sub(start), Relaxed);
+    }
+}
+
 impl RelayStats {
+    /// The socket counter includes TLS headers and read-ahead, while the
+    /// account receives only payload returned after the handshake.
+    pub(crate) async fn read_client<R: AsyncRead + Unpin>(
+        &self,
+        r: &mut R,
+        tls: &mut Option<TlsReader>,
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (read, wire) = if let Some(reader) = tls {
+            let before = reader.consumed;
+            let read = reader.read_into(r, buf).await;
+            (read, reader.consumed.saturating_sub(before))
+        } else {
+            let n = r.read(buf).await?;
+            (Ok(n), n as u64)
+        };
+        if wire > 0 {
+            if let Some(counters) = &self.counters {
+                counters.downstream_rx_bytes.fetch_add(wire, Relaxed);
+            }
+        }
+        let n = read?;
+        if n > 0 {
+            self.client_reads.fetch_add(1, Relaxed);
+            if let Some(user) = &self.user {
+                user.received(n);
+            }
+        }
+        Ok(n)
+    }
+
+    fn flow_now_ns(&self) -> u64 {
+        self.flow_epoch.elapsed().as_nanos() as u64
+    }
+
+    fn flow_delay(&self) -> Duration {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut ns = self.flow_wait_ns.load(Relaxed);
+        let started = self.flow_wait_started_ns.load(Relaxed);
+        if started != u64::MAX {
+            ns += self.flow_now_ns().saturating_sub(started);
+        }
+        Duration::from_nanos(ns)
+    }
+
+    /// Record client-bound write progress for the FIN reply drain timer.
+    pub(crate) fn note_client_write(&self, bytes: usize) {
+        self.client_write_progress
+            .fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Progress inputs for the FIN drain windows. The internal byte counter
+    /// detects partial-frame writes; downloaded/client_writes also cover paths
+    /// whose progress is reported through those existing counters.
+    fn reply_progress(&self) -> (u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.client_write_progress.load(Relaxed),
+            self.downloaded.load(Relaxed),
+            self.client_writes.load(Relaxed),
+        )
+    }
+
     pub(crate) async fn wait_for_idle(&self, idle: Duration) {
         use std::sync::atomic::Ordering::Relaxed;
         let mut wait = idle;
@@ -760,18 +884,7 @@ pub(crate) async fn upload<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let mut prev_retrans = 0u32;
     let mut last_retrans_sample = Instant::now();
     loop {
-        let prev_consumed = tls.as_ref().map(|t| t.consumed).unwrap_or(0);
-        let read = match &mut tls {
-            Some(reader) => reader.read_into(&mut r, &mut buf).await,
-            None => r.read(&mut buf).await.map_err(Into::into),
-        };
-        if let (Some(reader), Some(counters)) = (&tls, &stats.counters) {
-            let delta = reader.consumed.saturating_sub(prev_consumed);
-            if delta > 0 {
-                counters.downstream_rx_bytes.fetch_add(delta, Relaxed);
-            }
-        }
-        let n = match read {
+        let n = match stats.read_client(&mut r, &mut tls, &mut buf).await {
             Ok(n) => n,
             Err(error) => {
                 let tag = if io_kind(&error) == "unexpected_eof" {
@@ -782,11 +895,6 @@ pub(crate) async fn upload<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 return stats.failed(tag, error);
             }
         };
-        if tls.is_none() && n > 0 {
-            if let Some(counters) = &stats.counters {
-                counters.downstream_rx_bytes.fetch_add(n as u64, Relaxed);
-            }
-        }
         if n == 0 {
             let _ = stats.first_eof.compare_exchange(0, 1, Relaxed, Relaxed);
             stats.timeline.close("client_eof", "fin");
@@ -804,7 +912,6 @@ pub(crate) async fn upload<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             }
             return res;
         }
-        stats.client_reads.fetch_add(1, Relaxed);
         stats.record_activity();
         if stats.diagnostics {
             stats.timeline.mark("client_read", n as u64);
@@ -815,9 +922,21 @@ pub(crate) async fn upload<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         prefix_len += take;
         stats.observe_prefix(&prefix[..prefix_len], true);
         wire::crypt(&mut encrypt, &mut buf[..n]);
-        match timeout(write_timeout, w.write_all(&buf[..n])).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
+        // F-09/F-10, INV-03/05. Upstream writes use the same short-write
+        // progress contract as downstream writes: accepted bytes advance
+        // counters/timestamps and keep the outer idle timer from treating a
+        // slow DC as a silent client.
+        let write = write_all_counted(&mut w, &buf[..n], 0, write_timeout, |wire, _payload| {
+            if let Some(counters) = &stats.counters {
+                counters.upstream_tx_bytes.fetch_add(wire as u64, Relaxed);
+            }
+            stats.uploaded.fetch_add(wire as u64, Relaxed);
+            stats.stamp(&stats.first_up_us, &stats.last_up_us);
+        })
+        .await;
+        match write {
+            Ok(()) => {}
+            Err(error) if error.is::<tokio::time::error::Elapsed>() => {
                 if let Some(counters) = &stats.counters {
                     sample_fd_retrans(
                         stats.upstream_fd,
@@ -825,7 +944,7 @@ pub(crate) async fn upload<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                         &counters.upstream_retrans_segs,
                     );
                 }
-                return stats.failed("dc_write_error", error.into());
+                return stats.failed("dc_write_idle", error);
             }
             Err(error) => {
                 if let Some(counters) = &stats.counters {
@@ -835,11 +954,10 @@ pub(crate) async fn upload<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                         &counters.upstream_retrans_segs,
                     );
                 }
-                return stats.failed("dc_write_idle", error.into());
+                return stats.failed("dc_write_error", error);
             }
         }
         if let Some(counters) = &stats.counters {
-            counters.upstream_tx_bytes.fetch_add(n as u64, Relaxed);
             if last_retrans_sample.elapsed() >= RETRANS_SAMPLE_INTERVAL {
                 sample_fd_retrans(
                     stats.upstream_fd,
@@ -849,14 +967,241 @@ pub(crate) async fn upload<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 last_retrans_sample = Instant::now();
             }
         }
-        stats.uploaded.fetch_add(n as u64, Relaxed);
         stats.dc_writes.fetch_add(1, Relaxed);
         if stats.diagnostics {
             stats.timeline.mark("dc_write", n as u64);
         }
-        stats.stamp(&stats.first_up_us, &stats.last_up_us);
     }
 }
+/// Write prepared downstream bytes with one deadline and exact short-write
+/// progress. Header bytes count as progress but are reported separately from
+/// payload bytes to `on_accepted(wire_bytes, payload_bytes)`.
+pub(crate) async fn write_all_counted<W, F>(
+    w: &mut W,
+    bytes: &[u8],
+    header_len: usize,
+    write_timeout: Duration,
+    mut on_accepted: F,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+    F: FnMut(usize, usize),
+{
+    // F-09/F-10, INV-05. Keep the prepared buffer and one deadline for the
+    // whole write; only accepted bytes advance the offset.
+    match timeout(write_timeout, async {
+        let mut offset = 0;
+        let mut interrupted = 0u32;
+        while offset < bytes.len() {
+            let sent = match w.write(&bytes[offset..]).await {
+                Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+                Ok(sent) => sent,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                    interrupted = interrupted.saturating_add(1);
+                    // First interrupt gets a cooperative yield so an isolated
+                    // EINTR retries immediately. Repeated interrupts back off
+                    // asynchronously so the shared timeout can fire without a
+                    // busy loop (and works with paused virtual time too).
+                    if interrupted == 1 {
+                        tokio::task::yield_now().await;
+                    } else {
+                        let shift = (interrupted - 1).min(4);
+                        tokio::time::sleep(Duration::from_millis(1u64 << shift)).await;
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            interrupted = 0;
+            let header = header_len.saturating_sub(offset).min(sent);
+            let payload = sent - header;
+            offset += sent;
+            on_accepted(sent, payload);
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error.into()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Common downstream progress accounting for client/edge writes. Keeps
+/// `downloaded` payload-only, stamps first/last delivery on accepted payload
+/// bytes and records partial progress for the FIN drain timer.
+pub(crate) async fn write_client_bytes<W, F>(
+    w: &mut W,
+    bytes: &[u8],
+    header_len: usize,
+    write_timeout: Duration,
+    stats: &RelayStats,
+    mut on_payload: F,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+    F: FnMut(usize),
+{
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut account = |wire: usize, payload: usize| {
+        if let Some(counters) = &stats.counters {
+            counters.downstream_tx_bytes.fetch_add(wire as u64, Relaxed);
+        }
+        stats.note_client_write(wire);
+        stats.record_activity();
+        if payload > 0 {
+            if let Some(user) = &stats.user {
+                user.sent(payload);
+            }
+            stats.downloaded.fetch_add(payload as u64, Relaxed);
+            stats.stamp(&stats.first_dn_us, &stats.last_dn_us);
+            on_payload(payload);
+        }
+    };
+    let Some(flow) = stats.counters.as_ref().and_then(|c| c.flow.as_ref()) else {
+        return write_all_counted(w, bytes, header_len, write_timeout, account).await;
+    };
+    if flow.mbps() == 0 {
+        return write_all_counted(w, bytes, header_len, write_timeout, account).await;
+    }
+    // Count only socket time against the write budget. Bound each turn separately.
+    let mut budget = write_timeout;
+    let mut header = header_len;
+    let mut pending = bytes;
+    while !pending.is_empty() {
+        let (chunk, rest) = pending.split_at(pending.len().min(flow.quantum()));
+        {
+            stats
+                .flow_wait_started_ns
+                .store(stats.flow_now_ns(), Relaxed);
+            let _waiting = WaitingForFlow(stats);
+            timeout(
+                write_timeout.max(Duration::from_secs(60)),
+                flow.turn(
+                    stats
+                        .user
+                        .as_ref()
+                        .map_or_else(|| Arc::from("default"), |u| u.name.clone()),
+                    chunk.len(),
+                    bytes.len() <= 1024,
+                ),
+            )
+            .await
+            .context(FlowQueueTimeout)?;
+        }
+        let started = Instant::now();
+        let mut accepted = 0;
+        let result = write_all_counted(
+            w,
+            chunk,
+            header.min(chunk.len()),
+            budget,
+            |wire, payload| {
+                accepted += wire;
+                account(wire, payload);
+            },
+        )
+        .await;
+        let elapsed = started.elapsed();
+        if accepted != 0 {
+            flow.written(accepted, elapsed);
+        }
+        result?;
+        budget = budget.saturating_sub(elapsed);
+        if budget.is_zero() && !rest.is_empty() {
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        }
+        header = header.saturating_sub(chunk.len());
+        pending = rest;
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct FlowQueueTimeout;
+
+impl std::fmt::Display for FlowQueueTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Flow queue timeout")
+    }
+}
+
+/// Observe only transfers routed to a media DC. Do not retain client identifiers
+/// or payload. A read gap ends on the next nonempty read, never on EOF.
+struct MediaProgress<'a> {
+    counters: &'a telemetry::Counters,
+    last_write: Option<Instant>,
+    burst_bytes: usize,
+}
+
+impl<'a> MediaProgress<'a> {
+    const PAUSE: Duration = Duration::from_secs(2);
+    const BULK: usize = 64 * 1024;
+
+    fn new(counters: &'a telemetry::Counters) -> Self {
+        Self {
+            counters,
+            last_write: None,
+            burst_bytes: 0,
+        }
+    }
+
+    fn received(&mut self, now: Instant) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(last) = self.last_write {
+            let gap = now.saturating_duration_since(last);
+            if gap >= Self::PAUSE {
+                if self.burst_bytes >= Self::BULK {
+                    self.counters.media_read_gaps.fetch_add(1, Relaxed);
+                    self.counters
+                        .media_read_gap_ms
+                        .fetch_add(gap.as_millis() as u64, Relaxed);
+                }
+                self.burst_bytes = 0;
+            }
+        }
+    }
+
+    fn delivered(&mut self, bytes: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if bytes == 0 {
+            return;
+        }
+        let now = Instant::now();
+        self.last_write = Some(now);
+        self.burst_bytes = self.burst_bytes.saturating_add(bytes);
+        self.counters
+            .media_delivered_bytes
+            .fetch_add(bytes as u64, Relaxed);
+    }
+
+    fn finished(&mut self, started: Instant, bytes: usize, success: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(started);
+        if elapsed >= Self::PAUSE {
+            self.counters.media_slow_writes.fetch_add(1, Relaxed);
+            self.counters
+                .media_slow_write_ms
+                .fetch_add(elapsed.as_millis() as u64, Relaxed);
+            self.burst_bytes = if success { bytes } else { 0 };
+        }
+        if success {
+            self.counters.media_completed_frames.fetch_add(1, Relaxed);
+            self.counters
+                .media_completed_bytes
+                .fetch_add(bytes as u64, Relaxed);
+            self.last_write = Some(now);
+        } else {
+            self.counters.media_write_failures.fetch_add(1, Relaxed);
+        }
+        // Accepted bytes stay in media_delivered_bytes; media_completed_bytes
+        // contains only fully written frames, so their difference is the
+        // payload accepted as part of an unfinished/failed frame.
+    }
+}
+
 pub(crate) async fn download<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     mut r: R,
     mut w: W,
@@ -868,6 +1213,11 @@ pub(crate) async fn download<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 ) -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
     const RETRANS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+    let mut media = stats
+        .counters
+        .as_deref()
+        .filter(|_| stats.media_dc)
+        .map(MediaProgress::new);
     let mut frame_buf = vec![0u8; 5 + wire::MAX_RECORD];
     frame_buf[0] = 0x17;
     frame_buf[1] = 3;
@@ -901,6 +1251,9 @@ pub(crate) async fn download<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         }
         if let Some(counters) = &stats.counters {
             counters.upstream_rx_bytes.fetch_add(n as u64, Relaxed);
+        }
+        if let Some(progress) = &mut media {
+            progress.received(Instant::now());
         }
         stats.dc_reads.fetch_add(1, Relaxed);
         stats.record_activity();
@@ -937,9 +1290,28 @@ pub(crate) async fn download<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         } else {
             &frame_buf[5..5 + n]
         };
-        match timeout(write_timeout, w.write_all(bytes)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
+        let header_len = bytes.len() - n;
+        let started = media.as_ref().map(|_| (Instant::now(), stats.flow_delay()));
+        let write =
+            write_client_bytes(&mut w, bytes, header_len, write_timeout, stats, |payload| {
+                if let Some(progress) = &mut media {
+                    progress.delivered(payload);
+                }
+            })
+            .await;
+        let write = match write {
+            Err(error) if error.is::<FlowQueueTimeout>() => {
+                return stats.failed("flow_queue_timeout", error);
+            }
+            other => other,
+        };
+        if let (Some(progress), Some((start, paced))) = (&mut media, started) {
+            let queued = stats.flow_delay().saturating_sub(paced);
+            progress.finished(start + queued, n, write.is_ok());
+        }
+        match write {
+            Ok(()) => {}
+            Err(error) if error.is::<tokio::time::error::Elapsed>() => {
                 if let Some(counters) = &stats.counters {
                     sample_fd_retrans(
                         stats.client_fd,
@@ -947,7 +1319,7 @@ pub(crate) async fn download<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                         &counters.downstream_retrans_segs,
                     );
                 }
-                return stats.failed("client_write_error", error.into());
+                return stats.failed("client_write_idle", error);
             }
             Err(error) => {
                 if let Some(counters) = &stats.counters {
@@ -957,13 +1329,10 @@ pub(crate) async fn download<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                         &counters.downstream_retrans_segs,
                     );
                 }
-                return stats.failed("client_write_idle", error.into());
+                return stats.failed("client_write_error", error);
             }
         }
         if let Some(counters) = &stats.counters {
-            counters
-                .downstream_tx_bytes
-                .fetch_add(bytes.len() as u64, Relaxed);
             if last_retrans_sample.elapsed() >= RETRANS_SAMPLE_INTERVAL {
                 sample_fd_retrans(
                     stats.client_fd,
@@ -973,12 +1342,10 @@ pub(crate) async fn download<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 last_retrans_sample = Instant::now();
             }
         }
-        stats.downloaded.fetch_add(n as u64, Relaxed);
         stats.client_writes.fetch_add(1, Relaxed);
         if stats.diagnostics {
             stats.timeline.mark("client_write", n as u64);
         }
-        stats.stamp(&stats.first_dn_us, &stats.last_dn_us);
     }
 }
 pub(crate) async fn plain_copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -1007,7 +1374,9 @@ pub(crate) async fn counted_copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     tx_counter: &std::sync::atomic::AtomicU64,
     write_fd: Option<i32>,
     retrans_counter: &std::sync::atomic::AtomicU64,
+    media_counters: Option<&telemetry::Counters>,
 ) -> Result<()> {
+    let mut media = media_counters.map(MediaProgress::new);
     use std::sync::atomic::Ordering::Relaxed;
     const RETRANS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
     let mut buf = [0; wire::MAX_RECORD];
@@ -1043,20 +1412,70 @@ pub(crate) async fn counted_copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             return Ok(());
         }
         rx_counter.fetch_add(n as u64, Relaxed);
-        let res = timeout(idle, w.write_all(&buf[..n])).await;
-        if res.is_err()
-            || res.as_ref().is_ok_and(|r| r.is_err())
-            || last_retrans_sample.elapsed() >= RETRANS_SAMPLE_INTERVAL
-        {
+        let started = media.as_mut().map(|progress| {
+            let now = Instant::now();
+            progress.received(now);
+            now
+        });
+        let res = write_all_counted(&mut w, &buf[..n], 0, idle, |wire, _payload| {
+            tx_counter.fetch_add(wire as u64, Relaxed);
+            if let Some(progress) = &mut media {
+                progress.delivered(wire);
+            }
+        })
+        .await;
+        if let (Some(progress), Some(start)) = (&mut media, started) {
+            progress.finished(start, n, res.is_ok());
+        }
+        if res.is_err() || last_retrans_sample.elapsed() >= RETRANS_SAMPLE_INTERVAL {
             sample_fd_retrans(write_fd, &mut prev_retrans, retrans_counter);
             last_retrans_sample = Instant::now();
         }
-        res??;
+        res?;
         let done_ms = session_start
             .elapsed()
             .as_millis()
             .min(u128::from(u64::MAX)) as u64;
         last_activity_ms.store(done_ms, Relaxed);
-        tx_counter.fetch_add(n as u64, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod media_progress_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn gaps_require_bulk_and_resume_and_exclude_slow_writes() {
+        let c = telemetry::Counters::default();
+        let mut p = MediaProgress::new(&c);
+        let pause = MediaProgress::PAUSE;
+        tokio::time::advance(pause).await;
+        p.received(Instant::now());
+        p.delivered(128);
+        p.finished(Instant::now(), 128, true);
+        tokio::time::advance(pause).await;
+        p.received(Instant::now());
+        for _ in 0..4 {
+            p.delivered(16384);
+            p.finished(Instant::now(), 16384, true);
+        }
+        tokio::time::advance(pause).await;
+        assert_eq!(c.snapshot_json("direct")["media_read_gaps"], 0);
+        p.received(Instant::now());
+        let start = Instant::now();
+        tokio::time::advance(pause).await;
+        p.delivered(1024);
+        p.finished(start, 1024, true);
+        p.received(Instant::now());
+        p.finished(Instant::now(), 88, false);
+        let snap = c.snapshot_json("direct");
+        assert_eq!(snap["media_read_gaps"], 1);
+        assert_eq!(snap["media_read_gap_ms"], 2000);
+        assert_eq!(snap["media_slow_writes"], 1);
+        assert_eq!(snap["media_slow_write_ms"], 2000);
+        assert_eq!(snap["media_write_failures"], 1);
+        assert_eq!(snap["media_delivered_bytes"], 66688);
+        assert_eq!(snap["media_completed_frames"], 6);
+        assert_eq!(snap["media_completed_bytes"], 66688);
     }
 }

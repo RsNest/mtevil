@@ -5,7 +5,46 @@
 //! the warm pool so cross-border packet loss never causes TCP-over-TCP
 //! head-of-line blocking across independent users.
 
-use super::*;
+use crate::serve::configure_tcp_socket;
+use crate::{config, State};
+use anyhow::{bail, ensure, Context, Result};
+use sha2::Digest;
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+    time::{timeout, Instant},
+};
+
+#[cfg(test)]
+use crate::access_lock;
+#[cfg(test)]
+use crate::config::{Config, EgressStrategy, NamedSecret, Role};
+#[cfg(test)]
+use crate::connect::probe_telegram_e2e;
+#[cfg(test)]
+use crate::cover::CoverResolver;
+#[cfg(test)]
+use crate::egress_health::EgressHealth;
+#[cfg(test)]
+use crate::egress_server::{serve_egress_with_security, EgressSecurityConfig};
+#[cfg(test)]
+use crate::serve::{detect_fd_used, serve};
+#[cfg(test)]
+use crate::telemetry;
+#[cfg(test)]
+use crate::wire;
+#[cfg(test)]
+use mtevil_guard::replay::ReplayCache;
+#[cfg(test)]
+use mtevil_proto::AesCtr;
+#[cfg(test)]
+use tokio::net::TcpListener;
+#[cfg(test)]
+use tokio::sync::{Mutex, Semaphore};
+#[cfg(test)]
+use zeroize::Zeroizing;
+
 use rand::RngCore;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
@@ -30,7 +69,7 @@ const MAX_WS_WRITE_CHUNK: usize = 16 * 1024;
 /// Maximum idle lifetime of a pre-warmed WebSocket connection in the pool.
 const WARM_CONN_MAX_IDLE: Duration = Duration::from_secs(45);
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct WsEndpoint {
     pub tls: bool,
     pub host: String,
@@ -68,6 +107,12 @@ impl WsEndpoint {
     pub fn redacted_label(&self) -> String {
         let scheme = if self.tls { "wss" } else { "ws" };
         format!("{scheme}://{}:{}/***", self.bracketed_host(), self.port)
+    }
+}
+
+impl fmt::Debug for WsEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.redacted_label())
     }
 }
 
@@ -247,7 +292,7 @@ impl FromStr for EgressEndpoint {
                         .context("invalid query parameter in WebSocket egress URL")?;
                     ensure!(
                         k == "connect",
-                        "unsupported query parameter '{k}' in WebSocket egress URL (only ?connect=IP:PORT is supported)"
+                        "unsupported query parameter in WebSocket egress URL (only ?connect=IP:PORT is supported)"
                     );
                     let sa: SocketAddr = v
                         .parse()
@@ -381,6 +426,7 @@ pub(crate) struct WsStream<S> {
     rx_app: Vec<u8>,
     rx_app_pos: usize,
     rx_eof: bool,
+    rx_fragmented: bool,
     tx_buf: Vec<u8>,
     tx_pos: usize,
     staged_input_len: usize,
@@ -398,6 +444,7 @@ impl<S> WsStream<S> {
             rx_app: Vec::new(),
             rx_app_pos: 0,
             rx_eof: false,
+            rx_fragmented: false,
             tx_buf: Vec::with_capacity(MAX_WS_WRITE_CHUNK + 16),
             tx_pos: 0,
             staged_input_len: 0,
@@ -461,8 +508,16 @@ impl<S> WsStream<S> {
         let mask_key = hdr.mask_key;
         let total_len = hdr.total_len;
         match opcode {
-            // Continuation (0x0), Text (0x1), Binary (0x2)
-            0x0..=0x2 => {
+            // ADR-005 carries binary data only. Deliver fragments as a stream
+            // without buffering an entire message. Control frames may interleave.
+            0x0 | 0x2 => {
+                if (opcode == 0x0) != self.rx_fragmented {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "invalid WebSocket continuation sequence",
+                    ));
+                }
+                self.rx_fragmented = !hdr.fin;
                 if self.rx_app_pos >= self.rx_app.len() {
                     self.rx_app.clear();
                     self.rx_app_pos = 0;
@@ -479,6 +534,12 @@ impl<S> WsStream<S> {
             }
             // Close (0x8)
             0x8 => {
+                if self.rx_fragmented {
+                    return Err(std::io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "WebSocket closed during fragmented message",
+                    ));
+                }
                 self.rx_eof = true;
             }
             // Ping (0x9)
@@ -585,10 +646,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                 Poll::Ready(Ok(())) => {
                     let filled = rbuf.filled();
                     if filled.is_empty() {
-                        if this.rx_raw_pos < this.rx_raw.len() {
+                        if this.rx_fragmented || this.rx_raw_pos < this.rx_raw.len() {
                             return Poll::Ready(Err(std::io::Error::new(
                                 ErrorKind::UnexpectedEof,
-                                "truncated WebSocket frame before EOF",
+                                "truncated WebSocket message before EOF",
                             )));
                         }
                         this.rx_eof = true;
@@ -665,6 +726,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
 }
 
 pub(crate) enum UpstreamStream {
+    Measured(Box<UpstreamStream>, crate::smart::Transfer),
     Tcp(TcpStream),
     Ws(Box<WsStream<MaybeTlsStream>>),
 }
@@ -674,6 +736,7 @@ impl UpstreamStream {
         match self {
             Self::Tcp(tcp) => tcp,
             Self::Ws(ws) => ws.inner_ref().tcp_ref(),
+            Self::Measured(s, _) => s.tcp_ref(),
         }
     }
 }
@@ -687,6 +750,16 @@ impl AsyncRead for UpstreamStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
             Self::Ws(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::Measured(s, m) => {
+                let before = buf.filled().len();
+                let result = Pin::new(s.as_mut()).poll_read(cx, buf);
+                if result.is_pending() {
+                    m.wait();
+                } else {
+                    m.received(buf.filled().len() - before);
+                }
+                result
+            }
         }
     }
 }
@@ -700,6 +773,13 @@ impl AsyncWrite for UpstreamStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
             Self::Ws(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            Self::Measured(s, m) => {
+                let r = Pin::new(s.as_mut()).poll_write(cx, buf);
+                if matches!(r,Poll::Ready(Ok(n)) if n>0) {
+                    m.sent();
+                }
+                r
+            }
         }
     }
 
@@ -707,6 +787,7 @@ impl AsyncWrite for UpstreamStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_flush(cx),
             Self::Ws(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Self::Measured(s, _) => Pin::new(s.as_mut()).poll_flush(cx),
         }
     }
 
@@ -714,6 +795,7 @@ impl AsyncWrite for UpstreamStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
             Self::Ws(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Self::Measured(s, _) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
     }
 }
@@ -789,9 +871,10 @@ pub(crate) async fn client_ws_upgrade<S: AsyncRead + AsyncWrite + Unpin>(
 pub(crate) async fn dial_ws_endpoint(
     ep: &WsEndpoint,
     tls_connector: Option<&tokio_native_tls::TlsConnector>,
+    retry_tcp: bool,
 ) -> Result<WsStream<MaybeTlsStream>> {
     let target = ep.dial_target();
-    let tcp = TcpStream::connect(&target)
+    let tcp = crate::connect::dial_tcp(retry_tcp, || TcpStream::connect(&target))
         .await
         .with_context(|| format!("connecting to WS egress {}", ep.redacted_label()))?;
     configure_tcp_socket(&tcp)?;
@@ -813,12 +896,12 @@ pub(crate) async fn dial_ws_endpoint(
 }
 
 /// Accept a server-side HTTP/1.1 WebSocket Upgrade on `egress` after reading `b"GET "`.
-pub(crate) async fn server_ws_accept(
-    mut edge: TcpStream,
+pub(crate) async fn server_ws_accept<S: AsyncRead + AsyncWrite + Unpin>(
+    mut edge: S,
     first4: &[u8; 4],
     expected_path: &str,
     peer_ip: IpAddr,
-) -> Result<(WsStream<TcpStream>, IpAddr, usize, usize)> {
+) -> Result<(WsStream<S>, IpAddr, usize, usize)> {
     let mut raw = Vec::with_capacity(512);
     raw.extend_from_slice(first4);
     let mut chunk = [0u8; 1024];
@@ -827,22 +910,10 @@ pub(crate) async fn server_ws_accept(
             Ok(Some(req)) => break req,
             Ok(None) => {}
             Err(err) => {
-                let msg = err.to_string();
-                if msg.contains("non-UTF8") {
-                    let _ = edge
-                        .write_all(
-                            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        )
-                        .await;
-                    let _ = edge.shutdown().await;
-                } else if msg.contains("method") || msg.contains("target") {
-                    let _ = edge
-                        .write_all(
-                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        )
-                        .await;
-                    let _ = edge.shutdown().await;
-                }
+                let _ = edge.write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ).await;
+                let _ = edge.shutdown().await;
                 return Err(err);
             }
         }
@@ -858,7 +929,9 @@ pub(crate) async fn server_ws_accept(
         raw.extend_from_slice(&chunk[..n]);
     };
 
-    let rx_hdr_bytes = raw.len().saturating_sub(4);
+    // The caller already counted "GET ". Read-ahead belongs to WsStream;
+    // its decoded payload is counted when the egress handler consumes it.
+    let rx_hdr_bytes = parsed.hdr_end - first4.len();
     let effective_ip = parsed.forwarded_ip.unwrap_or(peer_ip);
     let hdr_end = parsed.hdr_end;
 
@@ -871,7 +944,7 @@ pub(crate) async fn server_ws_accept(
 
     let Some(key_b64) = parsed.ws_key.filter(|_| parsed.has_upgrade_websocket) else {
         let resp =
-            b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            b"HTTP/1.1 426 Upgrade Required\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let _ = edge.write_all(resp).await;
         let _ = edge.shutdown().await;
         bail!("missing WebSocket Upgrade headers on egress");
@@ -953,6 +1026,17 @@ impl WsWarmPool {
         let mut found = None;
         while let Some((conn, created_at)) = q.pop_front() {
             if now.saturating_duration_since(created_at) < WARM_CONN_MAX_IDLE {
+                // Check only already observable EOF/errors, without consuming
+                // bytes or waiting. An in-flight close is handled by fresh dial.
+                let mut byte = [0u8; 1];
+                let mut buf = ReadBuf::new(&mut byte);
+                let mut cx = TaskContext::from_waker(std::task::Waker::noop());
+                if matches!(
+                    conn.inner_ref().tcp_ref().poll_peek(&mut cx, &mut buf),
+                    Poll::Ready(Ok(0) | Err(_))
+                ) {
+                    continue;
+                }
                 found = Some(conn);
                 break;
             }
@@ -976,10 +1060,22 @@ impl WsWarmPool {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn push_warm_for_test(&self, idx: usize, stream: WsStream<MaybeTlsStream>) -> bool {
+        let Some(slot) = self.slots.get(&idx) else {
+            return false;
+        };
+        slot.idle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back((stream, Instant::now()));
+        true
+    }
+
     pub(crate) fn spawn_replenishers(
         self: &Arc<Self>,
         state: Arc<State>,
-        mut stop_rx: tokio::sync::watch::Receiver<bool>,
+        stop_rx: tokio::sync::watch::Receiver<bool>,
     ) -> Vec<tokio::task::JoinHandle<()>> {
         if self.target_per_node == 0 {
             return Vec::new();
@@ -991,6 +1087,7 @@ impl WsWarmPool {
             let st = state.clone();
             let mut rx = stop_rx.clone();
             handles.push(tokio::spawn(async move {
+                let mut failures = 0u32;
                 loop {
                     if *rx.borrow() {
                         break;
@@ -1020,13 +1117,19 @@ impl WsWarmPool {
 
                     if missing > 0 && !in_cooldown {
                         let dial_budget = st.handshake.min(Duration::from_secs(5));
-                        match timeout(
-                            dial_budget,
-                            dial_ws_endpoint(&slot.endpoint, Some(&pool.tls_connector)),
-                        )
-                        .await
-                        {
+                        let result = tokio::select! {
+                            biased;
+                            changed = rx.changed() => {
+                                if changed.is_err() || *rx.borrow() { break; }
+                                continue;
+                            }
+                            result = timeout(dial_budget, dial_ws_endpoint(
+                                &slot.endpoint, Some(&pool.tls_connector), false
+                            )) => result,
+                        };
+                        match result {
                             Ok(Ok(ws_conn)) => {
+                                failures = 0;
                                 let mut q = slot.idle.lock().unwrap_or_else(|e| e.into_inner());
                                 if q.len() < pool.target_per_node {
                                     q.push_back((ws_conn, Instant::now()));
@@ -1034,10 +1137,13 @@ impl WsWarmPool {
                                 continue;
                             }
                             _ => {
-                                // Back off briefly on background pre-warm failure.
+                                failures = failures.saturating_add(1);
+                                let delay = mtevil_egress::compute_egress_cooldown(
+                                    Duration::from_secs(2), Duration::from_secs(30), failures,
+                                );
                                 tokio::select! {
-                                    _ = rx.changed() => if *rx.borrow() { break; },
-                                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                                    changed = rx.changed() => if changed.is_err() || *rx.borrow() { break; },
+                                    () = tokio::time::sleep(delay) => {}
                                 }
                                 continue;
                             }
@@ -1045,8 +1151,8 @@ impl WsWarmPool {
                     }
 
                     tokio::select! {
-                        _ = rx.changed() => {
-                            if *rx.borrow() {
+                        changed = rx.changed() => {
+                            if changed.is_err() || *rx.borrow() {
                                 break;
                             }
                         }
@@ -1056,8 +1162,6 @@ impl WsWarmPool {
                 }
             }));
         }
-        // Silence unused mut warning if slots is empty.
-        let _ = &mut stop_rx;
         handles
     }
 }
@@ -1066,6 +1170,27 @@ impl WsWarmPool {
 mod ws_tests {
     use super::*;
     use aes::cipher::KeyIvInit;
+
+    #[tokio::test]
+    async fn inv10_panel_skip_closed_warm_connection_even_before_idle_ttl() -> Result<()> {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = l.local_addr()?;
+        let pool = WsWarmPool::new(&[format!("ws://{addr}/ws/pool-test").parse()?], 1, None)?;
+        let client = TcpStream::connect(addr).await?;
+        let (server, _) = l.accept().await?;
+        drop(server);
+        let mut buf = [0; 1];
+        assert_eq!(
+            timeout(Duration::from_secs(2), client.peek(&mut buf)).await??,
+            0
+        );
+        assert!(pool.push_warm_for_test(
+            0,
+            WsStream::new(MaybeTlsStream::Plain(client), true, Vec::new())
+        ));
+        assert!(pool.pop_warm(0).is_none());
+        Ok(())
+    }
 
     #[test]
     fn endpoint_parsing_redaction_and_rfc6455_accept_vector() -> Result<()> {
@@ -1090,6 +1215,8 @@ mod ws_tests {
 
         let wss_ov: EgressEndpoint =
             "wss://[2001:db8::1]:8443/ws/sec_1?connect=127.0.0.1:18443".parse()?;
+        assert!(!format!("{wss_ov:?}").contains("sec_1"));
+        assert!(!format!("{wss_ov:?}").contains("127.0.0.1"));
         assert_eq!(wss_ov.port(), 8443);
         assert_eq!(wss_ov.redacted_label(), "wss://[2001:db8::1]:8443/***");
         let serialized = serde_json::to_string(&wss_ov)?;
@@ -1110,6 +1237,49 @@ mod ws_tests {
                 bad.parse::<EgressEndpoint>().is_err(),
                 "expected error for {bad}"
             );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ws_binary_stream_rejects_invalid_fragment_sequences() -> Result<()> {
+        for (frames, kind) in [
+            (&[0x80, 1, 42][..], ErrorKind::InvalidData),
+            (&[0x81, 1, 42], ErrorKind::InvalidData),
+            (&[0x02, 0, 0x82, 1, 42], ErrorKind::InvalidData),
+            (&[0x02, 0, 0x8a, 0, 0x02, 0], ErrorKind::InvalidData),
+            (&[0x02, 0, 0x00, 0], ErrorKind::UnexpectedEof),
+            (&[0x02, 0, 0x88, 0], ErrorKind::UnexpectedEof),
+        ] {
+            let mut stream = WsStream::new(tokio::io::empty(), true, frames.to_vec());
+            let mut out = Vec::new();
+            let result = stream.read_to_end(&mut out).await;
+            assert_eq!(result.err().map(|e| e.kind()), Some(kind), "{frames:?}");
+            assert!(out.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ws_control_frames_preserve_binary_fragment_state() -> Result<()> {
+        for client in [true, false] {
+            let mut raw = Vec::new();
+            for (opcode, payload) in [
+                (0x02, b"a"),
+                (0x89, b"?"),
+                (0x00, b"b"),
+                (0x8a, b"!"),
+                (0x80, b"c"),
+                (0x82, b"d"),
+            ] {
+                let start = raw.len();
+                WsStream::<tokio::io::Empty>::encode_frame_into(&mut raw, opcode, payload, !client);
+                raw[start] = opcode;
+            }
+            let mut stream = WsStream::new(tokio::io::empty(), client, raw);
+            let mut out = Vec::new();
+            stream.read_to_end(&mut out).await?;
+            assert_eq!(out, b"abcd");
         }
         Ok(())
     }
@@ -1315,12 +1485,14 @@ mod ws_tests {
             Duration::from_secs(60),
         ));
         let edge_state = Arc::new(State {
-            secrets: std::sync::RwLock::new(Arc::new(vec![NamedSecret {
-                name: "default".to_string(),
-                key: Zeroizing::new(secret_key),
-            }])),
+            access: access_lock(
+                vec![NamedSecret {
+                    name: "default".to_string(),
+                    key: Zeroizing::new(secret_key),
+                }],
+                "example.com",
+            ),
             sni: "example.com".to_string(),
-            allowed_snis: std::sync::RwLock::new(Arc::new("example.com".to_string())),
             cover_resolver,
             enable_dd: true,
             proxy_protocol: false,
@@ -1341,6 +1513,7 @@ mod ws_tests {
             egress_probe_interval: Duration::from_secs(30),
             egress_probe_degraded_interval: Duration::from_secs(5),
             egress_hedge_ms: 150,
+            egress_mptcp: false,
             egress_use_mtv3: true,
             client_hello: Duration::from_secs(3),
             handshake: Duration::from_secs(4),
@@ -1382,6 +1555,7 @@ mod ws_tests {
         });
 
         let probe_cfg = Config {
+            flow_mbps: 0,
             role: Role::Edge,
             listen: edge_addr,
             secret_file: Some(sec_file),
@@ -1417,6 +1591,7 @@ mod ws_tests {
             egress_probe_degraded_interval_secs: 5,
             egress_hedge_ms: 150,
             egress_accept_legacy: false,
+            egress_mptcp: false,
             egress_use_mtv3: true,
             egress_allow_from: Vec::new(),
             egress_max_failed_per_ip: 16,
@@ -1477,6 +1652,33 @@ mod ws_tests {
         let _ = eg2_stop_tx.send(());
         let _ = eg2_task.await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ws_upgrade_rx_accounting_is_independent_of_read_ahead() -> Result<()> {
+        let request = b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\
+                        Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+                        Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        let mut frames = Vec::new();
+        for data in [b"MTV3", b"data"] {
+            WsStream::<tokio::io::DuplexStream>::encode_frame_into(&mut frames, 2, data, true);
+        }
+        // Preload exactly this many frame bytes alongside the HTTP request.
+        // Include a split frame header, partial payload and two complete frames.
+        for ahead in [0, 1, 8, 10, frames.len()] {
+            let (mut client, server) = tokio::io::duplex(1024);
+            client.write_all(&request[4..]).await?;
+            client.write_all(&frames[..ahead]).await?;
+            let (mut ws, _, rx, _) =
+                server_ws_accept(server, b"GET ", "/ws", "127.0.0.1".parse()?).await?;
+            assert_eq!(4 + rx, request.len(), "read ahead: {ahead}");
+            client.write_all(&frames[ahead..]).await?;
+            client.shutdown().await?;
+            let mut decoded = Vec::new();
+            ws.read_to_end(&mut decoded).await?;
+            assert_eq!(decoded, b"MTV3data");
+        }
         Ok(())
     }
 
@@ -1578,6 +1780,8 @@ mod ws_tests {
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
 
         let srv_active = active_conns.clone();
+        let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let srv_closed = closed.clone();
         let srv_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -1585,6 +1789,7 @@ mod ws_tests {
                     acc = listener.accept() => {
                         let Ok((mut s, peer)) = acc else { break; };
                         let active = srv_active.clone();
+                        let closed = srv_closed.clone();
                         tokio::spawn(async move {
                             struct Guard(Arc<std::sync::atomic::AtomicUsize>);
                             impl Drop for Guard {
@@ -1605,8 +1810,13 @@ mod ws_tests {
                             };
                             let mut buf = [0u8; 16];
                             if let Ok(2) = ws.read_exact(&mut buf[..2]).await {
-                                let _ = ws.write_all(&buf[..2]).await;
-                                let _ = ws.shutdown().await;
+                                // Let the client send its masked Close before dropping
+                                // the mock. An immediate drop races the final write.
+                                if ws.write_all(&buf[..2]).await.is_ok()
+                                    && matches!(timeout(Duration::from_secs(3), ws.read(&mut buf)).await, Ok(Ok(0)))
+                                    && ws.shutdown().await.is_ok() {
+                                    closed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
                             }
                         });
                     }
@@ -1625,9 +1835,8 @@ mod ws_tests {
         let before_fds = detect_fd_used();
         let (pool_stop_tx, pool_stop_rx) = tokio::sync::watch::channel(false);
         let state = Arc::new(State {
-            secrets: std::sync::RwLock::new(Arc::new(Vec::new())),
+            access: access_lock(Vec::new(), "example.com"),
             sni: "example.com".to_string(),
-            allowed_snis: std::sync::RwLock::new(Arc::new("example.com".to_string())),
             cover_resolver: Arc::new(CoverResolver::new(
                 "127.0.0.1:9".to_string(),
                 Duration::from_secs(60),
@@ -1651,6 +1860,7 @@ mod ws_tests {
             egress_probe_interval: Duration::from_secs(30),
             egress_probe_degraded_interval: Duration::from_secs(5),
             egress_hedge_ms: 150,
+            egress_mptcp: false,
             egress_use_mtv3: true,
             client_hello: Duration::from_secs(3),
             handshake: Duration::from_secs(4),
@@ -1686,13 +1896,17 @@ mod ws_tests {
                 for _ in 0..SESSIONS_PER_WORKER {
                     let mut stream = match pool.pop_warm(0) {
                         Some(s) => s,
-                        None => dial_ws_endpoint(&ep, None).await?,
+                        None => dial_ws_endpoint(&ep, None, false).await?,
                     };
                     stream.write_all(b"ok").await?;
                     let mut ack = [0u8; 2];
                     stream.read_exact(&mut ack).await?;
                     ensure!(&ack == b"ok", "unexpected WS echo ack");
-                    stream.shutdown().await?;
+                    stream.shutdown().await.context("sending client Close")?;
+                    ensure!(
+                        timeout(Duration::from_secs(3), stream.read(&mut ack)).await?? == 0,
+                        "missing server Close"
+                    );
                 }
                 Ok::<_, anyhow::Error>(())
             });
@@ -1717,6 +1931,10 @@ mod ws_tests {
             active_conns.load(std::sync::atomic::Ordering::Relaxed),
             0,
             "all 10,000 server WS handler tasks should have exited"
+        );
+        assert_eq!(
+            closed.load(std::sync::atomic::Ordering::Relaxed),
+            WORKERS * SESSIONS_PER_WORKER
         );
         if let (Some(before), Some(after)) = (before_fds, detect_fd_used()) {
             assert!(

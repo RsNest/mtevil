@@ -12,4 +12,5 @@
 **/state
 **/target
 **/.env
+**/.panel-https
 **/*secret*

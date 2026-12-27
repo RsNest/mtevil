@@ -1,0 +1,8 @@
+{
+  "sessions": 200,
+  "normal_batch_close": {"sessions": 200, "unique_close_ext": 200, "lost_close_ext": 0, "duplicate_close_ext": 0, "close_latency_ms": {"p50": 0.443514, "p95": 0.856287, "p99": 0.907767}},
+  "receiver_drop_before_echo": {"sessions": 64, "unique_close_ext": 64, "lost_close_ext": 0, "duplicate_close_ext": 0},
+  "concurrent_split_drop": {"sessions": 200, "unique_close_ext": 200, "lost_close_ext": 0, "duplicate_close_ext": 0, "close_latency_ms": {"p50": 0.060069, "p95": 0.094329, "p99": 0.194257}},
+  "burst_close": {"sessions": 16, "unique_close_ext": 16, "lost_close_ext": 0, "duplicate_close_ext": 0, "backpressure_drops_delta": 16, "dropped_close_ext": 0, "active_sessions_after": 0},
+  "active_sessions_after": 0
+}

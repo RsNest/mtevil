@@ -1,0 +1,10 @@
+   Compiling mtevil-me-pool v0.1.0 (/home/ruslan/Documents/Codex/2026-12-19/new-chat-4/outputs/mtevil/crates/me-pool)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.09s
+     Running unittests src/lib.rs (/home/ruslan/Documents/Codex/2026-12-19/new-chat-4/work/rust-target/debug/build/mtevil-me-pool/7be01809ecc9b598/out/mtevil_me_pool-7be01809ecc9b598)
+
+running 2 tests
+test conn::queue_budget_tests::review_closed_rx ... ok
+test conn::queue_budget_tests::review_late_overbudget ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.00s
+

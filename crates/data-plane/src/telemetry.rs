@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex,
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -79,6 +79,13 @@ pub struct ClientHelloIncompleteSample {
 
 #[derive(Default)]
 pub struct Counters {
+    pub(crate) host: crate::host_health::Health,
+    pub(crate) routes: crate::smart::Shared,
+    pub(crate) admission: crate::admission::Admission,
+    pub(crate) flow: Option<crate::flow::Flow>,
+    pub(crate) access_reload_failed: AtomicBool,
+    pub(crate) access_checked_unix_ms: AtomicU64,
+    pub(crate) policy_reload_failed: AtomicBool,
     pub next: AtomicU64,
     pub active: AtomicU64,
     pub completed: AtomicU64,
@@ -99,10 +106,23 @@ pub struct Counters {
     pub replay_flush_failed: AtomicU64,
     pub forced_close: AtomicU64,
     dc_rotation: [std::sync::atomic::AtomicUsize; 5],
+    pub media_delivered_bytes: AtomicU64,
+    pub media_completed_frames: AtomicU64,
+    pub media_completed_bytes: AtomicU64,
+    pub media_read_gaps: AtomicU64,
+    pub media_read_gap_ms: AtomicU64,
+    pub media_slow_writes: AtomicU64,
+    pub media_slow_write_ms: AtomicU64,
+    pub media_write_failures: AtomicU64,
+    pub runtime_stats_published: AtomicU64,
+    pub runtime_stats_missing_dir: AtomicU64,
+    pub runtime_stats_write_failed: AtomicU64,
+    pub runtime_stats_last_success_unix_ms: AtomicU64,
     pub dc_backup_started: AtomicU64,
     pub dc_backup_won: AtomicU64,
     pub dc_self_check_ok: AtomicU64,
     pub dc_self_check_failed: AtomicU64,
+    pub(crate) telegram_dc: Mutex<Vec<crate::egress_health::DcCheck>>,
     pub cover_dns_fail: AtomicU64,
     pub egress_legacy_connections: AtomicU64,
     pub egress_mtv3_connections: AtomicU64,
@@ -120,6 +140,12 @@ pub struct Counters {
 }
 
 impl Counters {
+    pub(crate) fn with_flow(mbps: u32) -> Self {
+        Self {
+            flow: Some(crate::flow::Flow::new(mbps)),
+            ..Self::default()
+        }
+    }
     // Only negative DC IDs use rotation. Unrelated traffic must not advance
     // the cursor or pin repeated media requests to the same endpoint.
     pub fn next_media_seq(&self, dc: i16) -> usize {
@@ -215,7 +241,7 @@ impl Counters {
                 "mode": "disabled",
             }),
         };
-        json!({
+        let mut snapshot = json!({
             "role": role,
             "started_unix_ms": started_unix_ms,
             "ts_unix_ms": now_unix_ms,
@@ -280,7 +306,44 @@ impl Counters {
                 })
                 .unwrap_or(Value::Null),
             "me": me_json,
-        })
+        });
+        self.host.include(&mut snapshot);
+        snapshot["access_reload_failed"] =
+            Value::from(self.access_reload_failed.load(Ordering::Relaxed));
+        snapshot["policy_reload_failed"] =
+            Value::from(self.policy_reload_failed.load(Ordering::Relaxed));
+        snapshot["route_quality"] = self
+            .routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .report();
+        if let Some(flow) = &self.flow {
+            flow.snapshot(
+                &mut snapshot,
+                now_unix_ms,
+                self.downstream_tx_bytes.load(Ordering::Relaxed),
+                self.downstream_rx_bytes.load(Ordering::Relaxed),
+            );
+            snapshot["flow_mbps"] = Value::from(flow.mbps());
+            snapshot["flow_waits"] = Value::from(flow.waits.load(Ordering::Relaxed));
+        }
+        for (key, counter) in self.media_metrics() {
+            snapshot[key] = Value::from(counter.load(Ordering::Relaxed));
+        }
+        snapshot
+    }
+
+    fn media_metrics(&self) -> [(&'static str, &AtomicU64); 8] {
+        [
+            ("media_delivered_bytes", &self.media_delivered_bytes),
+            ("media_completed_frames", &self.media_completed_frames),
+            ("media_completed_bytes", &self.media_completed_bytes),
+            ("media_read_gaps", &self.media_read_gaps),
+            ("media_read_gap_ms", &self.media_read_gap_ms),
+            ("media_slow_writes", &self.media_slow_writes),
+            ("media_slow_write_ms", &self.media_slow_write_ms),
+            ("media_write_failures", &self.media_write_failures),
+        ]
     }
 
     pub fn render_prometheus_with_me(
@@ -349,7 +412,10 @@ impl Counters {
         for (name, value) in [
             ("dc_backup_started", &self.dc_backup_started),
             ("dc_backup_won", &self.dc_backup_won),
-        ] {
+        ]
+        .into_iter()
+        .chain(self.media_metrics())
+        {
             let _ = writeln!(out, "# TYPE mtevil_{name}_total counter");
             let _ = writeln!(out, "mtevil_{name}_total {}", value.load(Ordering::Relaxed));
         }
@@ -502,6 +568,64 @@ impl Counters {
             out,
             "mtevil_forced_close_total {}",
             self.forced_close.load(Ordering::Relaxed)
+        );
+
+        let stats_published = self.runtime_stats_published.load(Ordering::Relaxed);
+        let stats_missing_dir = self.runtime_stats_missing_dir.load(Ordering::Relaxed);
+        let stats_write_failed = self.runtime_stats_write_failed.load(Ordering::Relaxed);
+        let stats_last_success_ms = self
+            .runtime_stats_last_success_unix_ms
+            .load(Ordering::Relaxed);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let stats_age_seconds = if stats_last_success_ms == 0 {
+            -1.0
+        } else {
+            now_ms.saturating_sub(stats_last_success_ms) as f64 / 1000.0
+        };
+        let _ = writeln!(
+            out,
+            "# HELP mtevil_runtime_stats_writes_total Runtime stats publish outcomes by kind"
+        );
+        let _ = writeln!(out, "# TYPE mtevil_runtime_stats_writes_total counter");
+        let _ = writeln!(
+            out,
+            "mtevil_runtime_stats_writes_total{{kind=\"published\"}} {stats_published}"
+        );
+        let _ = writeln!(
+            out,
+            "mtevil_runtime_stats_writes_total{{kind=\"missing_dir\"}} {stats_missing_dir}"
+        );
+        let _ = writeln!(
+            out,
+            "mtevil_runtime_stats_writes_total{{kind=\"write_failed\"}} {stats_write_failed}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mtevil_runtime_stats_last_success_timestamp_seconds Unix timestamp of last successful runtime stats publish (0 if none)"
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mtevil_runtime_stats_last_success_timestamp_seconds gauge"
+        );
+        let _ = writeln!(
+            out,
+            "mtevil_runtime_stats_last_success_timestamp_seconds {:.3}",
+            stats_last_success_ms as f64 / 1000.0
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mtevil_runtime_stats_last_success_age_seconds Seconds since last successful runtime stats publish (-1 if none)"
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mtevil_runtime_stats_last_success_age_seconds gauge"
+        );
+        let _ = writeln!(
+            out,
+            "mtevil_runtime_stats_last_success_age_seconds {stats_age_seconds:.3}"
         );
 
         let _ = writeln!(
@@ -747,6 +871,9 @@ impl<'a> Session<'a> {
             start: Instant::now(),
             outcome: "cancelled",
         }
+    }
+    pub(crate) fn finish_unused(&mut self) {
+        self.outcome = "unused";
     }
     pub fn finish(&mut self, result: &anyhow::Result<()>) {
         if let Err(error) = result {

@@ -1,0 +1,44 @@
+{
+  "environment": {
+    "benchmark": "local ME relay with mock ME, pause/read resume and close lifecycle",
+    "no_public_network": true,
+    "suite": "me-relay"
+  },
+  "scenarios": [
+    {
+      "active_sessions_after": 0,
+      "alloc_profile": {
+        "alloc_bytes": 3491495009,
+        "alloc_ops": 69789,
+        "dealloc_bytes": 3491282246,
+        "dealloc_ops": 69771,
+        "peak_live_bytes": 18246920
+      },
+      "backpressure_drops": 0,
+      "bytes": 268435456,
+      "client_bytes_received": 268435456,
+      "close_ext_count": 1,
+      "dropped_close_ext": 0,
+      "elapsed_ms": 13014.722367999999,
+      "fds_after": 14,
+      "fds_before": 17,
+      "frames": 4096,
+      "frames_received": 4096,
+      "integrity_ok": true,
+      "mib": 256,
+      "pause_ms_actual": 1000.5979940000001,
+      "pause_ms_requested": 1000,
+      "payload_bytes": 65536,
+      "recovery_ms": 0.043547999999999996,
+      "relay_error": "session idle timeout",
+      "relay_finished": true,
+      "rss_after_kb": 14532,
+      "rss_before_kb": 11128,
+      "rss_delta_kb": 3404,
+      "scenario": "me_media_relay_pause_resume_and_close",
+      "tasks_after": 8,
+      "tasks_before": 9,
+      "throughput_mib_s": 19.670031581268383
+    }
+  ]
+}
