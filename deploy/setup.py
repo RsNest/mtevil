@@ -6793,7 +6793,22 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Trusted source CIDR(s) allowed to send PROXY protocol v2 headers (comma-separated or repeatable)",
     )
-    args = parser.parse_args(argv)
+    # mtevilctl inserts --dir between the command and its positional operands.
+    args = parser.parse_intermixed_args(argv)
+    # Commands passing args.extra wholesale validate it in their own handlers.
+    # Never silently discard an operand of a mutating command (e.g. update TAG).
+    if args.extra and args.command not in ("flow", "multipath", "cluster", "schedule", "diagnostics", "history"):
+        action = args.extra[0].strip().lower()
+        max_args = {
+            "sni": 1,
+            "user": 3 if action == "weight" else 1 if action in ("list", "ls") else 2,
+            "adtag": 2 if action == "set" else 1,
+            "egress": 1 if action in ("list", "ls", "show", "status", "check", "quality") else 2,
+        }.get(args.command, 0)
+        if len(args.extra) > max_args:
+            if args.command == "update":
+                parser.error("Укажите версию через update --version ТЕГ")
+            parser.error(f"Лишние аргументы команды {args.command}. См. mtevilctl help {args.command}")
     if args.drain is not None and args.command != "update":
         parser.error("--drain используется только с update")
     if args.compare:
