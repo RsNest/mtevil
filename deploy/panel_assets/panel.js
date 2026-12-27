@@ -4,6 +4,7 @@
   // in history, logs, local storage, chart labels or subsequent requests.
   let token = location.hash.slice(1);
   if (token) history.replaceState(null, "", "/");
+  const https = location.protocol === "https:";
   const $ = id => document.getElementById(id);
   const el = (tag, cls, text) => {
     const node = document.createElement(tag);
@@ -69,7 +70,9 @@
     $("advice").textContent=text;
   }
   function status(s) {
-    if (s.unavailable) return health("Нет связи с сервером","Проверьте туннель SSH и доступ к Docker. Повторим запрос автоматически.","bad");
+    if (s.unavailable) return health("Нет связи с сервером",https
+      ? "Проверьте доступ панели к Docker. Повторим запрос автоматически."
+      : "Проверьте туннель SSH и доступ к Docker. Повторим запрос автоматически.","bad");
     if (s.running===false) return health("Прокси остановлен","Запустите контейнер на сервере и нажмите «Проверить».","bad");
     if (s.stale) return health("Данные устарели","Проверьте свободное место и журнал прокси. Последние данные сохранены на экране.");
     const targets=(s.role==="edge"?s.egress_nodes:s.telegram_dc)||[];
@@ -349,8 +352,12 @@
     if(data){headers["Content-Type"]="application/json";headers["X-Mtevil-Csrf"]=csrf;opts.body=JSON.stringify(data);}
     let res;
     try{res=await fetch("/api/"+path,opts);}
-    catch{throw Error("Панель не ответила. Проверьте туннель SSH и состояние прокси.");}
-    if(res.status===401 || res.status===403){expired();throw Error("Войдите заново.");}
+    catch{throw Error(https
+      ? "Панель не ответила. Проверьте соединение и убедитесь, что mtevilctl panel запущена на сервере."
+      : "Панель не ответила. Проверьте туннель SSH и состояние прокси.");}
+    if(res.status===401 || res.status===403 || (https && res.status===502)){
+      expired();throw Error("Войдите заново.");
+    }
     const result=await res.json();
     if(!res.ok) throw Error(result.error||"Проверьте соединение и повторите.");
     return result;
@@ -577,7 +584,9 @@
       }
       token="";
       await poll();
-    }catch{token="";if(!stopped)health("Не удалось открыть панель","Проверьте туннель SSH и запустите mtevilctl panel заново.","bad");}
+    }catch{token="";if(!stopped)health("Не удалось открыть панель",https
+      ? "Запустите mtevilctl panel на сервере и откройте новую ссылку из терминала."
+      : "Проверьте туннель SSH и запустите mtevilctl panel заново.","bad");}
     setInterval(()=>{if(!document.hidden)poll();},5000);
     document.addEventListener("visibilitychange",()=>{if(!document.hidden)poll();});
     window.addEventListener("pagehide",()=>{if(dialog.open)dialog.close();clean();});

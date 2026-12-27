@@ -25,6 +25,8 @@ class CommunityTests(unittest.TestCase):
             self.assertTrue(photo.startswith(b"\xff\xd8"))
             self.assertLessEqual(len(payload["text"].encode("utf-16-le")), 2048)
             self.assertIn("mtevilctl panel", payload["text"])
+            self.assertIn("HTTPS", payload["text"])
+            self.assertIn("продление", payload["text"])
             self.assertIn("mtevilctl update", payload["text"])
             sent.append(payload.get("message_thread_id"))
             receipt.update(message_thread_id=sent[-1], photo=True, caption=payload["text"])

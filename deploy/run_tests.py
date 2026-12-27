@@ -33,6 +33,7 @@ SUITES = ("unit", "smoke", "integration", "upgrade", "full")
 # (real_container_token_rotation), config/cover check in container (cover_cert).
 SUITE_TESTS = {
     "smoke": (
+        "test_panel_gateway_docker.PanelGatewayDockerTests.test_loopback_https_restart_and_disable",
         "test_backup.BackupDockerTests.test_restore_on_fresh_project_preserves_telegram_link",
         "test_setup.SetupValidationTests.test_real_container_token_rotation_rollback_reconnects_edge_to_egress",
         "test_setup.SetupValidationTests.test_busy_443_prompts_new_port_and_starts_container",

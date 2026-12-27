@@ -7443,7 +7443,7 @@ def run_archive_command(root: Path, action: str, archive: Path) -> int:
     return module.run(root, action, archive)
 
 
-def run_panel_command(deploy_dir: Path) -> int:
+def run_panel_command(deploy_dir: Path, action: str = "") -> int:
     directory = Path(__file__).resolve().parent
     archive = directory / "panel.pyz"
     try:
@@ -7455,16 +7455,17 @@ def run_panel_command(deploy_dir: Path) -> int:
                 location = archive
             else:
                 location = directory
-                if not all((directory / name).is_file() for name in ("panel.py", "panel_data.py")):
+                if not all((directory / name).is_file() for name in ("panel.py", "panel_data.py", "panel_gateway.py")):
                     raise ChecksumError("не найден комплект панели (panel.pyz)")
             sys.path.insert(0, str(location))
             if __name__ == "__main__":
                 sys.modules["setup"] = sys.modules[__name__]
             import panel
+            import panel_gateway
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         print(err_text(f"Не удалось загрузить панель: {exc}."), file=sys.stderr)
         return 1
-    return panel.main(deploy_dir)
+    return panel_gateway.run(deploy_dir, action, panel)
 
 
 def _public_domain(value: str) -> str:
@@ -7726,11 +7727,14 @@ def main(argv: list[str] | None = None) -> int:
         check_domain_flags()
     if args.command in ("backup", "restore") and len(args.extra) != 1:
         parser.error(f"Укажите один файл, например mtevilctl {args.command} proxy.gpg")
+    if args.command == "panel" and args.extra and args.extra not in (["setup"], ["ssh"], ["status"], ["disable"]):
+        parser.error("Допустимы mtevilctl panel, panel setup, panel ssh, panel status и panel disable")
     # Commands passing args.extra wholesale validate it in their own handlers.
     # Never silently discard an operand of a mutating command (e.g. update TAG).
     if args.extra and args.command not in ("flow", "multipath", "cluster", "schedule", "diagnostics", "history"):
         action = args.extra[0].strip().lower()
         max_args = {
+            "panel": 1,
             "backup": 1,
             "restore": 1,
             "domain": 1,
@@ -7776,7 +7780,7 @@ def main(argv: list[str] | None = None) -> int:
         if not recover_interrupted_update(deploy_dir):
             return 1
         if args.command == "panel":
-            return run_panel_command(deploy_dir)
+            return run_panel_command(deploy_dir, args.extra[0] if args.extra else "")
         if args.command == "domain":
             return run_domain_command(deploy_dir, args.extra[0] if args.extra else None)
         if args.command == "schedule":
@@ -7850,7 +7854,15 @@ def main(argv: list[str] | None = None) -> int:
             except (RuntimeError, OSError) as exc:
                 print(err_text(str(exc)), file=sys.stderr)
                 return 1
-        return _wizard(args, repo_root, deploy_dir, cli_pp_allow_from, stack, locked)
+        first_install = not (deploy_dir / "config.json").exists()
+        result = _wizard(args, repo_root, deploy_dir, cli_pp_allow_from, stack, locked)
+    if (result == 0 and first_install and (deploy_dir / "config.json").is_file()
+            and sys.stdin.isatty() and sys.stdout.isatty()):
+        # A certificate or port issue must not undo the working proxy.
+        if run_panel_command(deploy_dir, "install"):
+            print("Прокси установлен. Для доступа к панели выполните mtevilctl panel ssh. "
+                  "Повторить настройку можно через mtevilctl panel setup.", file=sys.stderr)
+    return result
 
 
 def _wizard(args, repo_root, deploy_dir, cli_pp_allow_from, stack, locked):
