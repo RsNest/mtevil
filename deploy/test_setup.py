@@ -4678,18 +4678,24 @@ class SetupValidationTests(unittest.TestCase):
             revision = setup.run(["docker", "image", "inspect", "--format", '{{index .Config.Labels "org.opencontainers.image.revision"}}', base_img]).stdout.strip()
             self.assertEqual(revision, expected, "base image revision differs from release tag")
 
-        head_setup_bytes = (repo_root / "deploy" / "setup.py").read_bytes()
+        import build_panel
+        dist = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        build_panel.build(repo_root / "deploy", dist)
+        head_setup_bytes = (dist / "setup.py").read_bytes()
+        head_panel_bytes = (dist / "panel.pyz").read_bytes()
         head_ctl_bytes = (repo_root / "deploy" / "mtevilctl").read_bytes()
         head_inst_bytes = (repo_root / "deploy" / "install.sh").read_bytes()
         sha_lines = (
             f"{hashlib.sha256(head_inst_bytes).hexdigest()}  install.sh\n"
             f"{hashlib.sha256(head_setup_bytes).hexdigest()}  setup.py\n"
             f"{hashlib.sha256(head_ctl_bytes).hexdigest()}  mtevilctl\n"
+            f"{hashlib.sha256(head_panel_bytes).hexdigest()}  panel.pyz\n"
         ).encode("utf-8")
         assets_map = {
             "/download/v0.7.0/install.sh": head_inst_bytes,
             "/download/v0.7.0/setup.py": head_setup_bytes,
             "/download/v0.7.0/mtevilctl": head_ctl_bytes,
+            "/download/v0.7.0/panel.pyz": head_panel_bytes,
             "/download/v0.7.0/SHA256SUMS": sha_lines,
         }
         class _RelHandler(http.server.BaseHTTPRequestHandler):
@@ -4726,6 +4732,7 @@ class SetupValidationTests(unittest.TestCase):
                     {"name": "install.sh", "state": "uploaded", "browser_download_url": f"{dl_base}/install.sh"},
                     {"name": "setup.py", "state": "uploaded", "browser_download_url": f"{dl_base}/setup.py"},
                     {"name": "mtevilctl", "state": "uploaded", "browser_download_url": f"{dl_base}/mtevilctl"},
+                    {"name": "panel.pyz", "state": "uploaded", "browser_download_url": f"{dl_base}/panel.pyz"},
                     {"name": "SHA256SUMS", "state": "uploaded", "browser_download_url": f"{dl_base}/SHA256SUMS"},
                 ],
             }
@@ -4892,6 +4899,7 @@ class SetupValidationTests(unittest.TestCase):
                 probe(base_dir, "direct", "before")
                 r_up = run_ctl(d_dir, "update")
                 self.assertEqual(r_up.returncode, 0, msg="controller step failed: r_up")
+                self.assertEqual((d_dir / "panel.pyz").read_bytes(), head_panel_bytes)
                 self.assertEqual(setup.inspect_current_deployment(d_dir, proj_dir, head_img)[0], head_id)
                 probe(base_dir, "direct", "HEAD")
                 if base_tag == "v0.6.0":

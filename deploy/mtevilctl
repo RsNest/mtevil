@@ -33,6 +33,7 @@ overview() {
 mtevilctl — управление прокси
 
 Начало работы
+  panel            Запустить локальную панель владельца
   status           Состояние и версия
   link             Ссылка для Telegram
   users            Список пользователей
@@ -74,7 +75,7 @@ show_help() {
   case "$topic" in
     "") overview; return ;;
     all) ;;
-    user|egress|cluster|multipath|history|diagnostics|schedule|flow|doctor|traffic|status|update|rollback|link|sni|adtag|tuning|setup) ;;
+    user|egress|cluster|multipath|history|diagnostics|schedule|flow|doctor|traffic|panel|status|update|rollback|link|sni|adtag|tuning|setup) ;;
     *) echo "Нет такой команды. Список команд — mtevilctl help" >&2; return 2 ;;
   esac
   awk -v topic="$topic" '
@@ -89,12 +90,14 @@ show_help() {
   mtevilctl doctor --media 30  Измерить трафик всех подключений за 30 секунд
   mtevilctl doctor --all-dcs   Проверить Telegram DC 1–5 и время ответа
   mtevilctl doctor [--json]   Проверить HTTPS, Telegram DC 2 и счётчики соединений
+  mtevilctl panel             Запустить панель владельца на 127.0.0.1 через SSH
   mtevilctl status            Показать текущую версию, роль, SNI, состояние контейнера, время работы и версию для отката
   mtevilctl link              Показать текущую ссылку для подключения в Telegram (--sni <домен>, --user <имя>, --all, --webproxy)
   mtevilctl sni [домен]       Сменить основной домен маскировки (SNI) с сохранением работы прежних ссылок
   mtevilctl user               Можно также писать users, например mtevilctl users remove phone
   mtevilctl user list         Показать список дополнительных пользователей
   mtevilctl user add <имя>    Добавить пользователя и сразу вывести его персональную ссылку (без перезапуска контейнера)
+  mtevilctl user rotate <имя> Заменить ключ именного пользователя без вывода ссылки
   mtevilctl user del <имя>    Удалить пользователя (без перезапуска контейнера)
   mtevilctl adtag show        Показать статус рекламного тега ME (маскированно, без вывода полного значения)
   mtevilctl adtag set         Установить 32-hex ad_tag от @MTProxybot (рекомендуемый скрытый ввод без истории shell; права 0600, без рестарта)
@@ -152,7 +155,7 @@ original="$1"
 shift
 CMD="$(canonical "$original")"
 case "$CMD" in
-  status|doctor|update|rollback|traffic|link|sni|user|adtag|egress|cluster|multipath|history|diagnostics|schedule|flow|tuning|setup)
+  panel|status|doctor|update|rollback|traffic|link|sni|user|adtag|egress|cluster|multipath|history|diagnostics|schedule|flow|tuning|setup)
     for arg in "$@"; do
       if [[ "$arg" == "-h" || "$arg" == "--help" ]]; then
         show_help "$CMD"
