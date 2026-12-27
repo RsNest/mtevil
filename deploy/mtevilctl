@@ -143,7 +143,7 @@ show_help() {
   mtevilctl update --drain 120 Обновить egress после завершения потоков (нужен резерв)
   mtevilctl update --prerelease
                               Обновить контейнер с учётом предварительных релизов (alpha/beta/rc)
-  mtevilctl rollback          Вернуть предыдущую рабочую версию и конфигурацию локально (без интернета)
+  mtevilctl rollback          Вернуть предыдущую рабочую версию и конфигурацию из локальной копии с проверкой Telegram
   mtevilctl traffic           Показать активные сессии, принятые/отправленные байты по участкам и период счётчиков
   mtevilctl traffic --live    Короткая команда — mtevilctl watch
   mtevilctl traffic --live    Обновлять статистику каждую секунду (скорость приёма/отдачи, отключения, ретрансмиссии TCP; выход по Ctrl+C)

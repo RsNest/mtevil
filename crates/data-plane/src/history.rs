@@ -1,17 +1,15 @@
 //! Owner telemetry. Only the single blocking statistics writer touches this state.
 //! The wire totals and authenticated payload totals deliberately use different units.
 use crate::{access::AccessSnapshot, private_file};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
-const MINUTE: u64 = 60_000;
-const DAY: u64 = MINUTE * 1440;
-const MAX_CHECKPOINT: u64 = 32 << 20;
+mod checkpoint;
+use checkpoint::{Bytes, Checkpoint, Series, Window, DAY, MAX_CHECKPOINT, MINUTE};
 
 // A 256 MiB proxy must not allocate a 1440-slot ring for every credential.
 // Only the rolling per-user totals trade precision for space at large counts.
@@ -26,35 +24,8 @@ fn account_step(users: usize) -> u64 {
             _ => 60,
         }
 }
-type Bytes = [u64; 2];
-
-#[derive(Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Window {
-    // [UTC bucket start (ms), received from clients, sent to clients].
-    points: VecDeque<[u64; 3]>,
-    #[serde(skip)]
-    sum: Bytes,
-}
 
 impl Window {
-    fn validate(&mut self, step: u64, count: usize) -> bool {
-        let mut last = None;
-        self.sum = [0, 0];
-        if self.points.len() > count {
-            return false;
-        }
-        for &[time, rx, tx] in &self.points {
-            if time % step != 0 || last.is_some_and(|t| t >= time) {
-                return false;
-            }
-            last = Some(time);
-            self.sum[0] = self.sum[0].saturating_add(rx);
-            self.sum[1] = self.sum[1].saturating_add(tx);
-        }
-        true
-    }
-
     fn record(&mut self, now: u64, step: u64, count: u64, delta: Bytes, dense: bool) {
         let time = now - now % step;
         let start = time.saturating_sub((count - 1) * step);
@@ -81,17 +52,6 @@ impl Window {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Series {
-    minutes: Window,
-    days: Window,
-    last_seen: u64,
-    step: u64,
-    #[serde(skip)]
-    previous: Bytes,
-}
-
 impl Series {
     fn coarsen(&mut self, step: u64) {
         if self.step >= step {
@@ -103,14 +63,6 @@ impl Series {
         }
         self.step = step;
     }
-    fn validate(&mut self) -> bool {
-        let step = self.step.max(MINUTE);
-        [1, 5, 15, 30, 60]
-            .iter()
-            .any(|factor| step == MINUTE * factor)
-            && self.minutes.validate(step, (DAY / step) as usize)
-            && self.days.validate(DAY, 30)
-    }
     fn observe(&mut self, now: u64, current: Bytes, dense: bool) {
         let delta = [
             current[0].saturating_sub(self.previous[0]),
@@ -121,14 +73,6 @@ impl Series {
         self.minutes.record(now, step, DAY / step, delta, dense);
         self.days.record(now, DAY, 30, delta, dense);
     }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Checkpoint {
-    salt: [u8; 16],
-    network: Series,
-    accounts: BTreeMap<String, Series>,
 }
 
 impl Checkpoint {
@@ -161,26 +105,7 @@ impl Checkpoint {
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let mut value: Self =
-            serde_json::from_slice(&data[32..]).map_err(|_| io::ErrorKind::InvalidData)?;
-        // users.json is limited to 256 KiB and at least 39 bytes per account.
-        if value.accounts.len() > 7000
-            || value.network.step != 0
-            || !value.network.validate()
-            || value
-                .accounts
-                .values()
-                .map(|s| s.minutes.points.len())
-                .sum::<usize>()
-                > 230400
-            || !value
-                .accounts
-                .iter_mut()
-                .all(|(id, series)| id.len() == 64 && series.validate())
-        {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(value)
+        Self::decode(&data[32..])
     }
 
     fn save(&self, path: &Path) -> io::Result<()> {
@@ -357,7 +282,7 @@ mod tests {
         access::{access_lock, AccessCandidate, AccessStore},
         config::NamedSecret,
     };
-    use anyhow::Result;
+    use anyhow::{Context, Result};
 
     fn tmp() -> Result<PathBuf> {
         let path =
@@ -384,6 +309,87 @@ mod tests {
             json!({"ts_unix_ms":now, "downstream_rx_bytes":bytes, "downstream_tx_bytes":bytes*2});
         history.append(&mut val, Some(&store.current()), false, stop);
         val
+    }
+
+    #[test]
+    fn history_rejects_malformed_payloads_and_transient_fields() -> Result<()> {
+        let checkpoint = Checkpoint::empty();
+        let valid = serde_json::to_value(&checkpoint)?;
+        for data in [b"".as_slice(), b"{", b"[]", b"{} extra", b"\xff"] {
+            assert!(Checkpoint::decode(data).is_err());
+        }
+        for (path, replacement) in [
+            ("/salt", json!([0])),
+            ("/network/step", json!(MINUTE)),
+            (
+                "/network/minutes/points",
+                json!([[MINUTE, 0, 0], [0, 0, 0]]),
+            ),
+            ("/network/minutes/points", json!([[0, 0, 0], [0, 1, 0]])),
+            ("/network/days/points", json!([[MINUTE, 0, 0]])),
+            ("/accounts", json!({"short": Series::default()})),
+        ] {
+            let mut bad = valid.clone();
+            *bad.pointer_mut(path).context("missing checkpoint field")? = replacement;
+            assert!(Checkpoint::decode(&serde_json::to_vec(&bad)?).is_err());
+        }
+        let mut bad = valid;
+        bad["network"]["previous"] = json!([1, 2]);
+        assert!(Checkpoint::decode(&serde_json::to_vec(&bad)?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn history_enforces_checkpoint_window_and_account_budgets() -> Result<()> {
+        let mut snapshot = Checkpoint::empty();
+        snapshot.network.days.points = (0..31).map(|d| [d * DAY, 0, 0]).collect();
+        assert!(Checkpoint::decode(&serde_json::to_vec(&snapshot)?).is_err());
+        snapshot.network.days.points.clear();
+        for n in 0..7001 {
+            snapshot
+                .accounts
+                .insert(format!("{n:064x}"), Series::default());
+        }
+        assert!(Checkpoint::decode(&serde_json::to_vec(&snapshot)?).is_err());
+        snapshot.accounts.clear();
+        for n in 0..161 {
+            let mut account = Series::default();
+            account.minutes.points = (0..1440).map(|m| [m * MINUTE, 1, 2]).collect();
+            snapshot.accounts.insert(format!("{n:064x}"), account);
+        }
+        assert!(Checkpoint::decode(&serde_json::to_vec(&snapshot)?).is_err());
+        snapshot.accounts.pop_last();
+        let restored = Checkpoint::decode(&serde_json::to_vec(&snapshot)?)?;
+        assert_eq!(restored.accounts.len(), 160);
+        assert!(restored
+            .accounts
+            .values()
+            .all(|s| s.minutes.sum == [1440, 2880]));
+        Ok(())
+    }
+
+    #[test]
+    fn history_disk_reader_rejects_changed_but_well_formed_payload() -> Result<()> {
+        let dir = tmp()?;
+        let path = dir.join("history");
+        let mut snapshot = Checkpoint::empty();
+        snapshot.network.last_seen = 1234;
+        snapshot.save(&path)?;
+        let mut bytes = std::fs::read(&path)?;
+        let payload = &mut bytes[32..];
+        let pos = payload
+            .windows(4)
+            .position(|w| w == b"1234")
+            .context("missing sample timestamp")?;
+        payload[pos] = b'2';
+        assert_eq!(Checkpoint::decode(payload)?.network.last_seen, 2234);
+        std::fs::write(&path, bytes)?;
+        assert_eq!(
+            Checkpoint::read(&path).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

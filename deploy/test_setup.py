@@ -2911,8 +2911,13 @@ class SetupValidationTests(unittest.TestCase):
         created_proxy_secret: bool = False,
         existing_token: str | None = None,
         check_config_rc: int = 0,
+        real_snapshot: bool = False,
+        build_image: str | None = None,
     ):
         argv = ["mtevilctl", "--self-steal", "--no-build", "--dir", str(deploy_dir)]
+        if build_image:
+            argv.remove("--no-build")
+            argv.extend(["--image", build_image])
         if role_arg:
             argv.extend(["--role", role_arg])
         run_calls: list[list[str]] = []
@@ -2955,7 +2960,11 @@ class SetupValidationTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(setup, "is_port_available", return_value=True))
             stack.enter_context(mock.patch.object(setup, "read_unprivileged_port_start", return_value=0))
             stack.enter_context(mock.patch.object(setup, "inspect_current_deployment", side_effect=inspect_seq))
-            save_rb = stack.enter_context(mock.patch.object(setup, "save_rollback_snapshot", return_value="mtevil:rollback-mtevil-direct"))
+            save_rb = stack.enter_context(mock.patch.object(
+                setup, "save_rollback_snapshot", wraps=setup.save_rollback_snapshot,
+            ))
+            if not real_snapshot:
+                save_rb.return_value = "mtevil:rollback-mtevil-direct"
             stack.enter_context(mock.patch.object(setup, "ensure_generated_secret", return_value=created_proxy_secret))
             stack.enter_context(mock.patch.object(setup, "volume_file_exists", side_effect=fake_vol_exists))
             stack.enter_context(mock.patch.object(setup, "read_volume_secret", return_value=existing_token or "oldtok"))
@@ -3138,6 +3147,41 @@ class SetupValidationTests(unittest.TestCase):
             self.assertIn("Публичный HTTPS GET", err)
             self.assertIn("откат не требуется", err)
             self.assertTrue((d / "config.json").is_file())
+
+    def test_source_build_after_rollback_uses_a_separate_image_tag(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            rb = "mtevil:rollback-mtevil-direct"
+            (d / "config.json").write_text('{"role":"direct","sni":"old.example.org","cover":"127.0.0.1:8443"}\n')
+            (d / "compose.yaml").write_text("services:\n  mtevil:\n    image: " + rb + "\n")
+            (d / ".env").write_text(f"MTEVIL_IMAGE={rb}\nMTEVIL_PORT=443\n")
+            rc, _, err, calls, *_ = self._run_self_steal_wizard(
+                d, "y\nsite.example.org\n443\n0.0.0.0\n127.0.0.1:8443\n",
+                prev_image_id="sha256:" + "a" * 64, build_image=rb, real_snapshot=True,
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertTrue(any("build" in args for args in calls))
+            self.assertIn(f"MTEVIL_IMAGE={rb}\n", (d / ".env.rollback").read_text())
+            self.assertNotIn(rb, (d / ".env").read_text())
+
+    def test_rejected_preflight_preserves_previous_snapshot(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "config.json").write_text('{"role":"direct","sni":"old.example.org","cover":"127.0.0.1:8443"}\n')
+            (d / "compose.yaml").write_text("services:\n  mtevil:\n    image: mtevil:local\n")
+            (d / ".env").write_text("MTEVIL_IMAGE=mtevil:local\nMTEVIL_PORT=443\n")
+            old = {"rollback.json": b'{"version":"v0.7.0"}', ".env.rollback": b"old",
+                   "compose.yaml.rollback": b"previous", "config.json.rollback": b"{}"}
+            for name, data in old.items():
+                (d / name).write_bytes(data)
+            rc, _, err, *_ = self._run_self_steal_wizard(
+                d, "y\nsite.example.org\n443\n0.0.0.0\n127.0.0.1:8443\n",
+                check_config_rc=1, prev_image_id="sha256:" + "a" * 64, real_snapshot=True,
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("Конфигурация не прошла проверку", err)
+            self.assertFalse((d / ".update-pending").exists())
+            self.assertEqual({name: (d / name).read_bytes() for name in old}, old)
 
     def test_self_steal_failed_check_config_skips_allowed_sni_and_image_pin_verified(self):
         with tempfile.TemporaryDirectory() as td:
