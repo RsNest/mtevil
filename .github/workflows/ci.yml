@@ -28,7 +28,7 @@ concurrency:
 
 jobs:
   scope:
-    name: Repository checks, CI scope & deploy unit
+    name: Repository checks & CI scope
     runs-on: ubuntu-latest
     outputs:
       rust: ${{ steps.paths.outputs.rust }}
@@ -51,11 +51,28 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: python3 scripts/ci_scope.py | tee -a "$GITHUB_OUTPUT"
         shell: bash
+
+  unit:
+    needs: scope
+    if: needs.scope.outputs.deploy_unit == 'true'
+    name: Deploy unit (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep the original Ubuntu 24.04 parser. Newer 3.12 patch releases also accept mixed arguments.
+        python: &deploy-python ['3.11', '3.12.3', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
       - name: Run selected deploy unit suite
-        if: steps.paths.outputs.deploy_unit == 'true'
         env:
           MTEVIL_REQUIRE_ALL_TESTS: "1"
-        run: python3 deploy/run_tests.py --suite unit --jobs 1
+        run: |
+          python3 --version
+          python3 deploy/run_tests.py --suite unit --jobs 1
 
   check:
     needs: scope
@@ -197,18 +214,22 @@ jobs:
   deploy:
     needs: [scope, docker]
     if: needs.scope.outputs.deploy_matrix != '[]'
-    name: Deploy tests (${{ matrix.suite }})
-    runs-on: ubuntu-latest
+    name: Deploy tests (${{ matrix.suite }}, Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         suite: ${{ fromJson(needs.scope.outputs.deploy_matrix) }}
+        python: *deploy-python
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
       - name: Download deploy image artifact
         uses: actions/download-artifact@v4
         with:
@@ -237,7 +258,7 @@ jobs:
 
   required:
     name: CI result
-    needs: [scope, check, security, fuzz, docker, deploy]
+    needs: [scope, unit, check, security, fuzz, docker, deploy]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -264,6 +285,7 @@ jobs:
               raise SystemExit("deploy suite selected without docker build")
           deploy_selected = bool(matrix)
           expected = {
+              "unit": outs["deploy_unit"] == "true",
               "check": outs["rust"] == "true",
               "security": outs["security"] == "true",
               "fuzz": outs["fuzz"] == "true",
