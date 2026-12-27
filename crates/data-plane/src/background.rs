@@ -38,18 +38,21 @@ pub(crate) fn spawn_users_reloader(
                         .policy_reload_failed
                         .store(false, std::sync::atomic::Ordering::Relaxed);
                 }
-                State::load_access_candidate(&load_cfg, current_secrets)
+                let checked = unix_ms_now();
+                let candidate = State::load_access_candidate(&load_cfg, current_secrets)?;
+                let current = live.current_access();
+                live.publish_access_candidate(candidate, &current);
+                live.counters
+                    .access_checked_unix_ms
+                    .store(checked, std::sync::atomic::Ordering::Release);
+                live.counters
+                    .access_reload_failed
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                Ok::<(), anyhow::Error>(())
             })
             .await;
             match loaded {
-                Ok(Ok(candidate)) => {
-                    let current = state.current_access();
-                    state.publish_access_candidate(candidate, &current);
-                    state
-                        .counters
-                        .access_reload_failed
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                }
+                Ok(Ok(())) => {}
                 Ok(Err(err)) => state.record_reload_failure(State::access_error_code(&err)),
                 Err(_) => state.record_reload_failure("reload_task_failed"),
             }
@@ -81,6 +84,9 @@ pub(crate) enum RuntimeStatsOutcome {
 }
 
 pub(crate) trait RuntimeStatsIo: Send + Sync {
+    fn persist_history(&self) -> bool {
+        false
+    }
     fn publish(
         &self,
         path: &std::path::Path,
@@ -92,6 +98,9 @@ pub(crate) trait RuntimeStatsIo: Send + Sync {
 pub(crate) struct RealRuntimeStatsIo;
 
 impl RuntimeStatsIo for RealRuntimeStatsIo {
+    fn persist_history(&self) -> bool {
+        true
+    }
     fn publish(
         &self,
         path: &std::path::Path,
@@ -102,19 +111,62 @@ impl RuntimeStatsIo for RealRuntimeStatsIo {
     }
 }
 
-fn unix_ms_now() -> u64 {
+pub(crate) fn unix_ms_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn write_runtime_stats_atomic_with_io(
     path: &std::path::Path,
     counters: &telemetry::Counters,
     role: &str,
     me: Option<&me::MeRuntime>,
     io: &dyn RuntimeStatsIo,
+) -> Result<RuntimeStatsOutcome> {
+    write_stats(path, counters, role, me, io, None)
+}
+
+pub(crate) struct StatsSource {
+    counters: Arc<telemetry::Counters>,
+    state: std::sync::Weak<State>,
+    primary: bool,
+}
+
+impl From<Arc<telemetry::Counters>> for StatsSource {
+    fn from(counters: Arc<telemetry::Counters>) -> Self {
+        Self {
+            counters,
+            state: std::sync::Weak::new(),
+            primary: false,
+        }
+    }
+}
+
+impl StatsSource {
+    pub(crate) fn client(state: &Arc<State>, primary: bool) -> Self {
+        Self {
+            counters: state.counters.clone(),
+            state: Arc::downgrade(state),
+            primary,
+        }
+    }
+}
+
+struct Panel {
+    source: StatsSource,
+    history: Option<crate::history::History>,
+}
+
+fn write_stats(
+    path: &std::path::Path,
+    counters: &telemetry::Counters,
+    role: &str,
+    me: Option<&me::MeRuntime>,
+    io: &dyn RuntimeStatsIo,
+    panel: Option<(&mut Panel, bool)>,
 ) -> Result<RuntimeStatsOutcome> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
@@ -127,6 +179,26 @@ pub(crate) fn write_runtime_stats_atomic_with_io(
         let (draining, active) = counters.admission.refresh(path, counters.ensure_started());
         val["draining"] = serde_json::Value::from(draining);
         val["active_relays"] = serde_json::Value::from(active);
+    }
+    if let Some((panel, shutdown)) = panel {
+        let state = panel.source.state.upgrade();
+        // An older timestamp only delays a change. Never pair an old access
+        // snapshot with a newer successful read timestamp.
+        let checked = counters
+            .access_checked_unix_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        let access = state.as_ref().map(|st| st.current_access());
+        if let Some(active) = &access {
+            val["access_generation"] = serde_json::Value::from(active.generation);
+            val["access_checked_unix_ms"] = serde_json::Value::from(checked);
+        }
+        crate::egress_health::append_panel_routes(&mut val, state.as_deref(), counters);
+        drop(state);
+        val["version"] = serde_json::Value::from(crate::BUILD_VERSION);
+        panel
+            .history
+            .get_or_insert_with(|| crate::history::History::load(path))
+            .append(&mut val, access.as_ref(), panel.source.primary, shutdown);
     }
     let encoded = serde_json::to_string(&val)?;
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
@@ -302,7 +374,7 @@ pub(crate) fn next_stats_deadline(deadline: Instant, now: Instant, period: Durat
 }
 
 pub(crate) fn spawn_stats_writer(
-    counters: Arc<telemetry::Counters>,
+    counters: impl Into<StatsSource>,
     role: &'static str,
     path: PathBuf,
     period: Duration,
@@ -321,7 +393,7 @@ pub(crate) fn spawn_stats_writer(
 }
 
 pub(crate) fn spawn_stats_writer_with_io(
-    counters: Arc<telemetry::Counters>,
+    counters: impl Into<StatsSource>,
     role: &'static str,
     path: PathBuf,
     period: Duration,
@@ -329,6 +401,8 @@ pub(crate) fn spawn_stats_writer_with_io(
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
     io: Arc<dyn RuntimeStatsIo>,
 ) -> tokio::task::JoinHandle<()> {
+    let source = counters.into();
+    let counters = source.counters.clone();
     counters.ensure_started();
     tokio::spawn(async move {
         let mut reporter =
@@ -336,6 +410,12 @@ pub(crate) fn spawn_stats_writer_with_io(
         let period = period.max(Duration::from_millis(1));
         let mut next_deadline = Instant::now();
         let mut stop_pending = false;
+        // Move the entire history to the sole outstanding blocking writer.
+        // No connection or async worker waits on a history lock.
+        let mut panel = io.persist_history().then_some(Panel {
+            source,
+            history: None,
+        });
         loop {
             if !stop_pending {
                 if next_deadline > Instant::now() {
@@ -356,14 +436,17 @@ pub(crate) fn spawn_stats_writer_with_io(
             let path_for_write = path.clone();
             let me_for_write = me.clone();
             let io_for_write = io.clone();
+            let mut active_panel = panel.take();
             let handle = tokio::task::spawn_blocking(move || {
-                write_runtime_stats_atomic_with_io(
+                let result = write_stats(
                     &path_for_write,
                     &counters_for_write,
                     role,
                     me_for_write.as_deref(),
                     io_for_write.as_ref(),
-                )
+                    active_panel.as_mut().map(|p| (p, stop_pending)),
+                );
+                (result, active_panel)
             });
             let mut handle = handle;
             let bounded = stop_pending;
@@ -396,6 +479,10 @@ pub(crate) fn spawn_stats_writer_with_io(
             };
             let now = Instant::now();
             if let Some(joined) = joined {
+                let joined = joined.map(|(outcome, returned)| {
+                    panel = returned;
+                    outcome
+                });
                 let log = match joined {
                     Ok(Ok(RuntimeStatsOutcome::Published)) => {
                         reporter.record_published(now, unix_ms_now())
@@ -414,6 +501,10 @@ pub(crate) fn spawn_stats_writer_with_io(
                 }
             }
             if stop_pending {
+                // A stop received during publication needs one last checkpoint.
+                if !bounded && panel.as_ref().is_some_and(|p| p.history.is_some()) {
+                    continue;
+                }
                 break;
             }
             next_deadline = next_stats_deadline(next_deadline, Instant::now(), period);

@@ -824,9 +824,58 @@ async fn measure_runs(
     Ok(agg)
 }
 
+// A batch creates two short TCP connections for each sample. Repeated
+// invocations can exhaust the host's TIME_WAIT table even with idle workers.
+// Wait outside the measured interval. Never change host network settings.
+fn loopback_ready(sockstat: &str, limit: usize) -> bool {
+    let count = sockstat
+        .lines()
+        .find(|line| line.starts_with("TCP:"))
+        .and_then(|line| {
+            let mut words = line.split_ascii_whitespace();
+            words.find(|word| *word == "tw")?;
+            words.next()?.parse::<usize>().ok()
+        });
+    let requests = (SIZES.iter().sum::<usize>() + 3 * SLOW_TOTAL) * (RUNS + 1);
+    count.is_none_or(|n| n.saturating_add(2 * requests) < limit)
+}
+
+async fn wait_for_loopback() -> Result<()> {
+    let Some(limit) = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_max_tw_buckets")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    else {
+        return Ok(());
+    };
+    let start = Instant::now();
+    while let Ok(stats) = std::fs::read_to_string("/proc/net/sockstat") {
+        if loopback_ready(&stats, limit) {
+            break;
+        }
+        ensure!(start.elapsed() < Duration::from_secs(90),
+            "TIME_WAIT table has insufficient space for this benchmark. Stop other load tests and retry.");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    Ok(())
+}
+
+#[test]
+fn inv10_benchmark_needs_time_wait_headroom_before_timing_starts() {
+    assert!(!loopback_ready(
+        "TCP: inuse 124 orphan 0 tw 131072 alloc 127 mem 400",
+        131072
+    ));
+    assert!(loopback_ready(
+        "TCP: inuse 124 orphan 0 tw 888 alloc 127 mem 400",
+        131072
+    ));
+    assert!(loopback_ready("unknown", 131072));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "manual reproducible local benchmark; see scripts/run_local_bench.sh"]
 async fn perf_bench_local_isolated() -> Result<()> {
+    wait_for_loopback().await?;
     let (dc_addr, dc_task) = spawn_mock_dc().await?;
     let mut proxy = ProxyChild::spawn(dc_addr, REPLAY_SEED_ENTRIES).await?;
     let (clock_tick_hz, clock_tick_source) = detect_clock_tick_hz();

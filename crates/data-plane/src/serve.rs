@@ -737,11 +737,12 @@ pub(crate) async fn connection_inner(
     if matches!(received, Ok(Ok(None))) {
         let access = state.current_access();
         let frame: &[u8; 64] = raw.as_slice().try_into()?;
-        if let Some((user, transport)) = access.secrets.iter().find_map(|s| {
-            wire::client_transport(frame, &s.key)
-                .ok()
-                .map(|t| (s.name.clone(), t))
-        }) {
+        if let Some((index, transport)) = access
+            .secrets
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| wire::client_transport(frame, &s.key).ok().map(|t| (i, t)))
+        {
             // The first eight bytes do not affect the cipher. Key replays on the
             // wire key/IV so that changing those bytes does not reset the cache.
             let key = Sha256::digest(&frame[8..56]).into();
@@ -764,6 +765,8 @@ pub(crate) async fn connection_inner(
                 );
                 return Ok(());
             }
+            let user = access.session(index)?;
+            drop(access);
             return relay_client(
                 client,
                 state,
@@ -803,7 +806,11 @@ pub(crate) async fn connection_inner(
         Ok(Ok(Some(bytes))) => match wire::authenticate_candidates(
             &bytes,
             record_minor,
-            access.secrets.iter().map(|s| (s, &*s.key)),
+            access
+                .secrets
+                .iter()
+                .enumerate()
+                .map(|(i, s)| ((i, s), &*s.key)),
             access.allowed_snis.as_str(),
             now,
         ) {
@@ -814,7 +821,8 @@ pub(crate) async fn connection_inner(
         Ok(Err(error)) => (None, error.to_string()),
         Err(_) => (None, "client_hello_timeout".to_string()),
     };
-    let Some((matched_secret, hello)) = auth else {
+    let Some(((index, matched_secret), hello)) = auth else {
+        drop(access);
         telemetry::event(
             "cover_selected",
             session_id,
@@ -834,6 +842,7 @@ pub(crate) async fn connection_inner(
         cache.check_and_insert(hello.replay_key, Instant::now())
     };
     if decision != Decision::Fresh {
+        drop(access);
         if decision == Decision::Full {
             state
                 .counters
@@ -916,13 +925,17 @@ pub(crate) async fn connection_inner(
         .context("inner_header_invalid")?;
     let transport =
         wire::client_transport(&frame, &matched_secret.key).context("inner_transport_invalid")?;
+    // INV-06. An access reload may have published another generation while
+    // reading the inner header. Keep only the authenticated account alive.
+    let user = access.session(index)?;
+    drop(access);
     relay_client(
         client,
         state,
         session_id,
         t0,
         ClientSession {
-            user: matched_secret.name.clone(),
+            user,
             transport,
             tls: Some(tls),
             client_peer: proxy_v2_client_addr,

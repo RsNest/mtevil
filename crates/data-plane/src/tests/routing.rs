@@ -134,6 +134,7 @@ async fn allowed_sni_file_accepts_previous_and_current_sni_without_breaking_link
         let generation = sm.current_access().generation + 1;
         sm.access = crate::access::AccessStore::from_snapshot(AccessSnapshot {
             generation,
+            users: sm.current_access().users.clone(),
             secrets,
             allowed_snis: Arc::new(cfg.allowed_snis()?),
         });

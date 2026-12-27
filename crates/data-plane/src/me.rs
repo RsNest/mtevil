@@ -1,5 +1,6 @@
 //! Telegram Middle-End (ME) runtime manager, config refresher, hot-reloading `ad_tag`,
 //! and client-to-ME framed relay for `direct` mode (ADR-002 Phase 2).
+use crate::access::UserSession;
 use crate::config;
 use crate::relay::{
     relay_until_end, relay_until_end_with_drain, stream_raw_fd, write_all_counted,
@@ -684,7 +685,7 @@ pub(crate) async fn relay_edge_mtv4_session(
     state: &State,
     session_id: u64,
     t0: Instant,
-    user: String,
+    user: UserSession,
     transport: wire::ClientTransport,
     tls: Option<TlsReader>,
     hello_read_us: u64,
@@ -714,7 +715,7 @@ pub(crate) async fn relay_edge_mtv4_session(
         "authenticated",
         session_id,
         json!({
-            "user": user,
+            "user": user.name.as_ref(),
             "dc": transport.dc,
             "route": route,
             "protocol": "mtv4",
@@ -739,7 +740,7 @@ pub(crate) async fn relay_edge_mtv4_session(
         counters: Some(state.counters.clone()),
         client_fd,
         upstream_fd,
-        flow_user: Arc::from(user.as_str()),
+        user: Some(user),
         diagnostics: state.live_diagnostics(),
         ..RelayStats::default()
     };
@@ -758,19 +759,12 @@ pub(crate) async fn relay_edge_mtv4_session(
                 let mut raw = [0u8; 16 * 1024];
                 let mut dec_buf = Vec::with_capacity(16 * 1024);
                 loop {
-                    let n = match tls.as_mut() {
-                        Some(reader) => reader.read_into(&mut cr, &mut raw).await?,
-                        None => cr.read(&mut raw).await?,
-                    };
+                    let n = relay.read_client(&mut cr, &mut tls, &mut raw).await?;
                     if n == 0 {
                         break;
                     }
                     relay.uploaded.fetch_add(n as u64, Ordering::Relaxed);
-                    relay.client_reads.fetch_add(1, Ordering::Relaxed);
                     relay.stamp(&relay.first_up_us, &relay.last_up_us);
-                    if let Some(c) = &relay.counters {
-                        c.downstream_rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                    }
                     let chunk = &mut raw[..n];
                     wire::crypt(&mut client_decrypt, chunk);
                     ensure!(
@@ -1028,7 +1022,7 @@ pub(crate) async fn relay_me_session(
     state: &State,
     session_id: u64,
     t0: Instant,
-    user: String,
+    user: UserSession,
     transport: wire::ClientTransport,
     tls: Option<TlsReader>,
     hello_read_us: u64,
@@ -1060,7 +1054,7 @@ pub(crate) async fn relay_me_session(
         "authenticated",
         session_id,
         json!({
-            "user": user,
+            "user": user.name.as_ref(),
             "dc": transport.dc,
             "route": "me",
             "transport": kind.as_str(),
@@ -1084,7 +1078,7 @@ pub(crate) async fn relay_me_session(
         counters: Some(state.counters.clone()),
         client_fd,
         upstream_fd: None,
-        flow_user: Arc::from(user.as_str()),
+        user: Some(user),
         diagnostics: state.live_diagnostics(),
         ..RelayStats::default()
     };
@@ -1104,19 +1098,12 @@ pub(crate) async fn relay_me_session(
                 let mut raw = [0u8; 16 * 1024];
                 let mut dec_buf = Vec::with_capacity(16 * 1024);
                 loop {
-                    let n = match tls.as_mut() {
-                        Some(reader) => reader.read_into(&mut cr, &mut raw).await?,
-                        None => cr.read(&mut raw).await?,
-                    };
+                    let n = relay.read_client(&mut cr, &mut tls, &mut raw).await?;
                     if n == 0 {
                         break;
                     }
                     relay.uploaded.fetch_add(n as u64, Ordering::Relaxed);
-                    relay.client_reads.fetch_add(1, Ordering::Relaxed);
                     relay.stamp(&relay.first_up_us, &relay.last_up_us);
-                    if let Some(c) = &relay.counters {
-                        c.downstream_rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                    }
                     let chunk = &mut raw[..n];
                     wire::crypt(&mut client_decrypt, chunk);
                     ensure!(

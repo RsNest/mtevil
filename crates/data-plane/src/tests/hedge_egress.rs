@@ -519,24 +519,21 @@ async fn inv10_f24_background_probe_separates_transport_negative_ack_and_positiv
     EgressHealth::apply_background_probe(
         &health,
         0,
-        2,
-        BackgroundProbeOutcome::PositiveAck,
+        EgressCheck::new(2, BackgroundProbeOutcome::PositiveAck, Duration::ZERO),
         base,
         max,
     );
     EgressHealth::apply_background_probe(
         &health,
         0,
-        4,
-        BackgroundProbeOutcome::PositiveAck,
+        EgressCheck::new(4, BackgroundProbeOutcome::PositiveAck, Duration::ZERO),
         base,
         max,
     );
     EgressHealth::apply_background_probe(
         &health,
         0,
-        -2,
-        BackgroundProbeOutcome::NegativeAck,
+        EgressCheck::new(-2, BackgroundProbeOutcome::NegativeAck, Duration::ZERO),
         base,
         max,
     );
@@ -560,8 +557,7 @@ async fn inv10_f24_background_probe_separates_transport_negative_ack_and_positiv
     EgressHealth::apply_background_probe(
         &health,
         0,
-        -2,
-        BackgroundProbeOutcome::PositiveAck,
+        EgressCheck::new(-2, BackgroundProbeOutcome::PositiveAck, Duration::ZERO),
         base,
         max,
     );
@@ -571,8 +567,7 @@ async fn inv10_f24_background_probe_separates_transport_negative_ack_and_positiv
     EgressHealth::apply_background_probe(
         &health,
         0,
-        -2,
-        BackgroundProbeOutcome::TransportFailure,
+        EgressCheck::new(-2, BackgroundProbeOutcome::TransportFailure, Duration::ZERO),
         base,
         max,
     );

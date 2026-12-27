@@ -15,7 +15,24 @@ async fn direct_relay_roundtrip(framed: bool) -> Result<()> {
     let cover = cover_mock().await?;
     let dc = TcpListener::bind("127.0.0.1:0").await?;
     let mut state = state(cover.addr, dc.local_addr()?);
-    Arc::get_mut(&mut state).context("unique state")?.enable_dd = true;
+    let sm = Arc::get_mut(&mut state).context("unique state")?;
+    sm.enable_dd = true;
+    // INV-06. An installation can have both a primary secret and a named
+    // "default". Only the second key authenticates these DD and EE fixtures.
+    sm.access = access_lock(
+        vec![
+            NamedSecret {
+                name: "default".into(),
+                key: Zeroizing::new([0x61; 16]),
+            },
+            NamedSecret {
+                name: "default".into(),
+                key: Zeroizing::new(secret()),
+            },
+        ],
+        "example.com",
+    );
+    let users = state.current_access().users.clone();
     let dc_task = tokio::spawn(async move {
         let (mut peer, _) = dc.accept().await?;
         let mut header = [0; 64];
@@ -66,6 +83,13 @@ async fn direct_relay_roundtrip(framed: bool) -> Result<()> {
     assert_eq!(reply, fixture("reply")?);
     timeout(Duration::from_secs(1), task).await???;
     timeout(Duration::from_secs(1), dc_task).await???;
+    assert_eq!(users[0].totals(), (0, 0, 0, 0));
+    let (active, from, to, seen) = users[1].totals();
+    assert_eq!(
+        (active, from, to),
+        (0, CLIENT_PAYLOAD.len() as u64, DC_REPLY.len() as u64)
+    );
+    assert!(seen > 0);
     if !framed {
         // The initial eight bytes are not part of the key or the IV.
         bytes[0] ^= 1;

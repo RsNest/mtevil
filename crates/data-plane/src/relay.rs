@@ -1,3 +1,4 @@
+use crate::access::UserSession;
 use crate::connect::{connect_upstream, connect_upstream_mtv4};
 use crate::me;
 use crate::serve::{
@@ -123,7 +124,7 @@ pub(crate) fn stream_raw_fd(_stream: &TcpStream) -> Option<i32> {
 }
 
 pub(crate) struct ClientSession {
-    pub(crate) user: String,
+    pub(crate) user: UserSession,
     pub(crate) transport: wire::ClientTransport,
     pub(crate) tls: Option<TlsReader>,
     /// Client peer address from PROXY protocol v2 when enabled; otherwise `None` (falls back to `TcpStream::peer_addr`).
@@ -250,7 +251,7 @@ pub(crate) async fn relay_client(
         "authenticated",
         session_id,
         json!({
-            "user":user,
+            "user":user.name.as_ref(),
             "dc":transport.dc,
             "route":route,
             "transport":transport.kind.as_str(),
@@ -276,7 +277,7 @@ pub(crate) async fn relay_client(
         client_fd,
         media_dc: transport.dc < 0,
         upstream_fd,
-        flow_user: Arc::from(user.as_str()),
+        user: Some(user),
         diagnostics: state.live_diagnostics(),
         ..RelayStats::default()
     };
@@ -449,7 +450,8 @@ pub(crate) async fn relay_until_end_with_drain(
 /// Counters here measure bytes handed to a socket or read from it. A
 /// successful write does not prove the peer received the data.
 pub(crate) struct RelayStats {
-    pub(crate) flow_user: Arc<str>,
+    /// Only client-facing relays know the authenticated account.
+    pub(crate) user: Option<UserSession>,
     pub(crate) flow_epoch: Instant,
     pub(crate) flow_wait_started_ns: std::sync::atomic::AtomicU64,
     pub(crate) flow_wait_ns: std::sync::atomic::AtomicU64,
@@ -486,7 +488,7 @@ impl Default for RelayStats {
     fn default() -> Self {
         use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64};
         Self {
-            flow_user: Arc::from("default"),
+            user: None,
             flow_epoch: Instant::now(),
             flow_wait_started_ns: AtomicU64::new(u64::MAX),
             flow_wait_ns: AtomicU64::new(0),
@@ -548,6 +550,38 @@ impl Drop for WaitingForFlow<'_> {
 }
 
 impl RelayStats {
+    /// The socket counter includes TLS headers and read-ahead, while the
+    /// account receives only payload returned after the handshake.
+    pub(crate) async fn read_client<R: AsyncRead + Unpin>(
+        &self,
+        r: &mut R,
+        tls: &mut Option<TlsReader>,
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (read, wire) = if let Some(reader) = tls {
+            let before = reader.consumed;
+            let read = reader.read_into(r, buf).await;
+            (read, reader.consumed.saturating_sub(before))
+        } else {
+            let n = r.read(buf).await?;
+            (Ok(n), n as u64)
+        };
+        if wire > 0 {
+            if let Some(counters) = &self.counters {
+                counters.downstream_rx_bytes.fetch_add(wire, Relaxed);
+            }
+        }
+        let n = read?;
+        if n > 0 {
+            self.client_reads.fetch_add(1, Relaxed);
+            if let Some(user) = &self.user {
+                user.received(n);
+            }
+        }
+        Ok(n)
+    }
+
     fn flow_now_ns(&self) -> u64 {
         self.flow_epoch.elapsed().as_nanos() as u64
     }
@@ -850,18 +884,7 @@ pub(crate) async fn upload<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let mut prev_retrans = 0u32;
     let mut last_retrans_sample = Instant::now();
     loop {
-        let prev_consumed = tls.as_ref().map(|t| t.consumed).unwrap_or(0);
-        let read = match &mut tls {
-            Some(reader) => reader.read_into(&mut r, &mut buf).await,
-            None => r.read(&mut buf).await.map_err(Into::into),
-        };
-        if let (Some(reader), Some(counters)) = (&tls, &stats.counters) {
-            let delta = reader.consumed.saturating_sub(prev_consumed);
-            if delta > 0 {
-                counters.downstream_rx_bytes.fetch_add(delta, Relaxed);
-            }
-        }
-        let n = match read {
+        let n = match stats.read_client(&mut r, &mut tls, &mut buf).await {
             Ok(n) => n,
             Err(error) => {
                 let tag = if io_kind(&error) == "unexpected_eof" {
@@ -872,11 +895,6 @@ pub(crate) async fn upload<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 return stats.failed(tag, error);
             }
         };
-        if tls.is_none() && n > 0 {
-            if let Some(counters) = &stats.counters {
-                counters.downstream_rx_bytes.fetch_add(n as u64, Relaxed);
-            }
-        }
         if n == 0 {
             let _ = stats.first_eof.compare_exchange(0, 1, Relaxed, Relaxed);
             stats.timeline.close("client_eof", "fin");
@@ -894,7 +912,6 @@ pub(crate) async fn upload<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             }
             return res;
         }
-        stats.client_reads.fetch_add(1, Relaxed);
         stats.record_activity();
         if stats.diagnostics {
             stats.timeline.mark("client_read", n as u64);
@@ -1034,6 +1051,9 @@ where
         stats.note_client_write(wire);
         stats.record_activity();
         if payload > 0 {
+            if let Some(user) = &stats.user {
+                user.sent(payload);
+            }
             stats.downloaded.fetch_add(payload as u64, Relaxed);
             stats.stamp(&stats.first_dn_us, &stats.last_dn_us);
             on_payload(payload);
@@ -1058,7 +1078,14 @@ where
             let _waiting = WaitingForFlow(stats);
             timeout(
                 write_timeout.max(Duration::from_secs(60)),
-                flow.turn(stats.flow_user.clone(), chunk.len(), bytes.len() <= 1024),
+                flow.turn(
+                    stats
+                        .user
+                        .as_ref()
+                        .map_or_else(|| Arc::from("default"), |u| u.name.clone()),
+                    chunk.len(),
+                    bytes.len() <= 1024,
+                ),
             )
             .await
             .context(FlowQueueTimeout)?;
