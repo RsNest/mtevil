@@ -14,6 +14,16 @@ from unittest.mock import patch
 import setup
 
 
+OLD_IMAGE = "sha256:" + "a" * 64
+NEW_IMAGE = "sha256:" + "b" * 64
+
+
+def downgrade_metadata(ref):
+    if ref.startswith("mtevil:rollback-") or ref == OLD_IMAGE:
+        return OLD_IMAGE, None, "v0.7.0"
+    return NEW_IMAGE, None, "v0.5.2"
+
+
 class ReliabilityTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -151,7 +161,7 @@ with open(".traffic.lock", "a") as lock:
         self.run.side_effect = docker
         for reexec in (True, False):
             with self.subTest(reexec=reexec), \
-                    patch.object(setup, "inspect_current_deployment", return_value=("old", None, "v0.7.0")), \
+                    patch.object(setup, "inspect_current_deployment", return_value=(OLD_IMAGE, None, "v0.7.0")), \
                     patch.object(setup, "fetch_release_checksums", return_value={"setup.py": "a", "mtevilctl": "b"}), \
                     patch.object(setup, "download_url_atomic", side_effect=download), \
                     patch.object(setup.os, "execv", side_effect=AssertionError("unexpected handoff")):
@@ -161,8 +171,8 @@ with open(".traffic.lock", "a") as lock:
                     self.assertEqual((self.root / name).read_bytes(), b"installed")
 
     def test_update_rolls_back_after_unreliable_health_check(self):
-        with patch.object(setup, "inspect_current_deployment", return_value=("old", None, "v0.7.0")), \
-                patch.object(setup, "inspect_image_metadata", return_value=("new", None, "v0.7.1")), \
+        with patch.object(setup, "inspect_current_deployment", return_value=(OLD_IMAGE, None, "v0.7.0")), \
+                patch.object(setup, "inspect_image_metadata", return_value=(NEW_IMAGE, None, "v0.7.1")), \
                 patch.object(setup, "migrate_compose_and_replay_on_update", return_value=False), \
                 patch.object(setup, "perform_rollback", return_value=0) as rollback, \
                 patch.object(setup, "wait_healthy", side_effect=RuntimeError("docker inspect failed")):
@@ -203,8 +213,8 @@ with open(".traffic.lock", "a") as lock:
     def test_inv08_snapshot_is_private_and_restores_original_config(self):
         self.cfg.chmod(0o644)
         expected = self.cfg.read_bytes()
-        with patch.object(setup, "inspect_current_deployment", return_value=("old", None, "v0.7.0")), \
-                patch.object(setup, "inspect_image_metadata", return_value=("new", None, "v0.5.2")), \
+        with patch.object(setup, "inspect_current_deployment", return_value=(OLD_IMAGE, None, "v0.7.0")), \
+                patch.object(setup, "inspect_image_metadata", side_effect=downgrade_metadata), \
                 patch.object(setup, "migrate_compose_and_replay_on_update", return_value=False), \
                 patch.object(setup, "wait_healthy"), patch.object(setup, "verify_telegram_e2e", return_value=(True, "")):
             self.assertEqual(setup.run_update_command(self.root, "v0.5.2", reexec=True), 0)
@@ -234,8 +244,8 @@ with open(".traffic.lock", "a") as lock:
 
     def test_bad_preflight_restores_legacy_config(self):
         original = self.cfg.read_bytes()
-        with patch.object(setup, "inspect_current_deployment", return_value=("old", None, "v0.7.0")), \
-                patch.object(setup, "inspect_image_metadata", return_value=("new", None, "v0.5.2")):
+        with patch.object(setup, "inspect_current_deployment", return_value=(OLD_IMAGE, None, "v0.7.0")), \
+                patch.object(setup, "inspect_image_metadata", side_effect=downgrade_metadata):
             self.run.side_effect = lambda args, **kw: subprocess.CompletedProcess(
                 args, int("--check-config" in args), "", "check failed")
             self.assertEqual(setup.run_update_command(self.root, "v0.5.2", reexec=True), 1)
@@ -260,10 +270,10 @@ if (root / "reject").exists():
 
         for name in ("setup.py", "mtevilctl"):
             (self.root / name).write_bytes(b"installed")
-        with patch.object(setup, "inspect_current_deployment", return_value=("old", None, "v0.7.0")), \
+        with patch.object(setup, "inspect_current_deployment", return_value=(OLD_IMAGE, None, "v0.7.0")), \
                 patch.object(setup, "fetch_release_checksums", return_value={"setup.py": "a", "mtevilctl": "b"}), \
                 patch.object(setup, "download_url_atomic", side_effect=download), \
-                patch.object(setup, "inspect_image_metadata", return_value=("new", None, "v0.5.2")), \
+                patch.object(setup, "inspect_image_metadata", side_effect=downgrade_metadata), \
                 patch.object(setup, "migrate_compose_and_replay_on_update", return_value=False), \
                 patch.object(setup, "wait_healthy"), patch.object(setup, "verify_telegram_e2e", return_value=(True, "")), \
                 patch.object(setup.os, "execv", side_effect=AssertionError("lost supervision of legacy update")):
@@ -315,10 +325,10 @@ sys.exit(1)
         for name in ("setup.py", "mtevilctl"):
             (self.root / name).write_bytes(b"installed")
         self.run.side_effect = docker
-        with patch.object(setup, "inspect_current_deployment", return_value=("old", None, "v0.7.0")), \
+        with patch.object(setup, "inspect_current_deployment", return_value=(OLD_IMAGE, None, "v0.7.0")), \
                 patch.object(setup, "fetch_release_checksums", return_value={"setup.py": "a", "mtevilctl": "b"}), \
                 patch.object(setup, "download_url_atomic", side_effect=download), \
-                patch.object(setup, "inspect_image_metadata", return_value=("new", None, "v0.5.2")), \
+                patch.object(setup, "inspect_image_metadata", side_effect=downgrade_metadata), \
                 patch.object(setup, "migrate_compose_and_replay_on_update", return_value=False), \
                 patch.object(setup, "wait_healthy"), patch.object(setup, "verify_telegram_e2e",
                     side_effect=[(False, "candidate failed"), (True, "restored")]), \

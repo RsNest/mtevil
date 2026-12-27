@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -20,9 +21,10 @@ class CliTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         (self.root / "setup.py").write_text("import json,sys; print(json.dumps(sys.argv[1:]))")
+        shutil.copyfile(Path(__file__).with_name("mtevilctl"), self.root / "mtevilctl")
 
     def cli(self, *args, check=True):
-        return subprocess.run(["bash", str(Path(__file__).with_name("mtevilctl")), *args],
+        return subprocess.run(["bash", str(self.root / "mtevilctl"), *args],
                               env=dict(os.environ, MTEVIL_DIR=str(self.root)), text=True,
                               capture_output=True, check=check)
 
@@ -92,7 +94,7 @@ class CliTests(unittest.TestCase):
             raise Dispatched
 
         handlers = (
-            "run_panel_command", "run_comparison", "run_doctor_command", "run_status_command", "run_update_command",
+            "run_archive_command", "run_panel_command", "run_comparison", "run_doctor_command", "run_status_command", "run_update_command",
             "perform_rollback", "run_link_command", "run_sni_command", "run_user_command",
             "run_adtag_command", "run_egress_command", "run_cluster_command", "run_transport_command",
             "run_tuning_command", "run_traffic_command", "run_schedule", "run_live", "print_wizard_banner",
@@ -115,6 +117,8 @@ class CliTests(unittest.TestCase):
     def test_stray_operands_stop_before_mutation(self):
         for command, handler in (
             ("panel start", "run_panel_command"),
+            ("backup a b", "run_archive_command"),
+            ("restore", "run_archive_command"),
             ("update v0.2.0", "run_update_command"),
             ("rollback v0.6.1", "perform_rollback"),
             ("users del phone tablet", "run_user_command"),

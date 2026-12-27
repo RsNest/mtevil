@@ -213,8 +213,7 @@ pub struct Config {
     /// Optional bulk-phase TCP MSS applied on the client socket after ServerHello completes.
     #[serde(default)]
     pub client_mss_bulk: Option<u16>,
-    /// Optional webhook URL on edge to receive one alert per egress state transition
-    /// (primary_ok, failover_backup, all_down).
+    /// Optional webhook URL for host warnings and edge route transitions.
     #[serde(default)]
     pub alert_webhook_url: Option<String>,
     /// Base cooldown in milliseconds for an egress upstream or DC after a failure.

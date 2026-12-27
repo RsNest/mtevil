@@ -72,16 +72,20 @@
     if (s.unavailable) return health("Нет связи с сервером","Проверьте туннель SSH и доступ к Docker. Повторим запрос автоматически.","bad");
     if (s.running===false) return health("Прокси остановлен","Запустите контейнер на сервере и нажмите «Проверить».","bad");
     if (s.stale) return health("Данные устарели","Проверьте свободное место и журнал прокси. Последние данные сохранены на экране.");
+    const targets=(s.role==="edge"?s.egress_nodes:s.telegram_dc)||[];
+    const enabled=targets.filter(n=>!n.paused);
+    const failed=enabled.filter(n=>n.breaker==="open" || n.probe_result==="transport_failure" || n.reachable===false);
+    if (failed.length && failed.length===enabled.length) return health("Нет связи с Telegram","Проверьте доступность серверов и настройки маршрутов.","bad");
     if (s.users_supported===false && s.role!=="egress")
       return health("Нужна новая версия прокси","Данные о пользователях недоступны. На сервере выполните mtevilctl update.");
     if (s.access_reload_failed || s.policy_reload_failed || s.policy_synced===false)
       return health("Изменения не применены","Проверьте "+(s.access_reload_failed?"файл пользователей":"настройки трафика")+". Прокси использует прежние значения.");
     if (s.history_save_failed || s.history_load_failed) return health("Проблема с историей","Проверьте место на диске и права на файл статистики.");
+    if (s.clock_jump) return health("Часы сервера изменились","Проверьте синхронизацию времени. При расхождении больше ±30 с новые подключения могут не пройти.");
+    if (s.disk_low) return health("Заканчивается место на диске","Освободите место на диске, где хранятся данные прокси.");
+    if (s.certificate_unavailable) return health("Сертификат не проверен","Проверьте доступность сайта и срок действия сертификата HTTPS.");
+    if (s.certificate_expiring) return health("Истекает сертификат HTTPS","До истечения меньше 14 дней. Проверьте автоматическое продление или обновите сертификат.");
     const {me}=s; if (me?.degraded) return health("Проблема со связью Telegram","Откройте диагностику и проверьте промежуточный сервер.");
-    const targets=(s.role==="edge"?s.egress_nodes:s.telegram_dc)||[];
-    const enabled=targets.filter(n=>!n.paused);
-    const failed=enabled.filter(n=>n.breaker==="open" || n.probe_result==="transport_failure" || n.reachable===false);
-    if (failed.length && failed.length===enabled.length) return health("Нет связи с Telegram","Проверьте доступность серверов и настройки маршрутов.","bad");
     if (failed.length || enabled.some(n=>n.probe_result==="negative_ack"))
       return health("Часть маршрутов недоступна","Проверьте соединение и выберите доступный маршрут.");
     if (!enabled.length || enabled.some(n=>n.stale || !n.checked_unix_ms || n.breaker==="half_open"))

@@ -100,6 +100,16 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+      - name: Exercise process recovery, resource limits and local HTTPS alerts
+        timeout-minutes: 5
+        run: |
+          cargo build --locked --bin mtevil
+          python3 -B scripts/check_watchdog.py target/debug/mtevil & watchdog=$!
+          python3 -B scripts/check_host_alerts.py target/debug/mtevil & alerts=$!
+          python3 -B scripts/check_capacity.py target/debug/mtevil
+          wait "$watchdog"
+          wait "$alerts"
+
   security:
     needs: scope
     if: needs.scope.outputs.security == 'true'
