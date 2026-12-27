@@ -32,7 +32,7 @@ class PanelDeliveryTests(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("MTEVIL_", "MTVEIL_"))}
         self.env.update(HOME=str(tmp), MTEVIL_DIR=str(self.root),
                         MTEVIL_RELEASE_BASE_URL=self.releases.as_uri())
-        for name in ("setup.py", "mtevilctl", "build_panel.py"):
+        for name in ("setup.py", "mtevilctl", "build_panel.py", "panel_gateway.py"):
             shutil.copyfile(DEPLOY / name, self.source / name)
         (self.source / "panel_assets").mkdir()
         for name in ASSETS:
@@ -174,7 +174,8 @@ def run(root, action, archive):
         first = (out / "panel.pyz").read_bytes()
         with zipfile.ZipFile(out / "panel.pyz") as archive:
             self.assertCountEqual(archive.namelist(),
-                                  ["panel.py", "panel_data.py", "backup.py", *("panel_assets/" + n for n in ASSETS)])
+                                  ["panel.py", "panel_data.py", "panel_gateway.py", "backup.py",
+                                   *("panel_assets/" + n for n in ASSETS)])
             self.assertTrue(all(i.compress_type == zipfile.ZIP_STORED for i in archive.infolist()))
         os.utime(self.source / "panel.py", (1000000000, 1000000000))
         self.assertEqual((self.build() / "panel.pyz").read_bytes(), first)

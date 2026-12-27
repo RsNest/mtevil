@@ -10,6 +10,7 @@ FILES = (
     "backup.py",
     "panel.py",
     "panel_data.py",
+    "panel_gateway.py",
     "panel_assets/index.html",
     "panel_assets/panel.js",
     "panel_assets/panel.css",

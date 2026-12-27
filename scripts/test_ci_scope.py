@@ -217,10 +217,10 @@ class DeploySuiteTests(unittest.TestCase):
         self.assertEqual(len(assigned), len(set(assigned)), "a deploy test is assigned to multiple suites")
         self.assertEqual(set(assigned), set(all_ids), "a deploy test is missing from all suites")
         for suite, expected in {
-            "smoke": 5,
+            "smoke": 6,
             "integration": 2,
             "upgrade": 5,
-            "unit": len(all_ids) - 12,
+            "unit": len(all_ids) - 13,
         }.items():
             self.assertEqual(len(suites[suite]), expected, suite)
         self.assertEqual(set(runner.suite_test_ids("full", all_ids)), set(all_ids))
@@ -238,6 +238,7 @@ class DeploySuiteTests(unittest.TestCase):
         smoke = set(runner.suite_test_ids("smoke"))
         upgrade = set(runner.suite_test_ids("upgrade"))
         self.assertIn("test_backup.BackupDockerTests.test_restore_on_fresh_project_preserves_telegram_link", smoke)
+        self.assertIn("test_panel_gateway_docker.PanelGatewayDockerTests.test_loopback_https_restart_and_disable", smoke)
         self.assertIn("test_upgrade070.Upgrade070Tests.test_linux_real_v070_links_update_and_rollback", upgrade)
         # Container start/config/link/stop + Edge/Egress + connection probe.
         for suffix in (

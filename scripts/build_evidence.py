@@ -17,6 +17,8 @@ SCREENS = tuple(
     for width in (360, 768, 1440)
 )
 PREVIEWS = ("normal-dark-1440.png", "normal-light-360.png")
+HTTPS_TESTS = ("scripts/check_panel_gateway.py", "scripts/check_panel_renewal.py",
+               "scripts/check_https_compat.py")
 
 
 def _read(root, name):
@@ -67,12 +69,17 @@ def build(root: Path, tag: str, output: Path, commit: str, repo: str = "RsNest/m
 
     # Never enumerate dist or a documentation directory. Logs, local state
     # and unrelated reports must not enter the publication list or the ZIP.
-    files = {path: _read(root, path) for path in (report, *GUIDES, *SCREENS)}
+    files = {path: _read(root, path) for path in (report, *GUIDES, *SCREENS, *HTTPS_TESTS)}
     files["README.md"] = f"""# Проверки mtevil {tag}
 
 [Отчёт]({report}) · [Измерения](docs/agent/measurements-p2.md) · [Модель угроз](docs/threat-model.md)
 
 [Руководство по панели](docs/panel/README.md) и 42 снимка находятся в каталоге `docs/panel`.
+
+В каталоге `scripts` есть три проверки HTTPS. Для запуска нужны исходники той же версии.
+Укажите путь к распакованным исходникам параметром `--repo-root` для check_panel_renewal.py
+и `--repo` для check_panel_gateway.py. Для check_https_compat.py передайте путь к
+собранному двоичному файлу mtevil. Зависимости и команды приведены в отчёте.
 
 [Исходники этой версии](https://github.com/{repo}/tree/{commit}) можно
 [скачать одним архивом](https://github.com/{repo}/archive/{commit}.zip).

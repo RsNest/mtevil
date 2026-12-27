@@ -27,6 +27,7 @@ sys.path[:0] = [str(SCRIPTS.parent / "deploy"), str(SCRIPTS)]
 import backup
 import check_public_https
 import panel_data
+import panel_gateway
 import setup
 
 
@@ -227,6 +228,26 @@ def domain(rng):
     return valid and normalized == name.lower()
 
 
+def gateway_address(rng):
+    kind, host, expected = rng.choice((
+        ("ip", "127.0.0.1", None), ("ip", "10.0.0.1", None),
+        ("ip", "2606:4700:4700::1111", "[2606:4700:4700::1111]"),
+        ("ip", "1.1.1.1", "1.1.1.1"), ("ip", "1.1.1.1:443", None),
+        ("domain", ENTRY.upper(), ENTRY), ("domain", ENTRY, ENTRY),
+        ("domain", rng.choice((None, 42, False, [], {})), None),
+        ("domain", ENTRY + rng.choice((" ", ":", ".", "/x", "\x00", "\n{", "#", "@", ":80")), None),
+        ("domain", "localhost", None), ("domain", "example.test", None), ("other", ENTRY, None),
+        ("domain", "0x7f.0x1", None), ("ip", "fec0::1", None), ("ip", "::ffff:1.1.1.1", None),
+    ))
+    port = rng.choice((443, 8443, 8787, 65535, 65536, 1024, 1023, small_value(rng), rng.randrange(65537)))
+    valid = expected and type(port) is int and (port == 443 or 1024 <= port <= 65535) and port != 8787
+    try:
+        result = panel_gateway.authority({"kind": kind, "host": host, "port": port})
+    except panel_gateway.SetupError:
+        return not valid
+    return valid and result == (expected if port == 443 else f"{expected}:{port}")
+
+
 def offline(event, args):
     if event.startswith(("socket.", "subprocess.")) or event in ("os.system", "os.exec", "os.posix_spawn"):
         raise RuntimeError("offline parser check")
@@ -234,7 +255,7 @@ def offline(event, args):
 
 def run(seconds):
     targets = (panel_snapshot, panel_action, panel_links, panel_events, backup_document,
-               backup_traffic_policy, public_result, http_status, domain)
+               backup_traffic_policy, public_result, http_status, domain, gateway_address)
     counts = {target.__name__: 0 for target in targets}
     rng = random.Random(SEED)
     failure = None

@@ -1,15 +1,20 @@
-"""Owner-only control process. All network access to this server is loopback."""
+"""Owner panel on loopback or a private Unix socket behind the TLS terminator."""
 from __future__ import annotations
 
 import hmac
 import json
+import os
 import pkgutil
+import re
 import secrets
+import socketserver
+import stat
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from panel_data import Installation, PanelError
 
@@ -25,6 +30,7 @@ POLICY = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'sel
           "font-src 'self'; connect-src 'self'; base-uri 'none'; "
           "frame-ancestors 'none'; object-src 'none'; form-action 'none'")
 COOKIE = "mtevil_owner"
+PUBLIC_COOKIE = "__Secure-mtevil_owner"
 LIMIT = 4096
 
 
@@ -45,12 +51,24 @@ def same(value, expected: str) -> bool:
 
 
 class Owner:
-    def __init__(self):
+    def __init__(self, *, ready=True):
         self.lock = threading.Lock()
-        self.token = secrets.token_urlsafe(32)
-        self.token_deadline = time.monotonic() + 300
+        self.token = ""
+        self.token_deadline = 0
         self.session = self.csrf = ""
         self.expires = 0
+        if ready:
+            self.issue()
+
+    def issue(self) -> str:
+        with self.lock:
+            self.token = secrets.token_urlsafe(32)
+            self.token_deadline = time.monotonic() + 300
+            return self.token
+
+    def active(self) -> bool:
+        with self.lock:
+            return time.monotonic() < (self.token_deadline if self.token else self.expires)
 
     def exchange(self, token: str):
         with self.lock:
@@ -72,8 +90,8 @@ class Owner:
 
     def logout(self):
         with self.lock:
-            self.session = self.csrf = ""
-            self.expires = 0
+            self.token = self.session = self.csrf = ""
+            self.expires = self.token_deadline = 0
 
 
 def rates(current: dict, previous: dict | None):
@@ -103,21 +121,22 @@ def rates(current: dict, previous: dict | None):
             user["rate_mbps"] = up + down
 
 
-class Server(ThreadingHTTPServer):
+class _Panel:
     daemon_threads = True
     request_queue_size = 16
+    cookie = COOKIE
+    secure = False
 
-    def __init__(self, installation, port=8787):
+    def __init__(self, installation, address):
         self.installation = installation
-        self.owner = Owner()
+        self.owner = Owner(ready=not self.secure)
         self.slots = threading.BoundedSemaphore(12)
+        self.logout_reply = threading.Lock()
         self.action = threading.Lock()
         self.poll = threading.Lock()
         self.until = 0
         self.cached = None
-        super().__init__(("127.0.0.1", port), Handler)
-        self.authority = f"127.0.0.1:{self.server_port}"
-        self.origin = "http://" + self.authority
+        super().__init__(address, Handler)
 
     def process_request(self, request, client_address):
         request.settimeout(6)
@@ -164,6 +183,44 @@ class Server(ThreadingHTTPServer):
             self.action.release()
 
 
+class Server(_Panel, ThreadingHTTPServer):
+    def __init__(self, installation, port=8787):
+        super().__init__(installation, ("127.0.0.1", port))
+        self.authority = f"127.0.0.1:{self.server_port}"
+        self.origin = "http://" + self.authority
+
+
+class PublicServer(_Panel, socketserver.ThreadingUnixStreamServer):
+    """Local backend only. The caller owns the directory, lock and unlink."""
+    cookie = PUBLIC_COOKIE
+    secure = True
+    timeout = 0.2
+
+    def __init__(self, installation, path: Path, authority: str):
+        # A caller supplies the canonical authority after checking the public
+        # target. Only that literal authority can appear on the terminal.
+        if not re.fullmatch(r"[a-z0-9.:\[\]-]+", authority):
+            raise ValueError("Некорректный адрес панели.")
+        address = urlsplit("https://" + authority)
+        hostname = address.hostname or ""
+        host = f"[{hostname}]" if ":" in hostname else hostname
+        port = address.port
+        if not hostname or port in (0, 443) or authority != host + (f":{port}" if port else ""):
+            raise ValueError("Некорректный адрес панели.")
+        mode = path.parent.lstat().st_mode
+        if (not path.is_absolute() or len(os.fsencode(path)) >= 100
+                or not stat.S_ISDIR(mode) or stat.S_IMODE(mode) != 0o700):
+            raise ValueError("Нужен короткий путь в закрытом каталоге панели.")
+        self.authority = authority
+        self.origin = "https://" + authority
+        super().__init__(installation, str(path))
+        try:
+            path.chmod(0o600)
+        except OSError:
+            self.server_close()
+            raise
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
@@ -187,7 +244,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         if cookie is not None:
             extra = "" if cookie else "; Max-Age=0"
-            self.send_header("Set-Cookie", f"{COOKIE}={cookie}; HttpOnly; SameSite=Strict; Path=/api{extra}")
+            secure = "; Secure" if self.server.secure else ""
+            self.send_header("Set-Cookie", f"{self.server.cookie}={cookie}{secure}; HttpOnly; SameSite=Strict; Path=/api{extra}")
         self.end_headers()
         if getattr(self, "command", "") != "HEAD":
             self.wfile.write(body)
@@ -207,7 +265,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def session(self):
         values = [item.strip().partition("=")[2] for line in self.headers.get_all("Cookie", [])
-                  for item in line.split(";") if item.strip().partition("=")[0] == COOKIE]
+                  for item in line.split(";") if item.strip().partition("=")[0] == self.server.cookie]
         return values[0] if len(values) == 1 else ""
 
     def do_GET(self):
@@ -260,15 +318,38 @@ class Handler(BaseHTTPRequestHandler):
         if not self.server.owner.verify(self.session(), tokens[0]):
             return self.send_error(403)
         if self.path == "/api/logout":
-            self.server.owner.logout()
-            return self.reply(200, {"ok": True}, "")
+            with self.server.logout_reply:
+                self.server.owner.logout()
+                return self.reply(200, {"ok": True}, "")
         try:
             result = self.server.perform(data)
         except PanelError as exc:
             return self.reply(400, {"error": str(exc)})
         except Exception:
             return self.reply(503, {"error": "Команда не завершилась. Проверьте состояние прокси в терминале."})
+        if self.server.secure and not self.server.owner.verify(self.session(), tokens[0]):
+            return self.send_error(403)
         self.reply(200, result)
+
+
+def serve_public(server: PublicServer) -> int:
+    """Call only after TLS is ready. Never write the bearer URL to a pipe."""
+    with server:
+        try:
+            if not sys.stdout.isatty():
+                return 1
+            print(f"{server.origin}/#{server.owner.issue()}", flush=True)
+            while server.owner.active():
+                server.handle_request()
+        except KeyboardInterrupt:
+            pass
+        except OSError:
+            return 1
+        finally:
+            # Do not let the calling process exit before Set-Cookie is sent.
+            with server.logout_reply:
+                server.owner.logout()
+    return 0
 
 
 def main(deploy_dir: Path) -> int:

@@ -33,7 +33,8 @@ class EvidenceTests(unittest.TestCase):
         self.report.write_text("# Test report\n")
         self.cover = self.docs / f"{TAG}.jpg"
         shutil.copyfile(evidence.ROOT / "docs/releases/v0.7.0.jpg", self.cover)
-        for name in (*evidence.GUIDES, *evidence.SCREENS):
+        for name in (*evidence.GUIDES, *evidence.SCREENS, "scripts/check_panel_gateway.py",
+                     "scripts/check_panel_renewal.py", "scripts/check_https_compat.py"):
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(evidence.ROOT / name, self.root / name)
 
@@ -61,7 +62,9 @@ class EvidenceTests(unittest.TestCase):
             self.assertIsNone(archive.testzip())
             expected = {"README.md", "docs/releases/v0.8.0.tests.md", "docs/panel/README.md",
                         "docs/threat-model.md", "docs/agent/measurements-p2.md", *evidence.SCREENS}
-            self.assertEqual(len(expected), 47)
+            expected.update({"scripts/check_panel_gateway.py", "scripts/check_panel_renewal.py",
+                             "scripts/check_https_compat.py"})
+            self.assertEqual(len(expected), 50)
             self.assertEqual(archive.namelist(), sorted(expected))
             for path in expected - {"README.md"}:
                 self.assertEqual(archive.read(path), (self.root / path).read_bytes())
@@ -148,7 +151,6 @@ if [[ "$name" == "$BAD_DOWNLOAD" ]]; then echo wrong >> "$4"; fi
         for name in ("gh", "curl"):
             (tools / name).chmod(0o755)
         (self.root / "deploy").symlink_to(evidence.ROOT / "deploy", target_is_directory=True)
-        (self.root / "scripts").mkdir()
         shutil.copyfile(evidence.ROOT / "scripts/build_evidence.py", self.root / "scripts/build_evidence.py")
         workflow = (evidence.ROOT / ".github/workflows/release.yml").read_text()
 

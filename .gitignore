@@ -12,6 +12,7 @@ crates/harness/stand/state/
 
 # Локальные среды
 .env
+.panel-https/
 deploy/wizard/
 *.bak
 *.candidate.json
