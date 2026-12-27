@@ -1424,3 +1424,87 @@ async fn ws_pool_stop_interrupts_stalled_upgrade() -> Result<()> {
     assert!(pool.pop_warm(0).is_none());
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn inv10_f24_recovery_relearns_ack_after_latency_jump() -> Result<()> {
+    let addr: SocketAddr = "127.0.0.1:1".parse()?;
+    let mut st = state(addr, addr);
+    let s = Arc::get_mut(&mut st).context("unique state")?;
+    s.egress_health = std::sync::Mutex::new(EgressHealth::new(2));
+    let h = &s.egress_health;
+    let limit = Duration::from_secs(2);
+    let slow = Duration::from_millis(450);
+    for node in 0..2 {
+        for _ in 0..32 {
+            EgressHealth::record_ack_latency(h, node, Duration::from_millis(40));
+        }
+    }
+    let before = EgressHealth::adaptive_per_try(h, 0, limit);
+    assert_eq!(before, Duration::from_millis(300));
+    let first = EgressHealth::try_claim(h, 0, 2, Instant::now()).context("first dial")?;
+    assert!(timeout(before, tokio::time::sleep(slow)).await.is_err());
+    let _ = finalize_egress_error(
+        s,
+        0,
+        first,
+        EgressAttemptErr::DcAckTimeout(anyhow::anyhow!("timeout")),
+    );
+    // A positive background ACK clears the cooldown but cannot supply a
+    // client RTT sample. The next real client must be able to learn 450 ms.
+    EgressHealth::apply_background_probe(
+        h,
+        0,
+        2,
+        crate::egress_health::BackgroundProbeOutcome::PositiveAck,
+        s.egress_cooldown,
+        s.egress_cooldown_max,
+    );
+    for _ in 0..3 {
+        let budget = EgressHealth::adaptive_per_try(h, 0, limit);
+        timeout(budget, tokio::time::sleep(slow))
+            .await
+            .context("old ACKs still veto the new route")?;
+        EgressHealth::record_ack_latency(h, 0, slow);
+    }
+    assert_eq!(EgressHealth::adaptive_per_try(h, 0, limit), slow * 2);
+    assert_eq!(EgressHealth::adaptive_per_try(h, 1, limit), before);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn inv10_f24_recovery_expires_idle_ack_history() {
+    let h = std::sync::Mutex::new(EgressHealth::new(1));
+    let limit = Duration::from_secs(2);
+    for _ in 0..3 {
+        EgressHealth::record_ack_latency(&h, 0, Duration::from_millis(40));
+    }
+    tokio::time::advance(Duration::from_secs(121)).await;
+    assert_eq!(EgressHealth::adaptive_per_try(&h, 0, limit), limit);
+    EgressHealth::record_ack_latency(&h, 0, Duration::from_millis(40));
+    assert_eq!(EgressHealth::adaptive_per_try(&h, 0, limit), limit);
+}
+
+#[tokio::test]
+async fn inv10_f24_recovery_forced_probe_has_full_budget() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mut st = state(addr, addr);
+    let s = Arc::get_mut(&mut st).context("unique state")?;
+    s.egress_upstreams = vec![addr.into()];
+    s.handshake = Duration::from_secs(2);
+    let mut health = EgressHealth::new(1);
+    health.nodes[0].until = Some(Instant::now() + Duration::from_secs(15));
+    s.egress_health = std::sync::Mutex::new(health);
+    for _ in 0..3 {
+        EgressHealth::record_ack_latency(&s.egress_health, 0, Duration::from_millis(40));
+    }
+    let serve = async {
+        let (mut socket, _) = listener.accept().await?;
+        socket.read_exact(&mut [0; 88]).await?;
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        socket.write_all(&[EGRESS_ACK_OK]).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(serve, connect_upstream(s, 2, &[0; 64]))?;
+    Ok(())
+}

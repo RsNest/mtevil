@@ -1804,3 +1804,46 @@ async fn tcp_retry_is_transient_only_bounded_and_within_original_deadline() -> R
     assert_eq!(calls, 1);
     Ok(())
 }
+
+/// INV-03. Separate local pacing from backpressure even if a single media
+/// frame takes longer than the slow-write threshold to leave the queue.
+#[tokio::test(start_paused = true)]
+async fn flow_queue_is_not_a_slow_media_socket() -> Result<()> {
+    let counters = Arc::new(telemetry::Counters::with_flow(1));
+    let stats = RelayStats {
+        counters: Some(counters.clone()),
+        media_dc: true,
+        ..Default::default()
+    };
+    let mut jobs = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let c = counters.clone();
+        jobs.spawn(async move {
+            if let Some(flow) = &c.flow {
+                for _ in 0..32 {
+                    flow.turn("default".into(), 1024, false).await;
+                }
+            }
+        });
+        tokio::task::yield_now().await;
+    }
+    let mut sink = Vec::new();
+    let payload = vec![5; 16384];
+    let start = Instant::now();
+    download(
+        payload.as_slice(),
+        &mut sink,
+        zero_cipher()?,
+        zero_cipher()?,
+        false,
+        RELAY_WRITE_TIMEOUT,
+        &stats,
+    )
+    .await?;
+    let snap = counters.snapshot_json("direct");
+    assert_eq!(sink, payload);
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert_eq!(snap["media_slow_writes"], 0);
+    assert_eq!(snap["media_slow_write_ms"], 0);
+    Ok(())
+}

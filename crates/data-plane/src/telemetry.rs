@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex,
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -82,6 +82,8 @@ pub struct Counters {
     pub(crate) routes: crate::smart::Shared,
     pub(crate) admission: crate::admission::Admission,
     pub(crate) flow: Option<crate::flow::Flow>,
+    pub(crate) access_reload_failed: AtomicBool,
+    pub(crate) policy_reload_failed: AtomicBool,
     pub next: AtomicU64,
     pub active: AtomicU64,
     pub completed: AtomicU64,
@@ -302,6 +304,10 @@ impl Counters {
                 .unwrap_or(Value::Null),
             "me": me_json,
         });
+        snapshot["access_reload_failed"] =
+            Value::from(self.access_reload_failed.load(Ordering::Relaxed));
+        snapshot["policy_reload_failed"] =
+            Value::from(self.policy_reload_failed.load(Ordering::Relaxed));
         snapshot["route_quality"] = self
             .routes
             .lock()
@@ -861,6 +867,9 @@ impl<'a> Session<'a> {
             start: Instant::now(),
             outcome: "cancelled",
         }
+    }
+    pub(crate) fn finish_unused(&mut self) {
+        self.outcome = "unused";
     }
     pub fn finish(&mut self, result: &anyhow::Result<()>) {
         if let Err(error) = result {

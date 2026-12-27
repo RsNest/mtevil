@@ -42,6 +42,7 @@ mod egress_server;
 mod flow;
 mod me;
 mod multipath;
+mod private_file;
 mod relay;
 mod serve;
 mod smart;
@@ -459,7 +460,14 @@ impl State {
     }
 
     fn record_reload_failure(&self, code: &'static str) {
-        self.access.record_failure(code);
+        let flag = if code == "traffic_policy" {
+            &self.counters.policy_reload_failed
+        } else {
+            &self.counters.access_reload_failed
+        };
+        if !flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            self.access.record_failure(code);
+        }
     }
 
     fn publish_access_candidate(
@@ -557,23 +565,9 @@ fn write_users_map_atomic(
     users_file: &std::path::Path,
     map: &std::collections::BTreeMap<String, String>,
 ) -> Result<()> {
-    use std::io::Write;
     let encoded = Zeroizing::new(serde_json::to_string_pretty(map)?);
     let tmp = users_file.with_extension(format!("tmp.{}", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    {
-        let mut f = options.open(&tmp)?;
-        f.write_all(encoded.as_bytes())?;
-        f.write_all(b"\n")?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, users_file)?;
+    private_file::publish(users_file, &tmp, encoded.as_bytes(), true)?;
     Ok(())
 }
 
@@ -625,12 +619,14 @@ async fn async_main() -> Result<()> {
                     "invalid user name"
                 );
                 let _lock = lock_users_file(&users_file)?;
-                let mut map: std::collections::BTreeMap<String, String> = if users_file.exists() {
-                    let text = Zeroizing::new(std::fs::read_to_string(&users_file)?);
-                    serde_json::from_str(&text).context("invalid users file JSON")?
-                } else {
-                    std::collections::BTreeMap::new()
-                };
+                let mut map: std::collections::BTreeMap<String, String> =
+                    if users_file.try_exists()? {
+                        let text = Zeroizing::new(std::fs::read_to_string(&users_file)?);
+                        serde_json::from_str(&text)
+                            .map_err(|_| anyhow::anyhow!("invalid users file JSON"))?
+                    } else {
+                        std::collections::BTreeMap::new()
+                    };
                 ensure!(
                     !map.contains_key(&name),
                     "user '{name}' already exists (refusing to overwrite)"
@@ -644,10 +640,11 @@ async fn async_main() -> Result<()> {
             }
             Action::UserDel { users_file, name } => {
                 let _lock = lock_users_file(&users_file)?;
-                ensure!(users_file.exists(), "users file does not exist");
+                ensure!(users_file.try_exists()?, "users file does not exist");
                 let text = Zeroizing::new(std::fs::read_to_string(&users_file)?);
                 let mut map: std::collections::BTreeMap<String, String> =
-                    serde_json::from_str(&text).context("invalid users file JSON")?;
+                    serde_json::from_str(&text)
+                        .map_err(|_| anyhow::anyhow!("invalid users file JSON"))?;
                 ensure!(
                     map.remove(&name).is_some(),
                     "user '{name}' not found in users file"
@@ -657,12 +654,13 @@ async fn async_main() -> Result<()> {
                 return Ok(());
             }
             Action::UserList { users_file } => {
-                if !users_file.exists() {
+                if !users_file.try_exists()? {
                     return Ok(());
                 }
                 let text = Zeroizing::new(std::fs::read_to_string(&users_file)?);
                 let map: std::collections::BTreeMap<String, String> =
-                    serde_json::from_str(&text).context("invalid users file JSON")?;
+                    serde_json::from_str(&text)
+                        .map_err(|_| anyhow::anyhow!("invalid users file JSON"))?;
                 for name in map.keys() {
                     println!("{name}");
                 }
@@ -1044,6 +1042,9 @@ async fn async_main() -> Result<()> {
     if let Some(dir) = config.users_file.as_deref().and_then(|p| p.parent()) {
         if let Some(flow) = &counters.flow {
             if flow.reload(dir, egress_count).is_err() {
+                counters
+                    .policy_reload_failed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 eprintln!("Ignoring invalid traffic policy");
             }
         }

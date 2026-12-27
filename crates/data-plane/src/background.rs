@@ -33,6 +33,10 @@ pub(crate) fn spawn_users_reloader(
             let loaded = tokio::task::spawn_blocking(move || {
                 if live.load_traffic(&load_cfg).is_err() {
                     live.record_reload_failure("traffic_policy");
+                } else {
+                    live.counters
+                        .policy_reload_failed
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
                 }
                 State::load_access_candidate(&load_cfg, current_secrets)
             })
@@ -41,6 +45,10 @@ pub(crate) fn spawn_users_reloader(
                 Ok(Ok(candidate)) => {
                     let current = state.current_access();
                     state.publish_access_candidate(candidate, &current);
+                    state
+                        .counters
+                        .access_reload_failed
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
                 }
                 Ok(Err(err)) => state.record_reload_failure(State::access_error_code(&err)),
                 Err(_) => state.record_reload_failure("reload_task_failed"),
@@ -90,22 +98,7 @@ impl RuntimeStatsIo for RealRuntimeStatsIo {
         tmp: &std::path::Path,
         encoded: &[u8],
     ) -> std::io::Result<()> {
-        use std::io::Write;
-        let result = (|| -> std::io::Result<()> {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(tmp)?;
-            f.write_all(encoded)?;
-            f.write_all(b"\n")?;
-            std::fs::rename(tmp, path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(tmp);
-        }
-        result
+        crate::private_file::publish(path, tmp, encoded, false)
     }
 }
 

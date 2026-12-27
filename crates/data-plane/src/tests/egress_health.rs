@@ -855,3 +855,66 @@ async fn diagnostics_flag_gates_timeline_marks_and_preserves_close_attribution()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn inv10_f24_recovery_wakes_waiters_after_expired_cooldown() -> Result<()> {
+    // Hold the first ordinary half-open attempt until all other dials have
+    // actually blocked on its result. Also exercise cancellation of a DC probe.
+    for cancel in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let mut st = state(addr, addr);
+        let s = Arc::get_mut(&mut st).context("unique state")?;
+        s.egress_upstreams = vec![addr.into()];
+        s.handshake = Duration::from_secs(2);
+        let mut health = EgressHealth::new(1);
+        let slot = if cancel {
+            health.dc_slots.entry((0, -2)).or_default()
+        } else {
+            &mut health.nodes[0]
+        };
+        slot.until = Some(Instant::now());
+        s.egress_health = std::sync::Mutex::new(health);
+
+        let dial =
+            |st: Arc<State>| async move { connect_upstream(&st, -2, &[0; 64]).await.map(|_| ()) };
+        let leader = tokio::spawn(dial(st.clone()));
+        let mut probe = timeout(st.handshake, listener.accept()).await??.0;
+        timeout(st.handshake, probe.read_exact(&mut [0; 88])).await??;
+
+        const WAITERS: usize = 32;
+        let mut waiters = tokio::task::JoinSet::new();
+        for _ in 0..WAITERS {
+            let mut pending = Box::pin(dial(st.clone()));
+            tokio::select! {
+                biased;
+                _ = &mut pending => anyhow::bail!("probe is still pending"),
+                () = std::future::ready(()) => {}
+            }
+            waiters.spawn(pending);
+        }
+        if cancel {
+            leader.abort();
+            assert!(leader.await.is_err_and(|e| e.is_cancelled()));
+        } else {
+            probe.write_all(&[EGRESS_ACK_OK]).await?;
+            leader.await??;
+        }
+        let serve = async {
+            for _ in 0..WAITERS {
+                let (mut socket, _) = listener.accept().await?;
+                socket.read_exact(&mut [0; 88]).await?;
+                socket.write_all(&[EGRESS_ACK_OK]).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let finish = async {
+            while let Some(join) = waiters.join_next().await {
+                join??;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(serve, finish)?;
+    }
+    Ok(())
+}

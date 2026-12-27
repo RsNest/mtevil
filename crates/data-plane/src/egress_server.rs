@@ -281,7 +281,10 @@ pub(crate) async fn serve_egress_with_security(
                 &runtime_sec,
             )
             .await;
-            session.finish(&res);
+            match res.transpose() {
+                Some(outcome) => session.finish(&outcome),
+                None => session.finish_unused(),
+            }
         });
     }
     drop(listener);
@@ -300,6 +303,50 @@ pub(crate) async fn serve_egress_with_security(
     Ok(())
 }
 
+// A TCP liveness check closes before sending anything. Likewise a warm
+// WebSocket can expire unused. Keep the existing aborted-preface metric,
+// but do not report either as a failed transfer. Partial headers still fail.
+async fn preface_magic<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    limit: Duration,
+    counters: &telemetry::Counters,
+    websocket: bool,
+) -> Result<Option<[u8; 4]>> {
+    let mut magic = [0u8; 4];
+    let mut n = 0;
+    let result = timeout(limit, async {
+        while n < magic.len() {
+            let count = stream.read(&mut magic[n..]).await?;
+            if count == 0 {
+                break;
+            }
+            n += count;
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+    if n < magic.len() {
+        counters
+            .egress_preface_aborted
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    match result {
+        Ok(Ok(())) if n == 4 => Ok(Some(magic)),
+        Ok(Ok(())) if n == 0 => Ok(None),
+        Err(_) if websocket && n == 0 => Ok(None),
+        Err(_) => bail!(if websocket {
+            "egress_ws_inner_header_timeout"
+        } else {
+            "egress_header_timeout"
+        }),
+        _ => bail!(if websocket {
+            "egress_ws_inner_header_eof"
+        } else {
+            "egress_header_eof"
+        }),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn egress_connection(
     mut edge: TcpStream,
@@ -310,7 +357,7 @@ pub(crate) async fn egress_connection(
     idle: Duration,
     counters: Arc<telemetry::Counters>,
     security: &EgressRuntimeSecurity,
-) -> Result<()> {
+) -> Result<Option<()>> {
     use std::sync::atomic::Ordering::Relaxed;
     if !peer_ip.is_loopback() || security.cfg.ws_path.is_none() {
         security.check_peer_allowed(peer_ip)?;
@@ -319,15 +366,9 @@ pub(crate) async fn egress_connection(
         bail!("egress unauthenticated handshake limit reached");
     };
     configure_tcp_socket(&edge)?;
-    let mut magic = [0u8; 4];
-    if let Err(err) = timeout(handshake, edge.read_exact(&mut magic))
-        .await
-        .context("egress_header_timeout")
-        .and_then(|r| r.context("egress_header_eof"))
-    {
-        counters.egress_preface_aborted.fetch_add(1, Relaxed);
-        return Err(err);
-    }
+    let Some(magic) = preface_magic(&mut edge, handshake, &counters, false).await? else {
+        return Ok(None);
+    };
     counters
         .downstream_rx_bytes
         .fetch_add(magic.len() as u64, Relaxed);
@@ -363,15 +404,10 @@ pub(crate) async fn egress_connection(
             .fetch_add(tx_resp as u64, Relaxed);
         security.check_peer_allowed(effective_ip)?;
         let edge_fd = stream_raw_fd(ws_edge.inner_ref());
-        let mut inner_magic = [0u8; 4];
-        if let Err(err) = timeout(handshake, ws_edge.read_exact(&mut inner_magic))
-            .await
-            .context("egress_ws_inner_header_timeout")
-            .and_then(|r| r.context("egress_ws_inner_header_eof"))
-        {
-            counters.egress_preface_aborted.fetch_add(1, Relaxed);
-            return Err(err);
-        }
+        let Some(inner_magic) = preface_magic(&mut ws_edge, handshake, &counters, true).await?
+        else {
+            return Ok(None);
+        };
         counters
             .downstream_rx_bytes
             .fetch_add(inner_magic.len() as u64, Relaxed);
@@ -388,7 +424,8 @@ pub(crate) async fn egress_connection(
             security,
             unauth_permit,
         )
-        .await;
+        .await
+        .map(Some);
     }
 
     if peer_ip.is_loopback() {
@@ -409,6 +446,7 @@ pub(crate) async fn egress_connection(
         unauth_permit,
     )
     .await
+    .map(Some)
 }
 
 #[cfg(unix)]

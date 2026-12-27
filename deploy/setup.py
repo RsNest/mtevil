@@ -389,12 +389,14 @@ def diagnose_docker_error(detail: str, image: str = "") -> tuple[str, str]:
     return ("Команда Docker завершилась с ошибкой.", detail.splitlines()[-1] if detail else "Проверьте вывод docker compose.")
 
 
-def run(argv: list[str], *, capture: bool = True, input_text: str | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+def run(argv: list[str], *, capture: bool = True, input_text: str | None = None, check: bool = True,
+        timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     proc = subprocess.run(
         argv,
         input=input_text,
         text=True,
         capture_output=capture,
+        timeout=timeout,
     )
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
@@ -1618,6 +1620,8 @@ def compose_cmd(deploy_dir: Path, project: str, compose_name: str = "compose.yam
 
 
 def volume_file_exists(base: list[str], path_in_container: str) -> bool:
+    # Reserve an explicit exit status for a missing file. Compose itself can
+    # return 1 (e.g. unavailable daemon), which must never trigger initialisation.
     p = run(
         base
         + [
@@ -1628,11 +1632,16 @@ def volume_file_exists(base: list[str], path_in_container: str) -> bool:
             "/bin/sh",
             compose_service(base),
             "-c",
-            f"test -s {path_in_container}",
+            'test -f "$1" && exit 0; test ! -e "$1" && exit 44; exit 1',
+            "mtevil", path_in_container,
         ],
         check=False,
     )
-    return p.returncode == 0
+    if p.returncode == 44:
+        return False
+    if p.returncode:
+        raise RuntimeError(f"Не удалось проверить файл в томе state (код {p.returncode}).")
+    return True
 
 
 def ensure_generated_secret(base: list[str], path_in_container: str) -> bool:
@@ -1658,6 +1667,21 @@ def ensure_generated_secret(base: list[str], path_in_container: str) -> bool:
 
 
 def write_volume_secret_stdin(base: list[str], path_in_container: str, hex_secret: str) -> None:
+    write_volume_file(base, path_in_container, hex_secret + "\n")
+
+
+def write_volume_file(base: list[str], path_in_container: str, data: str, *, create_only: bool = False) -> None:
+    # INV-08. Write privately in the target directory. Only publish a complete
+    # file. The initial users.json must never replace a file created concurrently.
+    publish = 'ln "$tmp" "$1"' if create_only else 'mv -f "$tmp" "$1"'
+    script = """set -e
+umask 077
+test ! -d "$1"
+tmp=$(mktemp "$1.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+cat > "$tmp"
+""" + publish
     run(
         base
         + [
@@ -1669,9 +1693,9 @@ def write_volume_secret_stdin(base: list[str], path_in_container: str, hex_secre
             "/bin/sh",
             compose_write_service(base),
             "-c",
-            f"umask 077 && cat > {path_in_container}",
+            script, "mtevil", path_in_container,
         ],
-        input_text=hex_secret + "\n",
+        input_text=data,
     )
 
 
@@ -1808,15 +1832,23 @@ def sync_tproxy_profiles_in_volume(
 
 def wait_service_healthy(base: list[str], service_name: str, timeout_s: int = 45) -> None:
     deadline = time.monotonic() + timeout_s
+
+    def query(command):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        return run(command, timeout=remaining).stdout
+
     while time.monotonic() < deadline:
-        cid = run(base + ["ps", "-q", service_name]).stdout.strip()
-        if cid:
-            raw = run(["docker", "inspect", cid]).stdout
-            info = json.loads(raw)[0]
-            status = info.get("State", {}).get("Health", {}).get("Status")
-            if status == "healthy":
+        try:
+            cid = query(base + ["ps", "-q", service_name]).strip()
+            if cid and json.loads(query(["docker", "inspect", cid]))[0]["State"]["Health"]["Status"] == "healthy":
                 return
-        time.sleep(1.0)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired, ValueError, IndexError, KeyError, TypeError):
+            # Compose can briefly lose sight of a container being recreated.
+            # No observation, including malformed output, counts as healthy.
+            pass
+        time.sleep(max(0, min(1.0, deadline - time.monotonic())))
     raise TimeoutError(f"{service_name} container did not become healthy within {timeout_s}s")
 
 
@@ -3163,29 +3195,10 @@ def save_rollback_snapshot(
     prev_image_ref: str,
     prev_image_id: str | None,
     prev_digest: str | None,
+    *,
+    original_config: bytes | None = None,
 ) -> str:
     rollback_tag = f"mtevil:rollback-{project}"
-    source_ref = prev_image_id or prev_image_ref
-    tag_proc = run(["docker", "image", "tag", source_ref, rollback_tag], check=False)
-    if tag_proc.returncode != 0 and prev_image_ref and source_ref != prev_image_ref:
-        tag_proc = run(["docker", "image", "tag", prev_image_ref, rollback_tag], check=False)
-    if tag_proc.returncode != 0:
-        detail = (tag_proc.stderr or tag_proc.stdout or "").strip()
-        raise RuntimeError(f"Не удалось сохранить локальный тег образа для отката ({rollback_tag}): {detail}")
-
-    for name in ("compose.yaml", ".env", "config.json"):
-        src = deploy_dir / name
-        if src.is_file():
-            shutil.copyfile(src, deploy_dir / f"{name}.rollback")
-
-    # Ensure .env.rollback points directly to the local rollback tag so rollback needs no internet.
-    env_rb = deploy_dir / ".env.rollback"
-    if env_rb.is_file():
-        env_rb.write_text(
-            set_env_image(env_rb.read_text(encoding="utf-8", errors="ignore"), rollback_tag),
-            encoding="utf-8",
-        )
-
     meta = {
         "project": project,
         "version": prev_version or prev_image_ref,
@@ -3195,7 +3208,52 @@ def save_rollback_snapshot(
         "local_tag": rollback_tag,
         "saved_at": int(time.time()),
     }
-    (deploy_dir / "rollback.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    # Stage all writes before replacing the previous snapshot or moving its
+    # local image tag. In particular, ENOSPC must leave that snapshot usable.
+    with tempfile.TemporaryDirectory(dir=deploy_dir, prefix=".snapshot-") as directory:
+        staging = Path(directory)
+        for name in ("compose.yaml", ".env", "config.json"):
+            destination = staging / f"{name}.rollback"
+            if name == "config.json" and original_config is not None:
+                destination.write_bytes(original_config)
+            else:
+                shutil.copyfile(deploy_dir / name, destination)
+        env_rb = staging / ".env.rollback"
+        env_rb.write_text(set_env_image(env_rb.read_text(encoding="utf-8"), rollback_tag), encoding="utf-8")
+        (staging / "rollback.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        staged = sorted(staging.iterdir())
+        for path in staged:
+            path.chmod(0o600)
+
+        # Keep the old inodes until all renames and the local tag succeed.
+        # Hard links need no second copy of the previous snapshot on a full disk.
+        previous = staging / "previous"
+        previous.mkdir()
+        for path in staged:
+            old = deploy_dir / path.name
+            if old.exists():
+                os.link(old, previous / path.name)
+        published = []
+        try:
+            for path in staged:
+                destination = deploy_dir / path.name
+                path.replace(destination)
+                published.append(destination)
+            source_ref = prev_image_id or prev_image_ref
+            tag_proc = run(["docker", "image", "tag", source_ref, rollback_tag], check=False)
+            if tag_proc.returncode != 0 and prev_image_ref and source_ref != prev_image_ref:
+                tag_proc = run(["docker", "image", "tag", prev_image_ref, rollback_tag], check=False)
+            if tag_proc.returncode != 0:
+                detail = (tag_proc.stderr or tag_proc.stdout or "").strip()
+                raise RuntimeError(f"Не удалось сохранить локальный тег образа для отката ({rollback_tag}): {detail}")
+        except (OSError, RuntimeError, KeyboardInterrupt):
+            for destination in reversed(published):
+                backup = previous / destination.name
+                if backup.exists():
+                    os.replace(backup, destination)
+                else:
+                    destination.unlink(missing_ok=True)
+            raise
     return rollback_tag
 
 
@@ -3348,10 +3406,12 @@ def perform_rollback(
         from_label = cur_version or cur_image_cfg or "текущая версия"
         print(heading(f"Откат mtevil: {from_label} -> {target_version}"))
 
-    for name in ("compose.yaml", ".env", "config.json"):
-        shutil.copyfile(deploy_dir / f"{name}.rollback", deploy_dir / name)
-
     try:
+        for name in ("compose.yaml", ".env", "config.json"):
+            data = (deploy_dir / f"{name}.rollback").read_bytes()
+            if name == ".env":
+                data = set_env_image(data.decode("utf-8"), chosen_image).encode()
+            replace_config(deploy_dir / name, data)
         prepare_legacy_traffic(deploy_dir / "config.json", target_version)
         stripped, backup_path = strip_me_block_for_legacy_version(
             deploy_dir / "config.json", target_version
@@ -3375,12 +3435,6 @@ def perform_rollback(
             file=sys.stderr,
         )
         return 1
-
-    env_path = deploy_dir / ".env"
-    env_path.write_text(
-        set_env_image(env_path.read_text(encoding="utf-8", errors="ignore"), chosen_image),
-        encoding="utf-8",
-    )
 
     base = compose_cmd(deploy_dir, project)
     up_proc = run(base + ["up", "-d", "--no-build", "--force-recreate", compose_service(base)], check=False)
@@ -3463,6 +3517,34 @@ def update_after_drain(base, svc, seconds, apply_update):
             print(warn_text("Проверьте маркер ожидания. Ограничение истекает через 15 минут."), file=sys.stderr)
 
 
+def pull_update_image(target_image: str, allow_cached: bool) -> bool:
+    print(f"Загрузка Docker-образа {target_image}...")
+    pull_proc = run(["docker", "pull", target_image], check=False)
+    if pull_proc.returncode == 0:
+        return True
+    if allow_cached and run(["docker", "image", "inspect", target_image], check=False).returncode == 0:
+        print(warn_text(f"Используется предзагруженный локальный образ {target_image} из кэша Docker."))
+        return True
+    detail = (pull_proc.stderr or pull_proc.stdout or "").strip()
+    summary, action = diagnose_docker_error(detail, target_image)
+    print(f"{err_text(summary)}\nДальше: {action}", file=sys.stderr)
+    return False
+
+
+def prepare_update_config(cfg_file: Path, target_version: str) -> None:
+    prepare_legacy_traffic(cfg_file, target_version)
+    stripped_me, me_backup = strip_me_block_for_legacy_version(cfg_file, target_version)
+    if stripped_me and me_backup is not None:
+        print(
+            f"Блок 'me' не поддерживается в {target_version}: сохранён бэкап {me_backup.name} и удалён блок 'me' из config.json."
+        )
+    stripped_pp, pp_backup = strip_proxy_protocol_allow_from_for_legacy_version(cfg_file, target_version)
+    if stripped_pp and pp_backup is not None:
+        print(
+            f"Поле 'proxy_protocol_allow_from' не поддерживается в {target_version}: сохранён бэкап {pp_backup.name} и удалено поле из config.json."
+        )
+
+
 def run_update_command(
     deploy_dir: Path,
     target_version_override: str | None = None,
@@ -3530,13 +3612,33 @@ def run_update_command(
         print(ok_text(f"Уже установлена актуальная версия {target_version}. Перезапуск не требуется."))
         return 0
 
+    current = parse_semver_tag(cur_version or "") or parse_semver_tag(cur_image_ref.rsplit(":", 1)[-1])
+    target = parse_semver_tag(target_version)
+    downgrade = target < current if current else target[:2] < (0, 6)
     reexec_argv = None
-    # Download helper scripts from the target release and hand off execution (re-exec)
-    # BEFORE mutating .env or recreating the container, so the target release's own update
-    # and E2E verification logic runs for this very update.
+    # Upgrades hand off to the newer helper. Downgrades keep the current
+    # helper in charge of the snapshot, health checks and automatic rollback.
     if not reexec and os.environ.get("MTEVIL_SKIP_ASSET_DOWNLOAD") != "1":
         new_setup = deploy_dir / "setup.py"
         new_ctl = deploy_dir / "mtevilctl"
+        reexec_argv = [
+            sys.executable,
+            str(new_setup),
+            "update",
+            "--dir",
+            str(deploy_dir),
+            "--version",
+            target_version,
+            "--reexec",
+        ]
+        if drain is not None:
+            reexec_argv.extend(["--drain", str(drain)])
+        if explicit_image:
+            reexec_argv.extend(["--image", explicit_image])
+        if proxy_protocol_allow_from:
+            for pp_cidr in proxy_protocol_allow_from:
+                reexec_argv.extend(["--proxy-protocol-allow-from", pp_cidr])
+
         try:
             checksums = fetch_release_checksums(release_base_url, target_version)
             if checksums is None:
@@ -3562,30 +3664,29 @@ def run_update_command(
                 syntax_check = run([sys.executable, "-m", "py_compile", str(candidate)], check=False)
                 if syntax_check.returncode:
                     raise ChecksumError("скачанный setup.py не проходит проверку синтаксиса")
+                if downgrade:
+                    # An older updater only sees stripped settings and would
+                    # restart the previous container without Flow/MPTCP on a
+                    # failed probe. Use the same local activation path as
+                    # --reexec (no further downloads or handoff) instead.
+                    status = run_update_command(
+                        deploy_dir, target_version, reexec=True, drain=drain,
+                        allow_prerelease=allow_prerelease,
+                        proxy_protocol_allow_from=proxy_protocol_allow_from,
+                    )
+                    if status:
+                        return status
                 os.replace(candidate, new_setup)
                 if (staging / new_ctl.name).is_file():
                     os.replace(staging / new_ctl.name, new_ctl)
-        except (OSError, ChecksumError) as exc:
-            print(err_text(f"Обновление отменено: {exc}. Текущий контейнер не затронут."), file=sys.stderr)
+                if downgrade:
+                    return 0
+        except (OSError, ChecksumError, ValueError) as exc:
+            print(err_text(f"Не удалось завершить обновление: {exc}."), file=sys.stderr)
             return 1
 
-        reexec_argv = [
-            sys.executable,
-            str(new_setup),
-            "update",
-            "--dir",
-            str(deploy_dir),
-            "--version",
-            target_version,
-            "--reexec",
-        ]
-        if drain is not None:
-            reexec_argv.extend(["--drain", str(drain)])
-        if explicit_image:
-            reexec_argv.extend(["--image", explicit_image])
-        if proxy_protocol_allow_from:
-            for pp_cidr in proxy_protocol_allow_from:
-                reexec_argv.extend(["--proxy-protocol-allow-from", pp_cidr])
+    elif downgrade and not pull_update_image(target_image, bool(explicit_image)):
+        return 1
 
     # Older helpers cannot parse newer fields. Migrate only after download,
     # checksum and syntax checks, immediately before handing off to them.
@@ -3593,104 +3694,13 @@ def run_update_command(
     try:
         if cfg_file.is_file():
             original = cfg_file.read_bytes()
-        prepare_legacy_traffic(cfg_file, target_version)
-        stripped_me, me_backup = strip_me_block_for_legacy_version(cfg_file, target_version)
-        if stripped_me and me_backup is not None:
-            print(
-                f"Блок 'me' не поддерживается в {target_version}: сохранён бэкап {me_backup.name} и удалён блок 'me' из config.json."
-            )
-        stripped_pp, pp_backup = strip_proxy_protocol_allow_from_for_legacy_version(cfg_file, target_version)
-        if stripped_pp and pp_backup is not None:
-            print(
-                f"Поле 'proxy_protocol_allow_from' не поддерживается в {target_version}: сохранён бэкап {pp_backup.name} и удалено поле из config.json."
-            )
+        prepare_update_config(cfg_file, target_version)
         if reexec_argv is not None:
             os.execv(sys.executable, reexec_argv)
     except (OSError, ValueError) as exc:
         if original is not None and cfg_file.read_bytes() != original:
             replace_config(cfg_file, original)
         print(err_text(f"Не удалось подготовить переход на {target_version}: {exc}. Текущий контейнер не затронут."), file=sys.stderr)
-        return 1
-
-    from_label = cur_version or cur_image_ref or "unknown"
-    print(heading(f"Обновление mtevil: {from_label} -> {target_version}"))
-
-    orig_cfg_bytes_before_pp = cfg_file.read_bytes() if cfg_file.is_file() else None
-    ver_key = parse_semver_tag(target_version)
-    if ver_key is None or ver_key[:3] >= (0, 4, 1) or explicit_image:
-        try:
-            pp_ok, _ = ensure_proxy_protocol_migration(
-                deploy_dir,
-                cfg_file,
-                project=project,
-                target_label=target_version,
-                explicit_allow_from=proxy_protocol_allow_from,
-            )
-        except MigrationError as exc:
-            print(
-                err_text(f"Обновление отменено до скачивания образа и замены контейнера: {exc}."),
-                file=sys.stderr,
-            )
-            return 1
-        if not pp_ok:
-            return 1
-    else:
-        try:
-            json.loads(cfg_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            print(
-                err_text(f"Обновление отменено до скачивания образа: повреждена конфигурация config.json ({exc})."),
-                file=sys.stderr,
-            )
-            return 1
-
-    print(f"Загрузка Docker-образа {target_image}...")
-    pull_proc = run(["docker", "pull", target_image], check=False)
-    if pull_proc.returncode != 0:
-        if explicit_image and run(["docker", "image", "inspect", target_image], check=False).returncode == 0:
-            print(warn_text(f"Используется предзагруженный локальный образ {target_image} из кэша Docker."))
-        else:
-            detail = (pull_proc.stderr or pull_proc.stdout or "").strip()
-            summary, action = diagnose_docker_error(detail, target_image)
-            print(f"{err_text(summary)}\nДальше: {action}", file=sys.stderr)
-            return 1
-
-    new_image_id, _, new_image_ver = inspect_image_metadata(target_image)
-    if cur_image_id and new_image_id and cur_image_id == new_image_id and (cur_version or new_image_ver) == target_version:
-        print(ok_text(f"Уже установлена актуальная версия {target_version}. Перезапуск не требуется."))
-        return 0
-
-    # Validate existing config.json + state volume against the newly pulled image before touching live files or stopping the container.
-    cand_env_file = deploy_dir / ".env.update_check"
-    orig_env_text = env_file.read_text(encoding="utf-8", errors="ignore")
-    try:
-        cand_env_file.write_text(set_env_image(orig_env_text, target_image), encoding="utf-8")
-        cand_base = compose_cmd(deploy_dir, project, "compose.yaml", ".env.update_check")
-        cfg_check = run(
-            cand_base + ["run", "--rm", "--no-deps", compose_service(cand_base), "--config", "/etc/mtevil/config.json", "--check-config"],
-            check=False,
-        )
-    finally:
-        if cand_env_file.exists():
-            try:
-                cand_env_file.unlink()
-            except OSError:
-                pass
-    if cfg_check.returncode != 0:
-        detail = (cfg_check.stderr or cfg_check.stdout or "").strip()
-        print(err_text("Существующая конфигурация не прошла проверку на новом образе. Обновление отменено."), file=sys.stderr)
-        if detail:
-            print(detail, file=sys.stderr)
-        return 1
-
-    # Validate migration plan BEFORE saving rollback or touching live files / stopping the running container.
-    try:
-        migrate_compose_and_replay_on_update(deploy_dir, cfg_file, compose_file, dry_run=True)
-    except MigrationError as exc:
-        print(
-            err_text(f"Не удалось безопасно мигрировать compose.yaml/config.json: {exc}. Обновление отменено, текущий сервис не затронут."),
-            file=sys.stderr,
-        )
         return 1
 
     def activate():
@@ -3703,58 +3713,136 @@ def run_update_command(
                 cur_image_ref,
                 cur_image_id,
                 cur_digest,
+                original_config=original,
             )
-            if orig_cfg_bytes_before_pp is not None:
-                (deploy_dir / "config.json.rollback").write_bytes(orig_cfg_bytes_before_pp)
         except Exception as exc:
             print(err_text(str(exc)), file=sys.stderr)
             return 1
 
-        strip_legacy_default_mss(cfg_file)
-        migrated_v02 = migrate_compose_and_replay_on_update(deploy_dir, cfg_file, compose_file)
-        orig_env_text = env_file.read_text(encoding="utf-8", errors="ignore")
-        env_file.write_text(set_env_image(orig_env_text, target_image), encoding="utf-8")
-
         base = compose_cmd(deploy_dir, project)
-        if migrated_v02:
-            copy_legacy_replay_bin_to_replay_volume(base)
-        up_proc = run(base + ["up", "-d", "--no-build", "--force-recreate", compose_service(base)], check=False)
-        if up_proc.returncode != 0:
-            detail = (up_proc.stderr or up_proc.stdout or "").strip()
-            print(err_text(f"Не удалось запустить новый контейнер ({target_version}): {detail}"), file=sys.stderr)
-            print(warn_text("Автоматический возврат предыдущей рабочей версии..."), file=sys.stderr)
-            perform_rollback(deploy_dir, auto_from_failed_update=True, verify_e2e=True, probe_image_hint=target_image)
-            return 1
-
         try:
-            wait_healthy(base)
-        except TimeoutError:
-            print(err_text(f"Новый контейнер ({target_version}) не перешёл в статус healthy за 45 секунд."), file=sys.stderr)
-            print_failed_container_logs(base)
-            print(warn_text("Автоматический возврат предыдущей рабочей версии..."), file=sys.stderr)
-            perform_rollback(deploy_dir, auto_from_failed_update=True, verify_e2e=True, probe_image_hint=target_image)
-            return 1
+            strip_legacy_default_mss(cfg_file)
+            migrated_v02 = migrate_compose_and_replay_on_update(deploy_dir, cfg_file, compose_file)
+            orig_env_text = env_file.read_text(encoding="utf-8", errors="ignore")
+            replace_config(env_file, set_env_image(orig_env_text, target_image).encode())
+            if migrated_v02:
+                copy_legacy_replay_bin_to_replay_volume(base)
+            up_proc = run(base + ["up", "-d", "--no-build", "--force-recreate", compose_service(base)], check=False)
+            if up_proc.returncode != 0:
+                detail = (up_proc.stderr or up_proc.stdout or "").strip()
+                raise RuntimeError(f"Не удалось запустить новый контейнер ({target_version}): {detail}")
 
-        if os.environ.get("MTEVIL_SKIP_E2E_PROBE") != "1":
-            print("Сквозная проверка прохождения запроса к Telegram через обновлённый прокси...")
-            e2e_ok, e2e_detail = verify_telegram_e2e(base, attempts=3, delay_s=2.0, fallback_probe_image=target_image)
-            if not e2e_ok:
-                print(
-                    err_text(f"Сквозная проверка Telegram не прошла 3 раза подряд ({target_version}): {e2e_detail}"),
-                    file=sys.stderr,
-                )
-                print(warn_text("Автоматический возврат предыдущей рабочей версии..."), file=sys.stderr)
+            try:
+                wait_healthy(base)
+            except TimeoutError:
+                print_failed_container_logs(base)
+                raise RuntimeError(f"Новый контейнер ({target_version}) не перешёл в статус healthy за 45 секунд.") from None
+
+            if os.environ.get("MTEVIL_SKIP_E2E_PROBE") != "1":
+                print("Сквозная проверка прохождения запроса к Telegram через обновлённый прокси...")
+                e2e_ok, e2e_detail = verify_telegram_e2e(base, attempts=3, delay_s=2.0, fallback_probe_image=target_image)
+                if not e2e_ok:
+                    raise RuntimeError(f"Сквозная проверка Telegram не прошла 3 раза подряд ({target_version}): {e2e_detail}")
+                print(ok_text(f"Сквозная проверка Telegram пройдена ({e2e_detail})."))
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
+            print(err_text(str(exc) or "Обновление прервано."), file=sys.stderr)
+            print(warn_text("Автоматический возврат предыдущей рабочей версии..."), file=sys.stderr)
+            try:
                 perform_rollback(deploy_dir, auto_from_failed_update=True, verify_e2e=True, probe_image_hint=target_image)
-                return 1
-            print(ok_text(f"Сквозная проверка Telegram пройдена ({e2e_detail})."))
+            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as rollback_error:
+                print(err_text(f"Не удалось завершить откат: {rollback_error}"), file=sys.stderr)
+            return 1
 
         print(ok_text(f"Обновление завершено: работает версия {target_version} (контейнер исправен)."))
         return 0
 
-    if drain is None:
-        return activate()
-    live = compose_cmd(deploy_dir, project)
-    return update_after_drain(live, compose_service(live), drain, activate)
+    def validate_and_activate():
+        from_label = cur_version or cur_image_ref or "unknown"
+        print(heading(f"Обновление mtevil: {from_label} -> {target_version}"))
+
+        ver_key = parse_semver_tag(target_version)
+        if ver_key is None or ver_key[:3] >= (0, 4, 1) or explicit_image:
+            try:
+                pp_ok, _ = ensure_proxy_protocol_migration(
+                    deploy_dir,
+                    cfg_file,
+                    project=project,
+                    target_label=target_version,
+                    explicit_allow_from=proxy_protocol_allow_from,
+                )
+            except MigrationError as exc:
+                print(
+                    err_text(f"Обновление отменено до скачивания образа и замены контейнера: {exc}."),
+                    file=sys.stderr,
+                )
+                return 1
+            if not pp_ok:
+                return 1
+        else:
+            try:
+                json.loads(cfg_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                print(
+                    err_text(f"Обновление отменено до скачивания образа: повреждена конфигурация config.json ({exc})."),
+                    file=sys.stderr,
+                )
+                return 1
+
+        if not downgrade and not pull_update_image(target_image, bool(explicit_image)):
+            return 1
+
+        new_image_id, _, new_image_ver = inspect_image_metadata(target_image)
+        if cur_image_id and new_image_id and cur_image_id == new_image_id and (cur_version or new_image_ver) == target_version:
+            print(ok_text(f"Уже установлена актуальная версия {target_version}. Перезапуск не требуется."))
+            return 0
+
+        # Validate existing config.json + state volume against the newly pulled image before touching live files or stopping the container.
+        cand_env_file = deploy_dir / ".env.update_check"
+        orig_env_text = env_file.read_text(encoding="utf-8", errors="ignore")
+        try:
+            cand_env_file.write_text(set_env_image(orig_env_text, target_image), encoding="utf-8")
+            cand_base = compose_cmd(deploy_dir, project, "compose.yaml", ".env.update_check")
+            cfg_check = run(
+                cand_base + ["run", "--rm", "--no-deps", compose_service(cand_base), "--config", "/etc/mtevil/config.json", "--check-config"],
+                check=False,
+            )
+        finally:
+            if cand_env_file.exists():
+                try:
+                    cand_env_file.unlink()
+                except OSError:
+                    pass
+        if cfg_check.returncode != 0:
+            detail = (cfg_check.stderr or cfg_check.stdout or "").strip()
+            print(err_text("Существующая конфигурация не прошла проверку на новом образе. Обновление отменено."), file=sys.stderr)
+            if detail:
+                print(detail, file=sys.stderr)
+            return 1
+
+        # Validate migration plan BEFORE saving rollback or touching live files / stopping the running container.
+        try:
+            migrate_compose_and_replay_on_update(deploy_dir, cfg_file, compose_file, dry_run=True)
+        except MigrationError as exc:
+            print(
+                err_text(f"Не удалось безопасно мигрировать compose.yaml/config.json: {exc}. Обновление отменено, текущий сервис не затронут."),
+                file=sys.stderr,
+            )
+            return 1
+
+        if drain is None:
+            return activate()
+        live = compose_cmd(deploy_dir, project)
+        return update_after_drain(live, compose_service(live), drain, activate)
+
+    result = 1
+    try:
+        result = validate_and_activate()
+        return result
+    finally:
+        # A failed --check-config, dry run, drain or snapshot never commits a
+        # downgraded config. Confirmed PROXY upgrades keep their existing policy.
+        if downgrade and result and original is not None and cfg_file.read_bytes() != original:
+            replace_config(cfg_file, original)
 
 
 def format_bytes_ru(num_bytes: int | float | None) -> str:
@@ -5204,15 +5292,19 @@ def replace_snis(base: list[str], text: str | None) -> None:
 
 def replace_config(path: Path, data: bytes) -> None:
     # Keep the container's existing read permissions across the rename.
-    stat = path.stat()
+    stat = path.stat() if path.exists() else None
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         name = Path(tmp.name)
         try:
             tmp.write(data)
             tmp.flush()
-            if os.name == "posix":
-                os.fchown(tmp.fileno(), stat.st_uid, stat.st_gid)
-            os.chmod(name, stat.st_mode & 0o777)
+            if stat is not None:
+                if os.name == "posix":
+                    os.fchown(tmp.fileno(), stat.st_uid, stat.st_gid)
+                os.chmod(name, stat.st_mode & 0o777)
+            elif path.name == "config.json":
+                # Restore read access for the unprivileged container.
+                os.chmod(name, 0o644)
             tmp.close()
             name.replace(path)
         finally:
@@ -5331,6 +5423,10 @@ def change_sni(deploy_dir: Path, new_sni_arg: str | None) -> int:
 
 
 def run_user_command(deploy_dir: Path, action: str, name: str | None = None, sni_override: str | None = None) -> int:
+    return with_traffic_lock(deploy_dir, _user_command, action, name, sni_override)
+
+
+def _user_command(deploy_dir: Path, action: str, name: str | None, sni_override: str | None) -> int:
     check_prerequisites()
     compose_file = deploy_dir / "compose.yaml"
     env_file = deploy_dir / ".env"
@@ -5352,7 +5448,7 @@ def run_user_command(deploy_dir: Path, action: str, name: str | None = None, sni
     if not saved_cfg.get("users_file"):
         new_cfg = dict(saved_cfg)
         new_cfg["users_file"] = users_file
-        cfg_file.write_text(json.dumps(new_cfg, indent=2) + "\n", encoding="utf-8")
+        replace_config(cfg_file, (json.dumps(new_cfg, indent=2) + "\n").encode())
 
     project = str(saved.get("MTEVIL_PROJECT") or f"mtevil-{role}")
     base = compose_cmd(deploy_dir, project)
@@ -5403,9 +5499,9 @@ def run_user_command(deploy_dir: Path, action: str, name: str | None = None, sni
             secret_path=sec_path,
             users_path=users_file,
         )
-        tp_cid = run(base + ["ps", "-q", "tproxy"], check=False).stdout.strip()
-        if tp_cid:
-            run(base + ["restart", "tproxy"], check=False)
+        tp = run(base + ["ps", "-q", "tproxy"], check=False)
+        if tp.returncode or (tp.stdout.strip() and run(base + ["restart", "tproxy"], check=False).returncode):
+            raise RuntimeError("Список пользователей изменён, но обновление tproxy не подтверждено. Проверьте WEB-прокси.")
 
     if act == "add":
         if not name:
@@ -5949,6 +6045,18 @@ def run_egress_command(
     *,
     force: bool = False,
 ) -> int:
+    # Normalize once so aliases cannot bypass locking or the paused-index check.
+    act = (action or "list").strip().lower()
+    if act in ("delete", "remove", "rm"):
+        act = "del"
+    elif act in ("ls", "show", "status"):
+        act = "list"
+    if act in ("add", "del", "hedge", "strategy"):
+        return with_traffic_lock(deploy_dir, _egress_command, act, target, force)
+    return _egress_command(deploy_dir, act, target, force)
+
+
+def _egress_command(deploy_dir: Path, act: str, target: str | None, force: bool) -> int:
     check_prerequisites()
     compose_file = deploy_dir / "compose.yaml"
     env_file = deploy_dir / ".env"
@@ -5978,24 +6086,23 @@ def run_egress_command(
     hedge_ms = int(saved_cfg.get("egress_hedge_ms", 400))
     ws_pool_sz = int(saved_cfg.get("egress_ws_pool_size", 4))
 
-    act = (action or "list").strip().lower()
     paused = []
     if saved_cfg.get("users_file") == "/var/lib/mtevil/users.json" and compose_write_service(base) == "init":
         if act == "strategy":
-            return run_live(deploy_dir, "egress", [act, target or ""])
-        if act in ("list", "ls", "show", "status", "add", "remove", "del", "delete"):
+            return LiveTraffic(deploy_dir).execute("egress", [act, target or ""])
+        if act in ("list", "add", "del"):
             try:
                 policy = LiveTraffic(deploy_dir).read()
                 paused = policy["paused"]
                 strategy = policy.get("strategy") or strategy
             except (OSError, RuntimeError, ValueError):
                 print("Не удалось прочитать активную политику выходов.", file=sys.stderr)
-                if act not in ("list", "ls", "show", "status"):
+                if act != "list":
                     return 1
-            if paused and act not in ("list", "ls", "show", "status"):
+            if paused and act != "list":
                 print("Сначала верните приостановленные выходы через routes resume.", file=sys.stderr)
                 return 1
-    if act in ("list", "ls", "show", "status"):
+    if act == "list":
         print(heading(f"Узлы egress ({len(upstreams)}):"))
         for idx, u in enumerate(upstreams, start=1):
             tag = " [основной]" if (strategy == "ordered" and idx == 1) else ""
@@ -6086,7 +6193,7 @@ def run_egress_command(
         print(ok_text(f"Добавлен узел egress {redact_egress_upstream(norm)} ({msg})."))
         return 0
 
-    if act in ("del", "delete", "rm", "remove"):
+    if act == "del":
         if not target:
             print(err_text("Укажите адрес или номер узла: mtevilctl egress del <адрес|номер>"), file=sys.stderr)
             return 1
@@ -6109,7 +6216,7 @@ def run_egress_command(
                 except ValueError:
                     pass
         if idx_to_del is None:
-            print(err_text(f"Узел '{target}' не найден в egress_upstreams."), file=sys.stderr)
+            print(err_text("Узел не найден в egress_upstreams."), file=sys.stderr)
             return 1
         if len(upstreams) <= 1:
             print(err_text("Нельзя удалить единственный узел egress на сервере с ролью edge."), file=sys.stderr)
@@ -6160,7 +6267,7 @@ def run_egress_command(
 
     print(
         err_text(
-            f"Неизвестное действие '{action}'. Используйте: list, add <адрес>, del <адрес>, strategy <ordered|round-robin|smart>, hedge <мс> или check."
+            f"Неизвестное действие '{act}'. Используйте: list, add <адрес>, del <адрес>, strategy <ordered|round-robin|smart>, hedge <мс> или check."
         ),
         file=sys.stderr,
     )
@@ -6201,10 +6308,7 @@ class LiveTraffic:
         data = json.dumps(dict(policy, revision=revision))
         if len(data) > 262144:
             raise ValueError("Слишком большой файл настроек.")
-        path = self.path
-        command = f'umask 077 && tmp=$(mktemp {path}.XXXXXX) && cat > "$tmp" && mv -f "$tmp" {path}'
-        run(self.base + ["run", "--rm", "-T", "--no-deps", "--entrypoint", "/bin/sh",
-                         compose_write_service(self.base), "-c", command], input_text=data)
+        write_volume_file(self.base, self.path, data)
         for _ in range(12):
             time.sleep(0.35)
             stats = read_container_runtime_stats(self.base, self.svc) or {}
@@ -6319,15 +6423,23 @@ def show_history(data):
     return 0
 
 
-def run_live(root, cmd, args):
+def with_traffic_lock(root, operation, *args):
     import fcntl
     try:
         with (root / ".traffic.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return LiveTraffic(root).execute(cmd, args)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print(err_text("Уже меняются настройки трафика или пользователей. Повторите команду."), file=sys.stderr)
+                return 1
+            return operation(root, *args)
     except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
         print(err_text(str(exc)), file=sys.stderr)
         return 1
+
+
+def run_live(root, cmd, args):
+    return with_traffic_lock(root, lambda directory: LiveTraffic(directory).execute(cmd, args))
 
 
 def run_schedule(root, args, version):
@@ -7690,7 +7802,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  Адрес выхода:      {bind_ip}:{pub_port}")
         print(f"  Сетевой режим:     {'host' if use_network_host else 'bridge'}")
         if role == "edge":
-            print(f"  Узлы egress:       {', '.join(upstreams)} ({strategy})")
+            print(f"  Узлы egress:       {', '.join(map(redact_egress_upstream, upstreams))} ({strategy})")
         print(f"  Каталог:           {deploy_dir}")
         print()
         if not ask_yes_no("Применить конфигурацию и запустить контейнер?", default=True):
@@ -7917,7 +8029,7 @@ def main(argv: list[str] | None = None) -> int:
                 created_proxy_secret = ensure_generated_secret(cand_base, "/var/lib/mtevil/proxy-secret")
                 had_users_json = volume_file_exists(cand_base, "/var/lib/mtevil/users.json")
                 if not had_users_json:
-                    write_volume_secret_stdin(cand_base, "/var/lib/mtevil/users.json", "{}")
+                    write_volume_file(cand_base, "/var/lib/mtevil/users.json", "{}\n", create_only=True)
                     created_users_json = True
             except RuntimeError as exc:
                 summary, action = diagnose_docker_error(str(exc), args.image)

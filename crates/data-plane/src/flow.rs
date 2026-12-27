@@ -27,6 +27,7 @@ struct Policy {
 #[derive(Default)]
 struct Lane {
     served: u64,
+    last_turn: u64,
     short: VecDeque<(u64, Arc<Notify>)>,
     bulk: VecDeque<(u64, Arc<Notify>)>,
     burst: u8,
@@ -87,9 +88,13 @@ impl Queue {
         }
         if front == id {
             self.active.remove(&(old, id, name.clone()));
-            self.clock = self.clock.max(old);
-            let weight = self.policy.weights.get(name.as_ref()).copied().unwrap_or(1);
-            lane.served += (n as u64 * 256).div_ceil(weight as u64);
+            // Dropping a ticket spends no bytes and cannot advance virtual time.
+            if n > 0 {
+                self.clock = self.clock.max(old);
+                let weight = self.policy.weights.get(name.as_ref()).copied().unwrap_or(1);
+                lane.served += (n as u64 * 256).div_ceil(weight as u64);
+                lane.last_turn = self.seq;
+            }
             if let Some(&(next, _)) = lane.first() {
                 self.active.insert((lane.served, next, name.clone()));
             }
@@ -276,9 +281,14 @@ impl Flow {
             q.seq += 1;
             let id = q.seq;
             let clock = q.clock;
-            if id.is_multiple_of(4096) {
-                q.lanes
-                    .retain(|_, l| l.first().is_some() || l.served > clock);
+            const SWEEP: u64 = 4096;
+            if id.is_multiple_of(SWEEP) {
+                // A stream of one-shot users never advances the virtual clock.
+                // Keep recent credit for returning users, but expire idle lanes
+                // even in that case. Configured weights live in the policy.
+                q.lanes.retain(|_, l| {
+                    l.first().is_some() || (l.served > clock && id - l.last_turn < SWEEP)
+                });
             }
             let lane = q.lanes.entry(name.clone()).or_default();
             let old = lane.first().map(|t| (lane.served, t.0, name.clone()));
@@ -581,6 +591,254 @@ mod policy_tests {
         )
         .await?;
         assert_eq!(out.len(), 16384);
+        Ok(())
+    }
+
+    // INV-03. A large number of connections must not buy a larger share.
+    // Abort the waiters in both queues while they are still competing.
+    #[tokio::test(start_paused = true)]
+    async fn fair_shares_and_cancellation_with_1024_streams() -> anyhow::Result<()> {
+        let flow = Arc::new(Flow::new(8));
+        flow.apply(
+            Policy {
+                revision: 1,
+                ceiling: 8,
+                weights: HashMap::from([("single".into(), 2)]),
+                ..Default::default()
+            },
+            0,
+        )?;
+        let served = Arc::new([const { AtomicU64::new(0) }; 1024]);
+        let mut jobs = tokio::task::JoinSet::new();
+        for i in 0..served.len() {
+            let flow = flow.clone();
+            let served = served.clone();
+            jobs.spawn(async move {
+                let name: Arc<str> = if i == 0 { "single" } else { "many" }.into();
+                loop {
+                    flow.turn(name.clone(), 1000, i % 4 != 0).await;
+                    served[i].fetch_add(1, Relaxed);
+                }
+            });
+        }
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        jobs.shutdown().await;
+        let single = served[0].load(Relaxed);
+        let many: u64 = served[1..].iter().map(|n| n.load(Relaxed)).sum();
+        assert!(
+            single.abs_diff(2 * many) < 12,
+            "single={single} many={many}"
+        );
+        assert!(served.iter().all(|n| n.load(Relaxed) > 0));
+        {
+            let q = flow.lock();
+            assert!(q.active.is_empty());
+            assert!(q
+                .lanes
+                .values()
+                .all(|l| l.short.is_empty() && l.bulk.is_empty()));
+        }
+        tokio::time::timeout(Duration::from_millis(10), flow.admit(1000)).await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_lane_cleanup_preserves_configured_weight() -> anyhow::Result<()> {
+        let f = Flow::new(10000);
+        f.apply(
+            Policy {
+                revision: 1,
+                ceiling: 10000,
+                weights: HashMap::from([("user0".into(), 2)]),
+                ..Default::default()
+            },
+            0,
+        )?;
+        // A user leaves after one turn, then a different user arrives. No
+        // repeated name supplies the virtual clock with a higher score.
+        for i in 0..16384 {
+            f.turn(format!("user{i}").into(), 1024, false).await;
+        }
+        {
+            let q = f.lock();
+            assert!(q.active.is_empty());
+            assert!(q.lanes.len() <= 4096, "{} idle lanes", q.lanes.len());
+            assert!(!q.lanes.contains_key("user0"));
+        }
+        f.turn("user0".into(), 1024, false).await;
+        let q = f.lock();
+        assert_eq!(q.lanes["user0"].served - q.clock, 1024 * 256 / 2);
+        Ok(())
+    }
+
+    // INV-03. Cancelling an unserved turn must not advance virtual time.
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_turn_does_not_spend_credit() -> anyhow::Result<()> {
+        let flow = Flow::new(1);
+        flow.admit(1024).await;
+        let before = flow.lock().clock;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), flow.admit(1024))
+                .await
+                .is_err()
+        );
+        let q = flow.lock();
+        assert!(q.active.is_empty());
+        assert_eq!(q.clock, before);
+        Ok(())
+    }
+
+    // INV-03/04. Client FIN can arrive while a complete reply is waiting
+    // behind a high-weight user. The receiver itself never blocks.
+    #[tokio::test(start_paused = true)]
+    async fn flow_queued_reply_survives_client_fin() -> anyhow::Result<()> {
+        use crate::{
+            relay::{relay_until_end, write_client_bytes, RelayStats},
+            telemetry,
+        };
+        use anyhow::Context;
+        let counters = Arc::new(telemetry::Counters::with_flow(1));
+        let flow = counters.flow.as_ref().context("missing Flow")?;
+        flow.apply(
+            Policy {
+                revision: 1,
+                ceiling: 1,
+                weights: HashMap::from([("fast".into(), 16)]),
+                ..Default::default()
+            },
+            0,
+        )?;
+        let stats = RelayStats {
+            counters: Some(counters.clone()),
+            ..Default::default()
+        };
+        let mut jobs = tokio::task::JoinSet::new();
+        for n in 0..51 {
+            let c = counters.clone();
+            jobs.spawn(async move {
+                let user: Arc<str> = if n == 0 { "fast" } else { "default" }.into();
+                if let Some(flow) = &c.flow {
+                    for _ in 0..1024 {
+                        flow.turn(user.clone(), 1024, false).await;
+                    }
+                }
+            });
+            tokio::task::yield_now().await;
+        }
+        let mut sink = Vec::new();
+        let start = Instant::now();
+        relay_until_end(
+            &stats,
+            Duration::from_secs(90),
+            async { Ok(()) },
+            write_client_bytes(
+                &mut sink,
+                &[2; 2048],
+                0,
+                Duration::from_secs(30),
+                &stats,
+                |_| {},
+            ),
+        )
+        .await?;
+        assert!(start.elapsed() > Duration::from_secs(5));
+        assert_eq!(sink, [2; 2048]);
+        Ok(())
+    }
+
+    // INV-03. Queue time and socket time have separate, finite deadlines.
+    #[tokio::test(start_paused = true)]
+    async fn flow_fin_queue_timeout_and_stalled_socket() -> anyhow::Result<()> {
+        use crate::{
+            relay::{download, relay_until_end, RelayStats},
+            telemetry,
+        };
+        use aes::cipher::KeyIvInit;
+        use anyhow::Context;
+        let cipher = || mtevil_proto::AesCtr::new_from_slices(&[0; 32], &[0; 16]);
+        for (delay, deadline, reason) in [
+            (7, 12, "dc_reply_drain_timeout"),
+            (90, 60, "flow_queue_timeout"),
+        ] {
+            let counters = Arc::new(telemetry::Counters::with_flow(1));
+            let flow = counters.flow.as_ref().context("missing Flow")?;
+            let start = Instant::now();
+            flow.lock().next = start + Duration::from_secs(delay);
+            let stats = RelayStats {
+                counters: Some(counters.clone()),
+                media_dc: true,
+                ..Default::default()
+            };
+            let (mut writer, _reader) = tokio::io::duplex(1);
+            tokio::io::AsyncWriteExt::write_all(&mut writer, &[0]).await?;
+            let result = relay_until_end(
+                &stats,
+                Duration::from_secs(120),
+                async { Ok(()) },
+                download(
+                    &[1][..],
+                    &mut writer,
+                    cipher()?,
+                    cipher()?,
+                    false,
+                    Duration::from_secs(30),
+                    &stats,
+                ),
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(start.elapsed(), Duration::from_secs(deadline));
+            assert_eq!(stats.timeline.final_reason(), Some(reason));
+            assert_eq!(counters.media_write_failures.load(Relaxed), 0);
+            assert!(flow.lock().active.is_empty());
+        }
+        Ok(())
+    }
+
+    // INV-03/05. A failed chunk may include a partially accepted TLS header.
+    #[tokio::test(start_paused = true)]
+    async fn adaptive_bytes_match_partial_and_failed_writes() -> anyhow::Result<()> {
+        use crate::{
+            relay::{write_client_bytes, RelayStats},
+            telemetry,
+        };
+        use anyhow::Context;
+        for accepted in [0, 8] {
+            let counters = Arc::new(telemetry::Counters::with_flow(1));
+            let flow = counters.flow.as_ref().context("missing Flow")?;
+            flow.apply(
+                Policy {
+                    revision: 1,
+                    ceiling: 1,
+                    adaptive: true,
+                    ..Default::default()
+                },
+                0,
+            )?;
+            let stats = RelayStats {
+                counters: Some(counters.clone()),
+                ..Default::default()
+            };
+            let (mut writer, reader) = tokio::io::duplex(8);
+            if accepted == 0 {
+                drop(reader);
+            }
+            let result = write_client_bytes(
+                &mut writer,
+                &[2; 2048],
+                5,
+                Duration::from_millis(100),
+                &stats,
+                |_| {},
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(counters.downstream_tx_bytes.load(Relaxed), accepted);
+            assert_eq!(stats.downloaded.load(Relaxed), accepted.saturating_sub(5));
+            let q = flow.lock();
+            assert_eq!(q.bytes, accepted);
+            assert_eq!(q.writes, u64::from(accepted > 0));
+        }
         Ok(())
     }
 }
