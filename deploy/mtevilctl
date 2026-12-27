@@ -38,6 +38,7 @@ mtevilctl — управление прокси
   restore          Восстановить копию в пустой каталог
   status           Состояние и версия
   link             Ссылка для Telegram
+  domain           Публичный адрес в ссылках
   users            Список пользователей
   users add phone  Добавить пользователя и получить ссылку
 
@@ -77,7 +78,7 @@ show_help() {
   case "$topic" in
     "") overview; return ;;
     all) ;;
-    user|egress|cluster|multipath|history|diagnostics|schedule|flow|doctor|traffic|panel|backup|restore|status|update|rollback|link|sni|adtag|tuning|setup) ;;
+    user|egress|cluster|multipath|history|diagnostics|schedule|flow|doctor|traffic|panel|backup|restore|status|update|rollback|link|domain|sni|adtag|tuning|setup) ;;
     *) echo "Нет такой команды. Список команд — mtevilctl help" >&2; return 2 ;;
   esac
   awk -v topic="$topic" '
@@ -97,6 +98,10 @@ show_help() {
   mtevilctl restore proxy.gpg Восстановить доступы в пустом каталоге установки и запустить прокси
   mtevilctl status            Показать текущую версию, роль, SNI, состояние контейнера, время работы и версию для отката
   mtevilctl link              Показать текущую ссылку для подключения в Telegram (--sni <домен>, --user <имя>, --all, --webproxy)
+  mtevilctl domain            Показать адрес и порт в новых ссылках для direct и edge
+  mtevilctl domain backup.example.org  Задать запасной домен без смены порта, ключей и SNI
+    Сначала направьте DNS на этот сервер. Старые ссылки сохранят прежний адрес.
+    Для WEB используйте mtevilctl setup --webproxy и настройте HTTPS для нового домена.
   mtevilctl sni [домен]       Сменить основной домен маскировки (SNI) с сохранением работы прежних ссылок
   mtevilctl user               Можно также писать users, например mtevilctl users remove phone
   mtevilctl user list         Показать список дополнительных пользователей
@@ -159,7 +164,7 @@ original="$1"
 shift
 CMD="$(canonical "$original")"
 case "$CMD" in
-  panel|backup|restore|status|doctor|update|rollback|traffic|link|sni|user|adtag|egress|cluster|multipath|history|diagnostics|schedule|flow|tuning|setup)
+  panel|backup|restore|status|doctor|update|rollback|traffic|link|domain|sni|user|adtag|egress|cluster|multipath|history|diagnostics|schedule|flow|tuning|setup)
     for arg in "$@"; do
       if [[ "$arg" == "-h" || "$arg" == "--help" ]]; then
         show_help "$CMD"

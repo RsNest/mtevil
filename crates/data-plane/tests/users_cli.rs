@@ -8,6 +8,25 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 #[test]
+fn conflicting_link_selectors_stop_before_a_config_read() -> Result<()> {
+    let result = Command::new(env!("CARGO_BIN_EXE_mtevil"))
+        .args([
+            "link",
+            "--config",
+            "/missing",
+            "--server",
+            "example.org",
+            "--user",
+            "guest",
+            "--all",
+        ])
+        .output()?;
+    assert_eq!(result.status.code(), Some(2));
+    assert!(result.stdout.is_empty());
+    Ok(())
+}
+
+#[test]
 fn inv06_inv08_two_processes_preserve_users_permissions_and_private_keys() -> Result<()> {
     let dir = std::env::temp_dir().join(format!(
         "mtevil-users-{}-{:016x}",

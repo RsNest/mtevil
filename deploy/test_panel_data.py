@@ -1,6 +1,7 @@
 """Owner panel adapter tests. No Docker, GitHub or external hosts."""
 from contextlib import redirect_stderr, redirect_stdout
 import io
+import hashlib
 import os
 import json
 from pathlib import Path
@@ -59,6 +60,19 @@ class PanelDataTests(unittest.TestCase):
         self.logs = "\n".join(["private", json.dumps({"event": "unknown", "details": "private"}),
                                json.dumps({"event": "users_reloaded", "ts_unix_ms": self.now,
                                            "details": {"token": "private"}})])
+
+    def test_measurement_tracks_public_domain_without_reusing_previous_address(self):
+        self.run.side_effect = self.docker
+        measurement = dict(status="ok", checked_unix_ms=self.now)
+        digest = hashlib.sha256(b"entry.example.org").hexdigest()
+        (self.root / "public-https.json").write_text(json.dumps(dict(measurement, domain_sha256=digest)))
+        for domain in ("entry.example.org", "spare.example.org"):
+            (self.root / ".env").write_text(f"MTEVIL_PROJECT=entry\nMTEVIL_PUBLIC_HOST={domain}\n")
+            view = self.install.snapshot()
+            self.assertEqual(view["public_host"], domain)
+            self.assertEqual(view["sni"], "example.org")
+            self.assertEqual(view["public_check"], measurement if domain.startswith("entry.") else None)
+            self.assertNotIn(digest, json.dumps(view))
 
     def test_only_bounded_host_alerts_cross_the_api(self):
         self.stats.update(clock_jump=True, disk_low=True, certificate_expiring=True, certificate_unavailable=True,

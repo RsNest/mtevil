@@ -48,6 +48,12 @@ class CliTests(unittest.TestCase):
         self.assertIn("watch", self.cli().stdout)
         self.assertIn("panel", self.cli().stdout)
         self.assertIn("mtevilctl panel", self.cli("panel", "--help").stdout)
+        self.assertIn("domain", self.cli().stdout)
+        domain = self.cli("help", "domain").stdout
+        self.assertEqual(self.cli("domain", "--help").stdout, domain)
+        self.assertIn("mtevilctl domain backup.example.org", domain)
+        self.assertIn("setup --webproxy", domain)
+        self.assertIn("HTTPS", domain)
         self.assertIn("tuning", self.cli("help", "all").stdout)
         topic = self.cli("users", "remove", "phone", "--help").stdout
         self.assertEqual(topic, self.cli("help", "user").stdout)
@@ -63,6 +69,7 @@ class CliTests(unittest.TestCase):
             "routes strategy smart", "routes pause 2", "egress add 192.0.2.1:443", "egress hedge 250",
             "sni example.com", "adtag show", "multipath on", "schedule 04:30",
             "users remove phone", "flow auto", "sni", "traf", "reconfigure",
+            "domain", "domain new-node.example.org",
             "egress strategy ordered", "egress strategy round-robin", "link --all",
             "link --user phone", "link --sni example.com", "link --webproxy",
             "setup --self-steal", "setup --webproxy --managed-caddy", "setup --webproxy --cdn",
@@ -95,7 +102,7 @@ class CliTests(unittest.TestCase):
 
         handlers = (
             "run_archive_command", "run_panel_command", "run_comparison", "run_doctor_command", "run_status_command", "run_update_command",
-            "perform_rollback", "run_link_command", "run_sni_command", "run_user_command",
+            "perform_rollback", "run_link_command", "run_domain_command", "run_sni_command", "run_user_command",
             "run_adtag_command", "run_egress_command", "run_cluster_command", "run_transport_command",
             "run_tuning_command", "run_traffic_command", "run_schedule", "run_live", "print_wizard_banner",
         )
@@ -125,6 +132,7 @@ class CliTests(unittest.TestCase):
             ("users rotate phone tablet", "run_user_command"),
             ("routes del 1 2", "run_egress_command"),
             ("sni example.com extra", "run_sni_command"),
+            ("domain example.org extra", "run_domain_command"),
             ("adtag clear extra", "run_adtag_command"),
             ("tuning extra", "run_tuning_command"),
         ):

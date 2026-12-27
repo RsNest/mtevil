@@ -234,7 +234,7 @@ enum Action {
         port: u16,
         #[arg(long)]
         dd: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "all")]
         user: Option<String>,
         #[arg(long)]
         all: bool,

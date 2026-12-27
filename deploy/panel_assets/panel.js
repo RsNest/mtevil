@@ -430,11 +430,16 @@
       const choose=()=>{
         value.value=list[picker.value].url;
         copy.textContent="Скопировать ссылку";
+        code.hidden=false;
+        $("error").textContent="";
         try{window.mtevilQR(code,value.value);}
         catch{code.hidden=true;$("error").textContent="Не удалось создать QR-код. Используйте ссылку.";}
       };
       picker.onchange=choose;
+      const web=list.some(item=>item.url.startsWith("tg://webproxy?"));
+      const fallback=list.some(item=>item.url.startsWith("https://t.me/proxy?"));
       open("Ссылка · "+u.name,hint("Ссылка и QR-код дают доступ к прокси. Передавайте их только владельцу."),
+        ...(web?[hint("Сначала откройте WEB в актуальном Telegram."+(fallback?" Если подключиться не удалось, выберите FakeTLS.":""))]:[]),
         ...(list.length>1?[field("Способ подключения",picker)]:[]),code,value,copy);
       choose();
     });
@@ -506,10 +511,23 @@
     for(let i=0;i<3;i++) if(a[i]!==b[i])return a[i]>b[i]?state.available_version:"Нет новой версии";
     return "Установлена последняя";
   }
+  function externalCheck(check){
+    if(!check)return [spread("HTTPS из другой сети","Нет замера")];
+    const labels={ok:"Сайт ответил",redirect:"Перенаправление",http_error:"Ошибка HTTP",
+      dns_error:"Проверьте DNS",tls_error:"Проверьте сертификат",
+      network_error:"Нет соединения",timeout:"Истекло время ожидания"};
+    const stale=Date.now()-check.checked_unix_ms>3600000;
+    return [spread("HTTPS из другой сети",stale?"Замер устарел":labels[check.status],
+      stale?"":check.status==="ok"?"good":"warn"),
+      hint(new Date(check.checked_unix_ms).toLocaleString("ru-RU")+" · "+
+        (stale?labels[check.status]+". ":"")+"Проверяли только сайт. Подключение Telegram проверьте в приложении.")];
+  }
   function system(){
     const {me}=state;
     open("Система и события",spread("Версия",state.version),spread("Обновление",updateText()),
-      spread("Домен подключения",state.sni),
+      spread("Адрес в ссылке",state.public_host),
+      spread("Имя сайта HTTPS",state.sni),
+      ...externalCheck(state.public_check),
       spread("Промежуточный сервер ME",me?.degraded?"Проблема со связью":me?.enabled?"Включён":me?"Выключен":"—"),
       spread("Запущен",state.started_unix_ms?new Date(state.started_unix_ms).toLocaleString("ru-RU"):"—"),
       spread("Неудачные передачи",num(state.failed_sessions)),
