@@ -709,3 +709,75 @@ async fn maintenance_preserves_live_relay_and_rejects_next_before_dc_dial() -> R
     std::fs::remove_dir(dir)?;
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn inv08_panel_private_files_survive_stale_temporary_file() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = stats_test_dir("private");
+    std::fs::create_dir_all(&dir)?;
+    for file in ["users.json", "runtime-stats.json"] {
+        let path = dir.join(file);
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        std::fs::write(&tmp, "orphan")?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
+        if file == "users.json" {
+            write_users_map_atomic(&path, &std::collections::BTreeMap::new())?;
+        } else {
+            write_runtime_stats_atomic(&path, &telemetry::Counters::default(), "direct", None)?;
+        }
+        let mode = path.metadata()?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{file}");
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn inv06_panel_reload_errors_clear_independently_without_disclosing_input() -> Result<()> {
+    let dir = stats_test_dir("reload");
+    std::fs::create_dir_all(&dir)?;
+    let users = dir.join("users.json");
+    let policy = dir.join("traffic-policy.json");
+    let cfg: Config = serde_json::from_value(json!({
+        "role":"direct", "listen":"127.0.0.1:0", "users_file":users, "sni":"example.com",
+        "cover":"127.0.0.1:1", "dc":["2=127.0.0.1:1"]
+    }))?;
+    let mut st = state("127.0.0.1:1".parse()?, "127.0.0.1:1".parse()?);
+    Arc::get_mut(&mut st).context("unique state")?.counters =
+        Arc::new(telemetry::Counters::with_flow(17));
+    let bad = "synthetic-private-value-192.0.2.45";
+    std::fs::write(&users, bad)?;
+    std::fs::write(&policy, bad)?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let task = spawn_users_reloader(st.clone(), cfg, Duration::from_millis(20), rx);
+    for (access, traffic) in [(true, true), (false, true), (false, false)] {
+        if !access {
+            std::fs::write(&users, "{}")?;
+        }
+        if !traffic {
+            std::fs::write(&policy, r#"{"revision":7,"ceiling":19}"#)?;
+        }
+        timeout(Duration::from_secs(2), async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let snap = st.counters.snapshot_json("direct");
+                assert!(!snap.to_string().contains(bad));
+                if snap["access_reload_failed"] == access && snap["policy_reload_failed"] == traffic
+                {
+                    break;
+                }
+            }
+        })
+        .await?;
+        assert_eq!(st.current_secrets().len(), usize::from(access));
+        assert_eq!(
+            st.counters.flow.as_ref().context("flow")?.mbps(),
+            if traffic { 17 } else { 19 }
+        );
+    }
+    let _ = tx.send(());
+    task.await?;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

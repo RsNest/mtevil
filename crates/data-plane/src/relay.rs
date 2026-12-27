@@ -405,14 +405,25 @@ pub(crate) async fn relay_until_end_with_drain(
                 // partial records are progress without changing the external
                 // downloaded/client_writes counters.
                 let mut previous = stats.reply_progress();
+                let mut paced = stats.flow_delay();
+                let mut window = CLIENT_EOF_REPLY_TIMEOUT;
                 loop {
-                    match timeout(CLIENT_EOF_REPLY_TIMEOUT, &mut download).await {
+                    match timeout(window, &mut download).await {
                         Ok(result) => break result,
                         Err(error) => {
                             let current = stats.reply_progress();
-                            if current == previous {
+                            let delay = stats.flow_delay();
+                            // INV-03/04. Reimburse only the local queue time
+                            // since the last check. Each turn still has its own
+                            // deadline, and idle and server drain stay armed.
+                            window = if current != previous {
+                                CLIENT_EOF_REPLY_TIMEOUT
+                            } else if delay > paced {
+                                (delay - paced).min(CLIENT_EOF_REPLY_TIMEOUT)
+                            } else {
                                 break stats.failed("dc_reply_drain_timeout", error.into());
-                            }
+                            };
+                            paced = delay;
                             previous = current;
                         }
                     }
@@ -439,6 +450,9 @@ pub(crate) async fn relay_until_end_with_drain(
 /// successful write does not prove the peer received the data.
 pub(crate) struct RelayStats {
     pub(crate) flow_user: Arc<str>,
+    pub(crate) flow_epoch: Instant,
+    pub(crate) flow_wait_started_ns: std::sync::atomic::AtomicU64,
+    pub(crate) flow_wait_ns: std::sync::atomic::AtomicU64,
     pub(crate) uploaded: std::sync::atomic::AtomicU64,
     pub(crate) downloaded: std::sync::atomic::AtomicU64,
     pub(crate) first_eof: std::sync::atomic::AtomicU64,
@@ -473,6 +487,9 @@ impl Default for RelayStats {
         use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64};
         Self {
             flow_user: Arc::from("default"),
+            flow_epoch: Instant::now(),
+            flow_wait_started_ns: AtomicU64::new(u64::MAX),
+            flow_wait_ns: AtomicU64::new(0),
             uploaded: AtomicU64::new(0),
             downloaded: AtomicU64::new(0),
             first_eof: AtomicU64::new(0),
@@ -516,7 +533,35 @@ pub(crate) fn io_kind(error: &anyhow::Error) -> &'static str {
     }
 }
 
+// A session has a single downstream writer. Its FIN monitor polls the same
+// future, so it can sample both completed and pending turns without a lock.
+struct WaitingForFlow<'a>(&'a RelayStats);
+
+impl Drop for WaitingForFlow<'_> {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let start = self.0.flow_wait_started_ns.swap(u64::MAX, Relaxed);
+        self.0
+            .flow_wait_ns
+            .fetch_add(self.0.flow_now_ns().saturating_sub(start), Relaxed);
+    }
+}
+
 impl RelayStats {
+    fn flow_now_ns(&self) -> u64 {
+        self.flow_epoch.elapsed().as_nanos() as u64
+    }
+
+    fn flow_delay(&self) -> Duration {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut ns = self.flow_wait_ns.load(Relaxed);
+        let started = self.flow_wait_started_ns.load(Relaxed);
+        if started != u64::MAX {
+            ns += self.flow_now_ns().saturating_sub(started);
+        }
+        Duration::from_nanos(ns)
+    }
+
     /// Record client-bound write progress for the FIN reply drain timer.
     pub(crate) fn note_client_write(&self, bytes: usize) {
         self.client_write_progress
@@ -1006,16 +1051,35 @@ where
     let mut pending = bytes;
     while !pending.is_empty() {
         let (chunk, rest) = pending.split_at(pending.len().min(flow.quantum()));
-        timeout(
-            write_timeout.max(Duration::from_secs(60)),
-            flow.turn(stats.flow_user.clone(), chunk.len(), bytes.len() <= 1024),
-        )
-        .await?;
+        {
+            stats
+                .flow_wait_started_ns
+                .store(stats.flow_now_ns(), Relaxed);
+            let _waiting = WaitingForFlow(stats);
+            timeout(
+                write_timeout.max(Duration::from_secs(60)),
+                flow.turn(stats.flow_user.clone(), chunk.len(), bytes.len() <= 1024),
+            )
+            .await
+            .context(FlowQueueTimeout)?;
+        }
         let started = Instant::now();
-        let result =
-            write_all_counted(w, chunk, header.min(chunk.len()), budget, &mut account).await;
+        let mut accepted = 0;
+        let result = write_all_counted(
+            w,
+            chunk,
+            header.min(chunk.len()),
+            budget,
+            |wire, payload| {
+                accepted += wire;
+                account(wire, payload);
+            },
+        )
+        .await;
         let elapsed = started.elapsed();
-        flow.written(chunk.len(), elapsed);
+        if accepted != 0 {
+            flow.written(accepted, elapsed);
+        }
         result?;
         budget = budget.saturating_sub(elapsed);
         if budget.is_zero() && !rest.is_empty() {
@@ -1025,6 +1089,15 @@ where
         pending = rest;
     }
     Ok(())
+}
+
+#[derive(Debug)]
+struct FlowQueueTimeout;
+
+impl std::fmt::Display for FlowQueueTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Flow queue timeout")
+    }
 }
 
 /// Observe only transfers routed to a media DC. Do not retain client identifiers
@@ -1191,7 +1264,7 @@ pub(crate) async fn download<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             &frame_buf[5..5 + n]
         };
         let header_len = bytes.len() - n;
-        let started = media.as_ref().map(|_| Instant::now());
+        let started = media.as_ref().map(|_| (Instant::now(), stats.flow_delay()));
         let write =
             write_client_bytes(&mut w, bytes, header_len, write_timeout, stats, |payload| {
                 if let Some(progress) = &mut media {
@@ -1199,8 +1272,15 @@ pub(crate) async fn download<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 }
             })
             .await;
-        if let (Some(progress), Some(start)) = (&mut media, started) {
-            progress.finished(start, n, write.is_ok());
+        let write = match write {
+            Err(error) if error.is::<FlowQueueTimeout>() => {
+                return stats.failed("flow_queue_timeout", error);
+            }
+            other => other,
+        };
+        if let (Some(progress), Some((start, paced))) = (&mut media, started) {
+            let queued = stats.flow_delay().saturating_sub(paced);
+            progress.finished(start + queued, n, write.is_ok());
         }
         match write {
             Ok(()) => {}

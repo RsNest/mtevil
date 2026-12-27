@@ -1026,6 +1026,17 @@ impl WsWarmPool {
         let mut found = None;
         while let Some((conn, created_at)) = q.pop_front() {
             if now.saturating_duration_since(created_at) < WARM_CONN_MAX_IDLE {
+                // Check only already observable EOF/errors, without consuming
+                // bytes or waiting. An in-flight close is handled by fresh dial.
+                let mut byte = [0u8; 1];
+                let mut buf = ReadBuf::new(&mut byte);
+                let mut cx = TaskContext::from_waker(std::task::Waker::noop());
+                if matches!(
+                    conn.inner_ref().tcp_ref().poll_peek(&mut cx, &mut buf),
+                    Poll::Ready(Ok(0) | Err(_))
+                ) {
+                    continue;
+                }
                 found = Some(conn);
                 break;
             }
@@ -1159,6 +1170,27 @@ impl WsWarmPool {
 mod ws_tests {
     use super::*;
     use aes::cipher::KeyIvInit;
+
+    #[tokio::test]
+    async fn inv10_panel_skip_closed_warm_connection_even_before_idle_ttl() -> Result<()> {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = l.local_addr()?;
+        let pool = WsWarmPool::new(&[format!("ws://{addr}/ws/pool-test").parse()?], 1, None)?;
+        let client = TcpStream::connect(addr).await?;
+        let (server, _) = l.accept().await?;
+        drop(server);
+        let mut buf = [0; 1];
+        assert_eq!(
+            timeout(Duration::from_secs(2), client.peek(&mut buf)).await??,
+            0
+        );
+        assert!(pool.push_warm_for_test(
+            0,
+            WsStream::new(MaybeTlsStream::Plain(client), true, Vec::new())
+        ));
+        assert!(pool.pop_warm(0).is_none());
+        Ok(())
+    }
 
     #[test]
     fn endpoint_parsing_redaction_and_rfc6455_accept_vector() -> Result<()> {

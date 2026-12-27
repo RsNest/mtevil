@@ -1240,7 +1240,7 @@ async fn connect_egress_with_mode(
                 continue;
             };
             attempted_any = true;
-            let per_try = EgressHealth::adaptive_per_try(&state.egress_health, idx, max_per_try);
+            let (claim, per_try) = claim.prepare_dial(&state.egress_probe_notify, max_per_try);
             let hedge_delay = (state.egress_hedge_ms > 0)
                 .then(|| Duration::from_millis(state.egress_hedge_ms))
                 .filter(|d| *d < per_try);
@@ -1312,8 +1312,8 @@ async fn connect_egress_with_mode(
                 };
                 hedged_this_conn = true;
                 state.counters.hedge_started.fetch_add(1, Relaxed);
-                let per_try2 =
-                    EgressHealth::adaptive_per_try(&state.egress_health, idx2, max_per_try);
+                let (claim2, per_try2) =
+                    claim2.prepare_dial(&state.egress_probe_notify, max_per_try);
                 let fut2 = dial_egress_candidate(state, idx2, dc_id, dc_abs, mode, per_try2);
                 tokio::pin!(fut2);
                 enum HedgeRace {
@@ -1426,13 +1426,6 @@ async fn connect_egress_with_mode(
                     anyhow::anyhow!("all egress upstreams are in MTV4 unsupported cooldown")
                 }));
             }
-            struct NotifyOnDrop<'a>(&'a tokio::sync::Notify);
-            impl Drop for NotifyOnDrop<'_> {
-                fn drop(&mut self) {
-                    self.0.notify_waiters();
-                }
-            }
-
             let notified = state.egress_probe_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -1442,9 +1435,8 @@ async fn connect_egress_with_mode(
                     !state.paused(idx)
                 })
             {
-                let _notify_guard = NotifyOnDrop(&state.egress_probe_notify);
-                let forced_per_try =
-                    EgressHealth::adaptive_per_try(&state.egress_health, idx, max_per_try);
+                let (claim, forced_per_try) =
+                    claim.prepare_dial(&state.egress_probe_notify, max_per_try);
                 match dial_egress_candidate(state, idx, dc_id, dc_abs, mode, forced_per_try).await {
                     Ok(upstream) => {
                         finalize_egress_success(
@@ -1462,8 +1454,7 @@ async fn connect_egress_with_mode(
                     }
                 }
             } else {
-                // Another connection is already running a forced probe; wait in single-flight
-                // until a node recovers or all active forced probes finish (bounded by handshake budget).
+                // A forced or half-open probe is already in flight.
                 notified.await;
                 // A successful probe can wake hundreds of sessions at once.
                 // Bound the recovery burst inside the original handshake deadline.
@@ -1487,8 +1478,8 @@ async fn connect_egress_with_mode(
                         ) else {
                             continue;
                         };
-                        let sf_per_try =
-                            EgressHealth::adaptive_per_try(&state.egress_health, idx, max_per_try);
+                        let (claim, sf_per_try) =
+                            claim.prepare_dial(&state.egress_probe_notify, max_per_try);
                         match dial_egress_candidate(state, idx, dc_id, dc_abs, mode, sf_per_try)
                             .await
                         {
