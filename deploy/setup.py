@@ -6793,7 +6793,8 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Trusted source CIDR(s) allowed to send PROXY protocol v2 headers (comma-separated or repeatable)",
     )
-    args = parser.parse_args(argv)
+    # mtevilctl inserts --dir between the command and its positional operands.
+    args = parser.parse_intermixed_args(argv)
     if args.drain is not None and args.command != "update":
         parser.error("--drain используется только с update")
     if args.compare:
