@@ -256,7 +256,8 @@ def _snapshot(role, cfg, running, stats, policy):
                     "completed_sessions", "failed_sessions", "downstream_rx_bytes", "downstream_tx_bytes",
                     "flow_mbps", "flow_waits", "flow_queued_users", "egress_failover_total")
     for field in ("flow_auto", "policy_reload_failed", "access_reload_failed",
-                  "history_load_failed", "history_save_failed"):
+                  "history_load_failed", "history_save_failed", "clock_jump", "disk_low",
+                  "certificate_expiring", "certificate_unavailable"):
         value[field] = _bool(stats.get(field))
     stamp = value["ts_unix_ms"]
     stale = not stamp or abs(int(time.time() * 1000) - stamp) > setup.RUNTIME_STATS_STALE_AFTER_MS
@@ -393,7 +394,8 @@ def _doctor(report):
         add("Локальный HTTPS", https, "Сервер ответил" if https else "Проверьте сертификат и домен SNI.")
     days = report.get("certificate_days")
     if type(days) is int and -100000 <= days <= 100000:
-        add("Сертификат HTTPS", days > 0, f"Дней до истечения срока — {days}" if days > 0 else "Обновите сертификат.")
+        add("Сертификат HTTPS", days >= 14, f"Осталось дней — {days}. Обновите сертификат." if days < 14
+            else f"Дней до истечения срока — {days}")
     dcs = report.get("dcs")
     if isinstance(dcs, dict):
         for dc in ("1", "2", "3", "4", "5"):

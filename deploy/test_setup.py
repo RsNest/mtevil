@@ -1031,7 +1031,10 @@ class SetupValidationTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            current_img = {"version": "v0.1.0-alpha.5", "id": "sha256:aaaa5555", "fail_healthy": False, "fail_e2e": False}
+            id5 = "sha256:" + "aaaa5555" * 8
+            id6 = "sha256:" + "bbbb6666" * 8
+            id7 = "sha256:" + "cccc7777" * 8
+            current_img = {"version": "v0.1.0-alpha.5", "id": id5, "fail_healthy": False, "fail_e2e": False}
             pulled_images: list[str] = []
             tagged_images: list[tuple[str, str]] = []
             recreated_count = {"n": 0}
@@ -1059,24 +1062,24 @@ class SetupValidationTests(unittest.TestCase):
                     target = argv[3]
                     if target in (current_img["id"], "ghcr.io/rsnest/mtevil:v0.1.0-alpha.5", "mtevil:rollback-mtevil-direct"):
                         ver = "v0.1.0-alpha.5" if "5555" in target or "alpha.5" in target or "rollback" in target else current_img["version"]
-                        img_id = "sha256:aaaa5555" if ver == "v0.1.0-alpha.5" else "sha256:bbbb6666"
+                        img_id = id5 if ver == "v0.1.0-alpha.5" else id6
                         info = [{
                             "Id": img_id,
                             "RepoDigests": [f"ghcr.io/rsnest/mtevil@{img_id}"],
                             "Config": {"Labels": {"org.opencontainers.image.version": ver}},
                         }]
                         return subprocess.CompletedProcess(argv, 0, setup.json.dumps(info), "")
-                    if "alpha.6" in target or target == "sha256:bbbb6666":
+                    if "alpha.6" in target or target == id6:
                         info = [{
-                            "Id": "sha256:bbbb6666",
-                            "RepoDigests": ["ghcr.io/rsnest/mtevil@sha256:bbbb6666"],
+                            "Id": id6,
+                            "RepoDigests": [f"ghcr.io/rsnest/mtevil@{id6}"],
                             "Config": {"Labels": {"org.opencontainers.image.version": "v0.1.0-alpha.6"}},
                         }]
                         return subprocess.CompletedProcess(argv, 0, setup.json.dumps(info), "")
                     if "alpha.7" in target:
                         info = [{
-                            "Id": "sha256:cccc7777",
-                            "RepoDigests": ["ghcr.io/rsnest/mtevil@sha256:cccc7777"],
+                            "Id": id7,
+                            "RepoDigests": [f"ghcr.io/rsnest/mtevil@{id7}"],
                             "Config": {"Labels": {"org.opencontainers.image.version": "v0.1.0-alpha.7"}},
                         }]
                         return subprocess.CompletedProcess(argv, 0, setup.json.dumps(info), "")
@@ -1094,14 +1097,14 @@ class SetupValidationTests(unittest.TestCase):
                     env_txt = (d / ".env").read_text(encoding="utf-8")
                     if "alpha.6" in env_txt:
                         current_img["version"] = "v0.1.0-alpha.6"
-                        current_img["id"] = "sha256:bbbb6666"
+                        current_img["id"] = id6
                     elif "alpha.7" in env_txt:
                         current_img["version"] = "v0.1.0-alpha.7"
-                        current_img["id"] = "sha256:cccc7777"
+                        current_img["id"] = id7
                         current_img["fail_healthy"] = True
                     elif "rollback" in env_txt or "alpha.5" in env_txt:
                         current_img["version"] = "v0.1.0-alpha.5"
-                        current_img["id"] = "sha256:aaaa5555"
+                        current_img["id"] = id5
                         current_img["fail_healthy"] = False
                         current_img["fail_e2e"] = False
                     return subprocess.CompletedProcess(argv, 0, "", "")
@@ -1216,7 +1219,7 @@ class SetupValidationTests(unittest.TestCase):
                 self.assertEqual(current_img["version"], "v0.1.0-alpha.5")
 
                 # 6. Failed update (alpha.7 fails wait_healthy) automatically rolls back to alpha.5!
-                def fail_wait_healthy(_base, timeout_s=45):
+                def fail_wait_healthy(_base, timeout_s=45, *, expected_image=None):
                     if current_img["fail_healthy"]:
                         raise TimeoutError("not healthy")
 
@@ -1283,12 +1286,12 @@ class SetupValidationTests(unittest.TestCase):
                 if "ps -q" in cmd:
                     return subprocess.CompletedProcess(argv, 0, "cid123\n", "")
                 if argv[:2] == ["docker", "inspect"] and argv[2] == "cid123":
-                    info = [{"Image": "sha256:9999", "State": {"Running": True, "Health": {"Status": "healthy"}}}]
+                    info = [{"Image": "sha256:" + "9" * 64, "State": {"Running": True, "Health": {"Status": "healthy"}}}]
                     return subprocess.CompletedProcess(argv, 0, setup.json.dumps(info), "")
                 if argv[:3] == ["docker", "image", "inspect"]:
                     info = [{
-                        "Id": "sha256:9999",
-                        "RepoDigests": ["ghcr.io/rsnest/mtevil@sha256:9999"],
+                        "Id": "sha256:" + "9" * 64,
+                        "RepoDigests": ["ghcr.io/rsnest/mtevil@sha256:" + "9" * 64],
                         "Config": {"Labels": {"org.opencontainers.image.version": "v0.1.0-alpha.9"}},
                     }]
                     return subprocess.CompletedProcess(argv, 0, setup.json.dumps(info), "")
@@ -1510,6 +1513,33 @@ class SetupValidationTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_certificate_probe_knows_when_webproxy_terminates_https_elsewhere(self):
+        root = Path(__file__).parent
+        ordinary = setup.render_compose(root, root, "direct")
+        web = setup.render_compose(root, root, "edge", tproxy_sidecar={"include_build": False})
+        self.assertNotIn("MTEVIL_PUBLIC_HTTPS_CHECK", ordinary)
+        self.assertIn('MTEVIL_PUBLIC_HTTPS_CHECK: "1"', web.split("  tproxy:")[0])
+
+    def test_simple_domain_instead_of_detected_ip(self):
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch("builtins.input", side_effect=["", "proxy.example.org", ""]),
+            mock.patch.object(setup, "check_prerequisites"),
+            mock.patch.object(setup, "detect_local_global_ipv4", return_value="203.0.113.10"),
+            mock.patch.object(setup, "resolve_domain_records",
+                              return_value={"cnames": [], "a": ["203.0.113.10"], "aaaa": []}),
+            mock.patch.object(setup, "is_port_available", return_value=True),
+            mock.patch.object(setup, "deployment_owns_port", return_value=False),
+            mock.patch.object(setup, "ensure_generated_secret", return_value=True),
+            mock.patch.object(setup, "volume_file_exists", return_value=True),
+            mock.patch.object(setup, "check_cover_from_container", return_value=(True, "")),
+            mock.patch.object(setup, "wait_healthy", return_value=None),
+            mock.patch.object(setup, "run", return_value=subprocess.CompletedProcess([], 0, "", "")),
+            mock.patch.object(setup, "check_public_port_reachable", return_value=("skipped", "")),
+        ):
+            setup.main(["--dir", td, "--image", "mtevil:v0.1.0", "--no-build"])
+            self.assertIn("MTEVIL_PUBLIC_HOST=proxy.example.org", (Path(td) / ".env").read_text())
 
     def test_simple_fresh_install_two_prompts_and_output_contract(self):
         with tempfile.TemporaryDirectory() as td:

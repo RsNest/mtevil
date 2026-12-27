@@ -41,12 +41,15 @@ mod egress_health;
 mod egress_server;
 mod flow;
 mod history;
+mod host_health;
 mod me;
 mod multipath;
 mod private_file;
 mod relay;
 mod serve;
 mod smart;
+#[cfg(unix)]
+mod watchdog;
 mod ws_egress;
 
 use access::{access_lock, AccessCandidate, AccessSnapshot};
@@ -71,6 +74,10 @@ const BUILD_VERSION: &str = match option_env!("MTEVIL_BUILD_VERSION") {
 #[derive(Parser)]
 #[command(name = "mtevil", version = BUILD_VERSION, about = "Experimental MTProto Direct proxy")]
 struct Args {
+    // Docker entrypoint only. One-shot commands must run in this process.
+    #[cfg(unix)]
+    #[arg(long, hide = true)]
+    supervise: bool,
     #[command(subcommand)]
     command: Option<Action>,
     #[arg(long, conflicts_with_all=["listen","secret_file","users_file","replay_file","sni","cover","dc","egress_upstreams","egress_strategy","egress_token_file","egress_ws_path","egress_ws_pool_size","egress_tls_ca_file","role","enable_dd","proxy_protocol","proxy_protocol_allow_from","max_connections","client_hello_timeout_secs","handshake_timeout_secs","idle_timeout_secs","drain_timeout_secs","fake_tls_cert_bytes","fake_tls_cert_jitter","flight_shaping","client_mss","client_mss_bulk","egress_cooldown_base_ms","egress_cooldown_max_ms","egress_probe_interval_secs","egress_probe_degraded_interval_secs","egress_hedge_ms","egress_accept_legacy","egress_use_mtv3","egress_allow_from","egress_max_failed_per_ip","dc_media_override","dc_probe_interval_secs","cover_dns_ttl_secs","diagnostics","metrics_listen"])]
@@ -666,19 +673,33 @@ fn rotate_user(users_file: &std::path::Path, name: &str) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    let args = Args::parse();
+    #[cfg(unix)]
+    if args.supervise && args.command.is_none() && !args.check_config {
+        return watchdog::supervise();
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("initializing Tokio runtime")?;
-    let result = runtime.block_on(async_main());
+    let result = runtime.block_on(async_main(args));
     // Bound process shutdown even if a runtime-stats spawn_blocking write is
     // still stuck on a slow disk: dropping this JoinHandle does not stop it.
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
     result
 }
 
-async fn async_main() -> Result<()> {
-    let mut args = Args::parse();
+#[cfg(unix)]
+use watchdog::shutdown_signal;
+
+#[cfg(not(unix))]
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    Ok(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+}
+
+async fn async_main(mut args: Args) -> Result<()> {
     if let Some(action) = args.command.take() {
         match action {
             Action::Secret { output } => {
@@ -1011,6 +1032,11 @@ async fn async_main() -> Result<()> {
             None
         };
         let (stats_stop_tx, stats_stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let host_task = host_health::start_egress(
+            counters.clone(),
+            config.alert_webhook_url.clone(),
+            &stats_path,
+        );
         let stats_task = spawn_stats_writer(
             counters.clone(),
             "egress",
@@ -1057,9 +1083,6 @@ async fn async_main() -> Result<()> {
                 Duration::from_secs(config.dc_probe_interval_secs),
             ))
         });
-        #[cfg(unix)]
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let res = serve_egress_with_security(
             listener,
             dcs_arc,
@@ -1070,15 +1093,7 @@ async fn async_main() -> Result<()> {
             Duration::from_secs(config.drain_timeout_secs),
             counters,
             security,
-            async {
-                #[cfg(unix)]
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {},
-                    _ = terminate.recv() => {},
-                }
-                #[cfg(not(unix))]
-                let _ = tokio::signal::ctrl_c().await;
-            },
+            shutdown_signal()?,
         )
         .await;
         if let Some(task) = dc_monitor {
@@ -1088,6 +1103,7 @@ async fn async_main() -> Result<()> {
         if let Some(me_rt) = &egress_me_rt {
             me_rt.shutdown();
         }
+        host_task.abort();
         let _ = metrics_stop_tx.send(());
         if let Some(task) = metrics_task {
             let _ = task.await;
@@ -1237,6 +1253,7 @@ async fn async_main() -> Result<()> {
     } else {
         "edge"
     };
+    let health_task = host_health::start(state.clone(), &stats_path);
     let (stats_stop_tx, stats_stop_rx) = tokio::sync::oneshot::channel::<()>();
     let stats_task = spawn_stats_writer(
         background::StatsSource::client(&state, config.secret_file.is_some()),
@@ -1379,18 +1396,8 @@ async fn async_main() -> Result<()> {
     let (users_stop_tx, users_stop_rx) = tokio::sync::oneshot::channel::<()>();
     let users_task = reload_config
         .map(|cfg| spawn_users_reloader(state.clone(), cfg, Duration::from_secs(1), users_stop_rx));
-    #[cfg(unix)]
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let res = serve(listener, state.clone(), effective_max, async {
-        #[cfg(unix)]
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {},
-            _ = terminate.recv() => {},
-        }
-        #[cfg(not(unix))]
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await;
+    let res = serve(listener, state.clone(), effective_max, shutdown_signal()?).await;
+    health_task.abort();
     let _ = stats_stop_tx.send(());
     let _ = stats_task.await;
     if let Some(me_rt) = &state.me {

@@ -208,9 +208,17 @@ pub(crate) fn emit_edge_route_alert(state: &State, ev: EdgeAlertEvent) {
         }
     }
 
-    if let Some(url) = state.alert_webhook_url.clone() {
+    dispatch_alert(&state.counters, state.alert_webhook_url.as_deref(), payload);
+}
+
+pub(crate) fn dispatch_alert(
+    counters: &telemetry::Counters,
+    url: Option<&str>,
+    payload: serde_json::Value,
+) {
+    if let Some(url) = url {
         let body = payload.to_string();
-        let _ = global_alert_webhook_dispatcher().try_enqueue(url, body, &state.counters);
+        let _ = global_alert_webhook_dispatcher().try_enqueue(url.to_owned(), body, counters);
     }
 }
 

@@ -60,6 +60,14 @@ class PanelDataTests(unittest.TestCase):
                                json.dumps({"event": "users_reloaded", "ts_unix_ms": self.now,
                                            "details": {"token": "private"}})])
 
+    def test_only_bounded_host_alerts_cross_the_api(self):
+        self.stats.update(clock_jump=True, disk_low=True, certificate_expiring=True, certificate_unavailable=True,
+                          certificate_details="private")
+        view = panel._snapshot("edge", self.cfg, True, self.stats, self.policy)
+        for key in ("clock_jump", "disk_low", "certificate_expiring", "certificate_unavailable"):
+            self.assertIs(view[key], True)
+        self.assertNotIn("private", json.dumps(view))
+
     def enter_patch(self, obj, method):
         # Keep tests compatible with Python 3.10.
         mocked = patch.object(obj, method)

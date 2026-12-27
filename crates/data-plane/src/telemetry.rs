@@ -79,6 +79,7 @@ pub struct ClientHelloIncompleteSample {
 
 #[derive(Default)]
 pub struct Counters {
+    pub(crate) host: crate::host_health::Health,
     pub(crate) routes: crate::smart::Shared,
     pub(crate) admission: crate::admission::Admission,
     pub(crate) flow: Option<crate::flow::Flow>,
@@ -306,6 +307,7 @@ impl Counters {
                 .unwrap_or(Value::Null),
             "me": me_json,
         });
+        self.host.include(&mut snapshot);
         snapshot["access_reload_failed"] =
             Value::from(self.access_reload_failed.load(Ordering::Relaxed));
         snapshot["policy_reload_failed"] =

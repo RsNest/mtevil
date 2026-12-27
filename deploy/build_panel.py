@@ -7,6 +7,7 @@ import zipfile
 
 
 FILES = (
+    "backup.py",
     "panel.py",
     "panel_data.py",
     "panel_assets/index.html",

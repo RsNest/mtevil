@@ -1,5 +1,18 @@
 use super::*;
 
+#[test]
+fn owner_alerts_distinguish_missing_measurements_from_healthy() {
+    let snapshot = telemetry::Counters::default().snapshot_json("direct");
+    for key in [
+        "disk_low",
+        "certificate_expiring",
+        "certificate_unavailable",
+        "clock_jump",
+    ] {
+        assert!(snapshot.get(key).is_some_and(serde_json::Value::is_null));
+    }
+}
+
 #[tokio::test]
 async fn probe_telegram_e2e_verifies_handshake_and_res_pq_reply() -> Result<()> {
     let cover = cover_mock().await?;

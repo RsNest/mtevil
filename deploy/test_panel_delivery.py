@@ -16,6 +16,8 @@ import setup
 
 DEPLOY = Path(__file__).resolve().parent
 TOOLS = ("setup.py", "mtevilctl", "panel.pyz")
+OLD_IMAGE = "sha256:" + "a" * 64
+NEW_IMAGE = "sha256:" + "b" * 64
 ASSETS = ("index.html", "panel.js", "panel.css", "qr.js", "font.woff2", "LICENSE.txt")
 
 
@@ -46,6 +48,11 @@ def main(deploy_dir):
     return 0
 """)
         (self.source / "panel_data.py").write_text("VERSION = 'source'")
+        (self.source / "backup.py").write_text("""
+def run(root, action, archive):
+    print(action, root, archive)
+    return 0
+""")
         (tmp / "docker").write_text("#!/bin/sh\nexit 0\n")
         (tmp / "docker").chmod(0o755)
         self.env["PATH"] = str(tmp) + os.pathsep + os.environ["PATH"]
@@ -80,6 +87,33 @@ def main(deploy_dir):
         return subprocess.run(["bash", DEPLOY / "install.sh", "--help"], cwd=self.root,
                               env=dict(self.env, MTEVIL_VERSION=version),
                               text=True, capture_output=True, timeout=10)
+
+    def test_archive_commands_use_verified_tools_even_before_first_install(self):
+        release = self.build()
+        self.install_tools(release)
+        destination = self.root.parent / "new project"
+        (self.root / "backup.py").write_text("raise AssertionError('unsafe import')")
+        for action in ("restore", "backup"):
+            result = subprocess.run(
+                ["bash", self.root / "mtevilctl", action, "private file.gpg"],
+                env=dict(self.env, MTEVIL_DIR=str(destination)), text=True,
+                capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"{action} {destination} private file.gpg", result.stdout)
+        self.assertFalse(destination.exists())
+        destination.mkdir()
+        (destination / "setup.py").write_text("raise AssertionError('untrusted destination')")
+        result = subprocess.run(
+            ["bash", self.root / "mtevilctl", "restore", "private file.gpg"],
+            env=dict(self.env, MTEVIL_DIR=str(destination)), text=True,
+            capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"restore {destination} private file.gpg", result.stdout)
+        (self.root / "panel.pyz").write_bytes(b"bad")
+        fail = subprocess.run(["bash", self.root / "mtevilctl", "backup", "file.gpg"],
+                              env=self.env, text=True, capture_output=True, timeout=10)
+        self.assertNotEqual(fail.returncode, 0)
+        self.assertIn("panel.pyz", fail.stderr)
 
     def test_installer_publishes_only_complete_verified_payloads(self):
         out = self.build()
@@ -120,8 +154,12 @@ def main(deploy_dir):
         self.enterContext(patch.dict(os.environ, self.env, clear=True))
         self.enterContext(patch.object(setup, "check_prerequisites"))
         self.enterContext(patch.object(setup, "inspect_current_deployment",
-                                       return_value=("old", None, "v0.8.0")))
-        self.enterContext(patch.object(setup, "inspect_image_metadata", return_value=("new", None, "v0.8.1")))
+                                       return_value=(OLD_IMAGE, None, "v0.8.0")))
+        def metadata(ref):
+            if ref.startswith("mtevil:rollback-") or ref == OLD_IMAGE:
+                return OLD_IMAGE, None, "v0.8.0"
+            return NEW_IMAGE, None, "v0.8.1"
+        self.enterContext(patch.object(setup, "inspect_image_metadata", side_effect=metadata))
         self.enterContext(patch.object(setup, "migrate_compose_and_replay_on_update", return_value=False))
         self.enterContext(patch.object(setup, "wait_healthy"))
         self.enterContext(patch.object(setup, "verify_telegram_e2e", return_value=(True, "")))
@@ -136,7 +174,7 @@ def main(deploy_dir):
         first = (out / "panel.pyz").read_bytes()
         with zipfile.ZipFile(out / "panel.pyz") as archive:
             self.assertCountEqual(archive.namelist(),
-                                  ["panel.py", "panel_data.py", *("panel_assets/" + n for n in ASSETS)])
+                                  ["panel.py", "panel_data.py", "backup.py", *("panel_assets/" + n for n in ASSETS)])
             self.assertTrue(all(i.compress_type == zipfile.ZIP_STORED for i in archive.infolist()))
         os.utime(self.source / "panel.py", (1000000000, 1000000000))
         self.assertEqual((self.build() / "panel.pyz").read_bytes(), first)
@@ -199,12 +237,15 @@ def main(deploy_dir):
         (self.root.parent / "docker").write_text("""#!/bin/sh
 case "$*" in
     *" ps -q "*) echo cid ;;
-    "inspect cid") echo '[{"Image":"old","State":{"Health":{"Status":"healthy"}}}]' ;;
-    "image inspect old") echo '[{"Id":"old","Config":{"Labels":{"org.opencontainers.image.version":"v0.8.0"}}}]' ;;
-    "image inspect "*) echo '[{"Id":"new"}]' ;;
+    "inspect cid")
+        if grep -q 'v0.8.1' .env; then image=NEW_IMAGE; else image=OLD_IMAGE; fi
+        printf '[{"Image":"%s","State":{"Health":{"Status":"healthy"}}}]' "$image" ;;
+    "image inspect OLD_IMAGE"|"image inspect mtevil:rollback-"*)
+        echo '[{"Id":"OLD_IMAGE","Config":{"Labels":{"org.opencontainers.image.version":"v0.8.0"}}}]' ;;
+    "image inspect "*) echo '[{"Id":"NEW_IMAGE"}]' ;;
     *" up -d "*) if [ -f reject ]; then unlink reject; exit 1; fi ;;
 esac
-""")
+""".replace("OLD_IMAGE", OLD_IMAGE).replace("NEW_IMAGE", NEW_IMAGE))
 
     def cli(self, *args):
         return subprocess.run(["bash", self.root / "mtevilctl", *args], env=self.env,
@@ -270,7 +311,7 @@ esac
             f"{hashlib.sha256((legacy / name).read_bytes()).hexdigest()}  {name}\n" for name in TOOLS[:2]))
         for current in ("v0.8.0", "v0.6.0"):
             with self.subTest(current=current), \
-                    patch.object(setup, "inspect_current_deployment", return_value=("old", None, current)), \
+                    patch.object(setup, "inspect_current_deployment", return_value=(OLD_IMAGE, None, current)), \
                     patch.object(setup.os, "execv", side_effect=AssertionError("lost panel-aware rollback")):
                 self.assertEqual(setup.run_update_command(self.root, legacy.name), 0)
                 self.assertIn("v0.8.0", self.panel(self.root).stdout)
