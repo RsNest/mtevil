@@ -125,6 +125,11 @@ jobs:
           test "${oci_ver}" = "${tag}"
           test "${oci_rev}" = "${GITHUB_SHA}"
 
+      - name: Build the release tools before publishing
+        run: |
+          python3 deploy/build_panel.py dist
+          cp deploy/mtevilctl dist/mtevilctl
+
       - name: Create the validated tag on the tested commit
         if: github.event_name == 'workflow_dispatch'
         env:
@@ -187,9 +192,7 @@ jobs:
           mkdir -p dist
           sed "s/MTEVIL_PINNED_VERSION=\"__AUTO__\"/MTEVIL_PINNED_VERSION=\"${tag}\"/" deploy/install.sh > dist/install.sh
           grep -q "MTEVIL_PINNED_VERSION=\"${tag}\"" dist/install.sh
-          cp deploy/setup.py dist/setup.py
-          cp deploy/mtevilctl dist/mtevilctl
-          (cd dist && sha256sum install.sh setup.py mtevilctl > SHA256SUMS)
+          (cd dist && sha256sum install.sh setup.py mtevilctl panel.pyz > SHA256SUMS)
 
           read -r prerelease_flag latest_flag < <(python3 - "${tag}" <<'PY'
           import json, subprocess, sys
@@ -210,13 +213,13 @@ jobs:
             is_draft="$(gh release view "${tag}" --json isDraft -q .isDraft)"
             assets="$(gh release view "${tag}" --json assets -q '.assets[].name')"
             existing_dir="$(mktemp -d)"
-            for asset in install.sh setup.py mtevilctl SHA256SUMS; do
+            for asset in install.sh setup.py mtevilctl panel.pyz SHA256SUMS; do
               if printf '%s\n' "$assets" | grep -qx "$asset"; then
                 gh release download "${tag}" --pattern "$asset" --dir "$existing_dir"
                 cmp "dist/$asset" "$existing_dir/$asset"
               fi
             done
-            for asset in install.sh setup.py mtevilctl SHA256SUMS; do
+            for asset in install.sh setup.py mtevilctl panel.pyz SHA256SUMS; do
               if ! printf '%s\n' "$assets" | grep -qx "$asset"; then
                 gh release upload "${tag}" "dist/$asset"
               fi
@@ -229,7 +232,7 @@ jobs:
             if [ -f "docs/releases/${tag}.md" ]; then
               notes_args=(--notes-file "docs/releases/${tag}.md")
             fi
-            gh release create "${tag}" dist/install.sh dist/setup.py dist/mtevilctl dist/SHA256SUMS \
+            gh release create "${tag}" dist/install.sh dist/setup.py dist/mtevilctl dist/panel.pyz dist/SHA256SUMS \
               --target "${GITHUB_SHA}" \
               --title "${tag}" \
               "${notes_args[@]}" \
@@ -242,12 +245,14 @@ jobs:
           curl -fsSL "https://github.com/${{ github.repository }}/releases/download/${tag}/install.sh" -o "${dl_dir}/install.sh"
           curl -fsSL "https://github.com/${{ github.repository }}/releases/download/${tag}/setup.py" -o "${dl_dir}/setup.py"
           curl -fsSL "https://github.com/${{ github.repository }}/releases/download/${tag}/mtevilctl" -o "${dl_dir}/mtevilctl"
+          curl -fsSL "https://github.com/${{ github.repository }}/releases/download/${tag}/panel.pyz" -o "${dl_dir}/panel.pyz"
           curl -fsSL "https://github.com/${{ github.repository }}/releases/download/${tag}/SHA256SUMS" -o "${dl_dir}/SHA256SUMS"
           cmp -s dist/SHA256SUMS "${dl_dir}/SHA256SUMS"
           (cd "${dl_dir}" && sha256sum --strict -c SHA256SUMS)
           grep -q "MTEVIL_PINNED_VERSION=\"${tag}\"" "${dl_dir}/install.sh"
           cmp -s dist/setup.py "${dl_dir}/setup.py"
           cmp -s dist/mtevilctl "${dl_dir}/mtevilctl"
+          cmp -s dist/panel.pyz "${dl_dir}/panel.pyz"
 
   announce:
     needs: release

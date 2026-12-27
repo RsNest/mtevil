@@ -198,6 +198,13 @@ enum Action {
         #[arg(long)]
         name: String,
     },
+    /// Replace the key of one existing named user without displaying it.
+    UserRotate {
+        #[arg(long)]
+        users_file: PathBuf,
+        #[arg(long)]
+        name: String,
+    },
     /// Remove a named user secret from a JSON users file.
     UserDel {
         #[arg(long)]
@@ -486,7 +493,7 @@ impl State {
 }
 
 // OS-level exclusive advisory file lock (flock on Unix, LockFileEx on Windows) so the
-// kernel automatically releases the lock if a CLI user-add/user-del process crashes.
+// kernel automatically releases the lock if a CLI user edit crashes.
 #[allow(unsafe_code)]
 fn lock_users_file(users_file: &std::path::Path) -> Result<std::fs::File> {
     if let Some(parent) = users_file.parent() {
@@ -562,14 +569,100 @@ fn lock_users_file(users_file: &std::path::Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
+const MAX_USERS_FILE: usize = 262_144;
+
 fn write_users_map_atomic(
     users_file: &std::path::Path,
     map: &std::collections::BTreeMap<String, String>,
 ) -> Result<()> {
-    let encoded = Zeroizing::new(serde_json::to_string_pretty(map)?);
+    publish_users(users_file, map)
+}
+
+fn publish_users(users_file: &std::path::Path, map: &impl serde::Serialize) -> Result<()> {
+    let mut encoded = Zeroizing::new(serde_json::to_string_pretty(map)?);
+    // The publisher appends a newline. Keep large files readable by Config.
+    if encoded.len() >= MAX_USERS_FILE {
+        encoded = Zeroizing::new(serde_json::to_string(map)?);
+    }
+    ensure!(encoded.len() < MAX_USERS_FILE, "users file exceeds 256 KiB");
     let tmp = users_file.with_extension(format!("tmp.{}", std::process::id()));
     private_file::publish(users_file, &tmp, encoded.as_bytes(), true)?;
     Ok(())
+}
+
+fn valid_user_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+// Deserializing straight into a map would silently discard duplicate names.
+// Rotation must never repair an ambiguous file by overwriting it.
+struct DistinctUsers;
+
+impl<'de> serde::de::Visitor<'de> for DistinctUsers {
+    type Value = std::collections::BTreeMap<String, Zeroizing<String>>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a users object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut entries: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut users = Self::Value::new();
+        while let Some((name, key)) = entries.next_entry::<String, String>()? {
+            let key = Zeroizing::new(key);
+            if !valid_user_name(&name) || users.insert(name, key).is_some() {
+                return Err(serde::de::Error::custom("invalid or duplicate user name"));
+            }
+        }
+        Ok(users)
+    }
+}
+
+fn rotate_user(users_file: &std::path::Path, name: &str) -> Result<()> {
+    use rand::RngCore;
+    use serde::Deserializer;
+    ensure!(valid_user_name(name), "invalid user name");
+    let _lock = lock_users_file(users_file)?;
+    let meta = std::fs::symlink_metadata(users_file).context("opening users file")?;
+    ensure!(
+        meta.is_file() && meta.len() <= MAX_USERS_FILE as u64,
+        "invalid users file"
+    );
+    let raw = Zeroizing::new(std::fs::read_to_string(users_file)?);
+    let mut decoder = serde_json::Deserializer::from_str(&raw);
+    let users = decoder
+        .deserialize_map(DistinctUsers)
+        .and_then(|users| decoder.end().map(|()| users))
+        .map_err(|_| anyhow::anyhow!("invalid users file JSON"))?;
+    ensure!(users.contains_key(name), "user not found in users file");
+    let mut keys = Zeroizing::new(Vec::with_capacity(users.len()));
+    let mut updated = std::collections::BTreeMap::new();
+    for (user, secret) in &users {
+        let mut bytes = Zeroizing::new([0u8; 16]);
+        hex::decode_to_slice(secret.trim(), &mut bytes[..])
+            .map_err(|_| anyhow::anyhow!("invalid key in users file"))?;
+        keys.push(*bytes);
+        updated.insert(user.as_str(), secret.as_str());
+    }
+    keys.sort_unstable();
+    ensure!(
+        keys.windows(2).all(|pair| pair[0] != pair[1]),
+        "duplicate key in users file"
+    );
+    let mut fresh = Zeroizing::new([0u8; 16]);
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut fresh[..])
+        .context("generating user key")?;
+    ensure!(keys.binary_search(&fresh).is_err(), "key generation failed");
+    let encoded = Zeroizing::new(hex::encode(&fresh[..]));
+    updated.insert(name, encoded.as_str());
+    publish_users(users_file, &updated)
 }
 
 fn main() -> Result<()> {
@@ -611,14 +704,7 @@ async fn async_main() -> Result<()> {
             }
             Action::UserAdd { users_file, name } => {
                 use rand::RngCore;
-                ensure!(
-                    !name.is_empty()
-                        && name.len() <= 32
-                        && name
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
-                    "invalid user name"
-                );
+                ensure!(valid_user_name(&name), "invalid user name");
                 let _lock = lock_users_file(&users_file)?;
                 let mut map: std::collections::BTreeMap<String, String> =
                     if users_file.try_exists()? {
@@ -637,6 +723,11 @@ async fn async_main() -> Result<()> {
                 map.insert(name.clone(), hex::encode(&bytes[..]));
                 write_users_map_atomic(&users_file, &map)?;
                 println!("user '{name}' added");
+                return Ok(());
+            }
+            Action::UserRotate { users_file, name } => {
+                rotate_user(&users_file, &name)?;
+                println!("user key rotated");
                 return Ok(());
             }
             Action::UserDel { users_file, name } => {
