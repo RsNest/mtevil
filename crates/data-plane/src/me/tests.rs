@@ -644,7 +644,7 @@ async fn run_faketls_client_exchange(
     payload: &[u8],
     fragmented: bool,
     expect_quick_ack: bool,
-) -> Result<(Vec<u8>, Option<[u8; 4]>)> {
+) -> Result<(Vec<u8>, Option<[u8; 4]>, u64)> {
     let mut s = TcpStream::connect(proxy_addr).await?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let (hello, _, _) = wire::build_client_hello(client_secret, sni, now, &mut rand::rngs::OsRng)?;
@@ -664,9 +664,6 @@ async fn run_faketls_client_exchange(
 
     // Send obfuscated2 init + encoded MTProto frame inside FakeTLS ApplicationData records
     let (init, mut enc, mut dec) = wire::build_client_init_with_kind(client_secret, dc, kind)?;
-    let init_rec = wire::record(0x17, &init)?;
-    s.write_all(&init_rec).await?;
-
     let pad = if kind == wire::ClientProtoKind::PaddedIntermediate {
         &[0x11, 0x22, 0x33][..]
     } else {
@@ -674,16 +671,18 @@ async fn run_faketls_client_exchange(
     };
     let mut frame = wire::encode_client_frame(kind, payload, pad)?;
     wire::crypt(&mut enc, &mut frame);
-    if fragmented {
-        for ch in frame.chunks(7) {
-            let rec = wire::record(0x17, ch)?;
-            s.write_all(&rec).await?;
-        }
-    } else {
-        for ch in frame.chunks(wire::MAX_RECORD) {
-            let rec = wire::record(0x17, ch)?;
-            s.write_all(&rec).await?;
-        }
+    // Include a payload prefix in the init record. Its bytes have already
+    // crossed the socket by the time the relay sees them in TlsReader.
+    let prefix = if fragmented { 0 } else { frame.len().min(9) };
+    let mut first = init.to_vec();
+    first.extend_from_slice(&frame[..prefix]);
+    let init_rec = wire::record(0x17, &first)?;
+    s.write_all(&init_rec).await?;
+    let mut sent = hello.len() + init_rec.len();
+    for ch in frame[prefix..].chunks(if fragmented { 7 } else { wire::MAX_RECORD }) {
+        let rec = wire::record(0x17, ch)?;
+        s.write_all(&rec).await?;
+        sent += rec.len();
     }
 
     // Read response TLS ApplicationData records and decrypt client transport
@@ -717,7 +716,7 @@ async fn run_faketls_client_exchange(
     })
     .await
     .context("client ME exchange timeout")??;
-    Ok((reply, quick_ack_seen))
+    Ok((reply, quick_ack_seen, sent as u64))
 }
 
 #[tokio::test]
@@ -827,7 +826,7 @@ async fn me_e2e_all_three_transports_fragmentation_quick_ack_and_large_frames() 
 
     // Test all 3 transports: Abridged (fragmented), Intermediate (quick-ack), PaddedIntermediate (64 KiB + media DC -2)
     let small_payload = vec![0xab; 64];
-    let (r1, _) = run_faketls_client_exchange(
+    let (r1, _, sent1) = run_faketls_client_exchange(
         proxy_addr,
         &client_secret,
         "example.com",
@@ -841,7 +840,7 @@ async fn me_e2e_all_three_transports_fragmentation_quick_ack_and_large_frames() 
     assert_eq!(r1, small_payload);
 
     mock_me.send_quick_ack.store(true, Ordering::Relaxed);
-    let (r2, qa) = run_faketls_client_exchange(
+    let (r2, qa, sent2) = run_faketls_client_exchange(
         proxy_addr,
         &client_secret,
         "example.com",
@@ -854,6 +853,13 @@ async fn me_e2e_all_three_transports_fragmentation_quick_ack_and_large_frames() 
     .await?;
     assert_eq!(r2, small_payload);
     assert_eq!(
+        counters.downstream_rx_bytes.load(Ordering::Relaxed),
+        sent1 + sent2
+    );
+    let (_, from, to, _) = st.current_access().users[0].totals();
+    // Abridged + Intermediate with a four-byte quick ACK on the reply.
+    assert_eq!((from, to), (65 + 68, 65 + 68 + 4));
+    assert_eq!(
         qa,
         Some(wire::encode_quick_ack(
             wire::ClientProtoKind::Intermediate,
@@ -863,7 +869,7 @@ async fn me_e2e_all_three_transports_fragmentation_quick_ack_and_large_frames() 
     mock_me.send_quick_ack.store(false, Ordering::Relaxed);
 
     let large_payload: Vec<u8> = (0..65536).map(|i| (i % 251) as u8).collect();
-    let (r3, _) = run_faketls_client_exchange(
+    let (r3, _, sent3) = run_faketls_client_exchange(
         proxy_addr,
         &client_secret,
         "example.com",
@@ -880,6 +886,10 @@ async fn me_e2e_all_three_transports_fragmentation_quick_ack_and_large_frames() 
         r3.len()
     );
     assert_eq!(&r3[..large_payload.len()], large_payload.as_slice());
+    assert_eq!(
+        counters.downstream_rx_bytes.load(Ordering::Relaxed),
+        sent1 + sent2 + sent3
+    );
 
     // Verify mock ME observed ad_tag and real client loopback IPv4 (send_client_ip = true)
     let expected_tag = mtevil_me_pool::parse_ad_tag_hex(tag_hex)?;
@@ -1311,13 +1321,14 @@ async fn mtv4_split_e2e_and_client_ip_and_logic_and_quick_ack() -> Result<()> {
         let edge_listener = TcpListener::bind("127.0.0.1:0").await?;
         let edge_addr = edge_listener.local_addr()?;
         let (ed_stop_tx, ed_stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let account = edge_state.current_access().users[0].clone();
         let ed_task = tokio::spawn(serve(edge_listener, edge_state, 16, async {
             let _ = ed_stop_rx.await;
         }));
 
         mock_me.send_quick_ack.store(idx == 0, Ordering::Relaxed);
         let payload = vec![0xab; 64];
-        let (reply, qa) = run_faketls_client_exchange(
+        let (reply, qa, sent) = run_faketls_client_exchange(
             edge_addr,
             &client_secret,
             "example.com",
@@ -1329,6 +1340,12 @@ async fn mtv4_split_e2e_and_client_ip_and_logic_and_quick_ack() -> Result<()> {
         )
         .await?;
         assert_eq!(reply, payload);
+        assert_eq!(
+            edge_counters.downstream_rx_bytes.load(Ordering::Relaxed),
+            sent
+        );
+        let (_, from, to, _) = account.totals();
+        assert_eq!((from, to), (68, if idx == 0 { 72 } else { 68 }));
         if idx == 0 {
             assert_eq!(
                 qa,
@@ -1601,7 +1618,7 @@ async fn mtv4_mixed_versions_failover_two_egresses_and_direct_fallback() -> Resu
     }));
 
     let payload = vec![0xcd; 48];
-    let (rep, _) = run_faketls_client_exchange(
+    let (rep, _, _) = run_faketls_client_exchange(
         edge_addr,
         &client_secret,
         "example.com",
@@ -2212,6 +2229,7 @@ async fn me_session_immediate_client_fin_preserves_pending_reply() -> Result<()>
     let transport = wire::client_transport(&header, &client_secret)?;
     let me_session = me_rt.open_session(2, None, kind)?;
     let state = me_fin_test_state(client_secret, me_rt.clone(), counters.clone());
+    let account = state.current_access().users[0].clone();
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let server_task = tokio::spawn(async move {
@@ -2221,7 +2239,7 @@ async fn me_session_immediate_client_fin_preserves_pending_reply() -> Result<()>
             &state,
             1,
             Instant::now(),
-            "review".into(),
+            state.current_access().session(0)?,
             transport,
             None,
             0,
@@ -2257,6 +2275,11 @@ async fn me_session_immediate_client_fin_preserves_pending_reply() -> Result<()>
     .context("ME reply timeout after immediate client FIN")??;
     assert_eq!(reply, payload);
     cancel_relay_task(server_task, "ME direct relay").await?;
+    let (active, from, to, _) = account.totals();
+    assert_eq!(
+        (active, from, to),
+        (0, frame.len() as u64, frame.len() as u64)
+    );
     assert_eq!(counters.me_active_sessions.load(Relaxed), 0);
     me_rt.shutdown();
     http_task.abort();
@@ -2291,7 +2314,7 @@ async fn edge_mtv4_source_silent_times_out_without_media_data() -> Result<()> {
         &state,
         1,
         Instant::now(),
-        "edge-silent".into(),
+        state.current_access().session(0)?,
         transport,
         None,
         0,
@@ -2377,7 +2400,7 @@ async fn edge_mtv4_download_resume_after_pause_keeps_payload_and_media_absence()
         &state,
         2,
         Instant::now(),
-        "edge-resume".into(),
+        state.current_access().session(0)?,
         transport,
         None,
         0,
@@ -2392,6 +2415,8 @@ async fn edge_mtv4_download_resume_after_pause_keeps_payload_and_media_absence()
     assert!(started.elapsed() >= Duration::from_secs(3));
     assert_eq!(counters.downstream_tx_bytes.load(Relaxed), 200);
     assert_eq!(counters.upstream_tx_bytes.load(Relaxed), 0);
+    let (active, from, to, _) = state.current_access().users[0].totals();
+    assert_eq!((active, from, to), (0, 0, 200));
     crate::tests::media_zero(&counters);
     Ok(())
 }
@@ -2456,7 +2481,7 @@ async fn edge_mtv4_upload_resume_after_pause_forwards_exact_frames() -> Result<(
         &state,
         3,
         Instant::now(),
-        "edge-upload-resume".into(),
+        state.current_access().session(0)?,
         transport,
         None,
         0,
@@ -2471,6 +2496,8 @@ async fn edge_mtv4_upload_resume_after_pause_forwards_exact_frames() -> Result<(
     assert!(started.elapsed() >= Duration::from_secs(3));
     assert_eq!(counters.upstream_tx_bytes.load(Relaxed), 202);
     assert_eq!(counters.downstream_rx_bytes.load(Relaxed), 200);
+    let (active, from, to, _) = state.current_access().users[0].totals();
+    assert_eq!((active, from, to), (0, 200, 0));
     crate::tests::media_zero(&counters);
     Ok(())
 }
@@ -2512,7 +2539,7 @@ async fn edge_mtv4_upload_stopped_receiver_times_out_with_partial_bytes() -> Res
         &state,
         4,
         Instant::now(),
-        "edge-upload-blocked".into(),
+        state.current_access().session(0)?,
         transport,
         None,
         0,
@@ -2584,7 +2611,7 @@ async fn edge_mtv4_download_stopped_receiver_times_out_at_deadline() -> Result<(
         &state,
         5,
         Instant::now(),
-        "edge-download-blocked".into(),
+        state.current_access().session(0)?,
         transport,
         None,
         0,
@@ -2672,7 +2699,7 @@ async fn edge_mtv4_download_slow_receiver_keeps_progress_and_media_absence() -> 
         &state,
         6,
         Instant::now(),
-        "edge-download-slow".into(),
+        state.current_access().session(0)?,
         transport,
         None,
         0,
@@ -3404,7 +3431,7 @@ async fn me_relay_loopback_throughput() -> Result<()> {
             &state,
             1,
             Instant::now(),
-            "bench".into(),
+            state.current_access().session(0)?,
             transport,
             None,
             0,
@@ -3539,7 +3566,7 @@ async fn me_media_relay_pause_resume_and_close() -> Result<()> {
             &state,
             1,
             Instant::now(),
-            "media".into(),
+            state.current_access().session(0)?,
             transport,
             None,
             0,

@@ -1,6 +1,6 @@
 use crate::{
     probe_egress_endpoint_proto, telemetry, BackgroundProbeOutcome, EdgeAlertEvent, EdgeRouteState,
-    EgressHealth, EgressStrategy, State,
+    EgressCheck, EgressHealth, EgressStrategy, State,
 };
 use serde_json::json;
 use std::{
@@ -237,6 +237,7 @@ pub(crate) async fn monitor_edge_egress(state: Arc<State>, period: Duration) {
             let tls_conn = state.ws_pool.as_ref().map(|p| p.tls_connector().clone());
             probes.spawn(async move {
                 let limit = Duration::from_secs(4);
+                let started = tokio::time::Instant::now();
                 let outcome = match timeout(
                     limit,
                     probe_egress_endpoint_proto(
@@ -254,16 +255,16 @@ pub(crate) async fn monitor_edge_egress(state: Arc<State>, period: Duration) {
                     Ok(probe) => probe.background_outcome(),
                     Err(_) => BackgroundProbeOutcome::TransportFailure,
                 };
-                (idx, outcome)
+                (idx, EgressCheck::new(probe_dc, outcome, started.elapsed()))
             });
         }
         let mut available = vec![false; state.egress_upstreams.len()];
 
         while let Some(result) = probes.join_next().await {
-            if let Ok((idx, outcome)) = result {
+            if let Ok((idx, check)) = result {
                 // Alerts reflect the tested route. Only a transport failure
                 // should open the breaker for unrelated DCs on this node.
-                available[idx] = outcome == BackgroundProbeOutcome::PositiveAck;
+                available[idx] = check.outcome == BackgroundProbeOutcome::PositiveAck;
                 if available[idx] && state.strategy() == EgressStrategy::Smart {
                     state
                         .counters
@@ -275,8 +276,7 @@ pub(crate) async fn monitor_edge_egress(state: Arc<State>, period: Duration) {
                 EgressHealth::apply_background_probe(
                     &state.egress_health,
                     idx,
-                    probe_dc,
-                    outcome,
+                    check,
                     state.egress_cooldown,
                     state.egress_cooldown_max,
                 );

@@ -14,10 +14,10 @@ name = "inv_chaos"
 path = "../../tests/inv/chaos_egress.rs"
 
 [dependencies]
-mtevil-proto = { path = "../proto" }
-mtevil-egress = { path = "../egress" }
-mtevil-guard = { path = "../guard" }
-mtevil-me-pool = { path = "../me-pool" }
+mtevil-proto = { version = "=0.0.0", path = "../proto" }
+mtevil-egress = { version = "=0.1.0", path = "../egress" }
+mtevil-guard = { version = "=0.1.0", path = "../guard" }
+mtevil-me-pool = { version = "=0.1.0", path = "../me-pool" }
 anyhow.workspace = true
 clap.workspace = true
 hex.workspace = true

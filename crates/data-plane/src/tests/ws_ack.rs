@@ -1454,8 +1454,7 @@ async fn inv10_f24_recovery_relearns_ack_after_latency_jump() -> Result<()> {
     EgressHealth::apply_background_probe(
         h,
         0,
-        2,
-        crate::egress_health::BackgroundProbeOutcome::PositiveAck,
+        EgressCheck::new(2, BackgroundProbeOutcome::PositiveAck, Duration::ZERO),
         s.egress_cooldown,
         s.egress_cooldown_max,
     );

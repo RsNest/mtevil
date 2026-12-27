@@ -40,6 +40,7 @@ mod cover;
 mod egress_health;
 mod egress_server;
 mod flow;
+mod history;
 mod me;
 mod multipath;
 mod private_file;
@@ -1004,6 +1005,7 @@ async fn async_main() -> Result<()> {
         let _ = stats_task.await;
         return res;
     }
+    let access_checked = background::unix_ms_now();
     let secrets = config.secrets()?;
     if check_config {
         println!("configuration valid");
@@ -1039,6 +1041,9 @@ async fn async_main() -> Result<()> {
     let proxy_protocol_allow_from = config.parsed_proxy_protocol_allow_from()?;
     let egress_count = config.egress_upstreams.len();
     let counters = Arc::new(telemetry::Counters::with_flow(config.flow_mbps));
+    counters
+        .access_checked_unix_ms
+        .store(access_checked, std::sync::atomic::Ordering::Release);
     if let Some(dir) = config.users_file.as_deref().and_then(|p| p.parent()) {
         if let Some(flow) = &counters.flow {
             if flow.reload(dir, egress_count).is_err() {
@@ -1143,7 +1148,7 @@ async fn async_main() -> Result<()> {
     };
     let (stats_stop_tx, stats_stop_rx) = tokio::sync::oneshot::channel::<()>();
     let stats_task = spawn_stats_writer(
-        state.counters.clone(),
+        background::StatsSource::client(&state, config.secret_file.is_some()),
         role_str,
         stats_path,
         RUNTIME_STATS_WRITE_PERIOD,

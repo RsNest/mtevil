@@ -46,6 +46,7 @@ async fn reload_publishes_atomic_generation_and_rejects_bad_allowed_sni() -> Res
     st.reload_secrets(&cfg);
     let after_bad = st.current_access();
     ensure!(after_bad.generation == 1);
+    assert!(Arc::ptr_eq(&initial.users, &after_bad.users));
     ensure!(after_bad.secrets[0].name == "alice");
     ensure!(*after_bad.allowed_snis == "example.com,old.example.com");
     ensure!(
@@ -112,17 +113,32 @@ async fn reload_publishes_atomic_generation_and_rejects_bad_allowed_sni() -> Res
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn access_snapshot_readers_never_see_mixed_generation() -> Result<()> {
     let st = Arc::new(state("127.0.0.1:1".parse()?, "127.0.0.1:1".parse()?));
+    // Each reader must be able to run before the first writer. The fixture
+    // starts as default/example.com, outside both valid pairs below.
+    let alice = AccessCandidate {
+        secrets: Arc::new(vec![NamedSecret {
+            name: "alice".into(),
+            key: Zeroizing::new(secret()),
+        }]),
+        allowed_snis: "example.com,old.example.com".into(),
+    };
+    ensure!(st.publish_access_candidate(alice, &st.current_access()));
+    let ready = Arc::new(tokio::sync::Barrier::new(5));
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut readers = Vec::new();
     for _ in 0..4usize {
         let st = st.clone();
         let done = done.clone();
+        let ready = ready.clone();
         readers.push(tokio::spawn(async move {
             let mut reads = 0usize;
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
                 let snap = st.current_access();
                 let name = snap.secrets.first().map(|s| s.name.as_str());
                 let sni = snap.allowed_snis.as_str();
+                if reads == 0 {
+                    ready.wait().await;
+                }
                 ensure!(
                     (name == Some("alice") && sni == "example.com,old.example.com")
                         || (name == Some("bob") && sni == "example.com,new.example.com"),
@@ -137,6 +153,7 @@ async fn access_snapshot_readers_never_see_mixed_generation() -> Result<()> {
             Ok::<_, anyhow::Error>(reads)
         }));
     }
+    ready.wait().await;
     for i in 0..200usize {
         let current = st.current_access();
         let to_bob = i % 2 == 0;
@@ -281,6 +298,7 @@ async fn users_hot_reload_add_and_delete_during_active_download() -> Result<()> 
     }
 
     // 3. Open an active session for `alice` and keep it open while deleting the LAST user `alice`!
+    let original = proxy_state.current_access().users[0].clone();
     let (mut alice_open, alice_task) = proxy(proxy_state.clone()).await?;
     let dc_task = tokio::spawn(async move {
         let (mut peer, _) = dc.accept().await?;
@@ -305,6 +323,8 @@ async fn users_hot_reload_add_and_delete_during_active_download() -> Result<()> 
     let raw = hello()?;
     alice_open.write_all(&raw).await?;
     flight(&mut alice_open, &raw).await?;
+    // INV-06. A verified outer hello alone is not yet a transport session.
+    assert_eq!(original.totals(), (0, 0, 0, 0));
 
     // Delete the LAST user (`alice`) leaving `{}` in `users.json`, and wait for background reloader!
     {
@@ -330,6 +350,25 @@ async fn users_hot_reload_add_and_delete_during_active_download() -> Result<()> 
         .context("deleted last user hello must go to cover")?;
     assert!(!relayed_to_cover.is_empty());
     timeout(Duration::from_secs(2), new_task).await???;
+    assert!(proxy_state.current_access().users.is_empty());
+
+    // Reissue the same name before the original client sends its inner header.
+    // The pinned snapshot, not the current name, owns that connection.
+    {
+        let _lock = lock_users_file(&users_path)?;
+        let map = std::collections::BTreeMap::from([("alice".to_owned(), hex::encode([0x21; 16]))]);
+        write_users_map_atomic(&users_path, &map)?;
+    }
+    let replacement = timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(user) = proxy_state.current_access().users.first() {
+                break user.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    assert!(!Arc::ptr_eq(&original, &replacement));
 
     // 5. Meanwhile, `alice_open` (already authenticated before deletion) completes its download!
     let mut bytes = fixture("init")?;
@@ -345,9 +384,105 @@ async fn users_hot_reload_add_and_delete_during_active_download() -> Result<()> 
     assert_eq!(reply, fixture("reply")?);
     timeout(Duration::from_secs(2), alice_task).await???;
     timeout(Duration::from_secs(2), dc_task).await???;
+    let (active, received, sent, last_seen) = original.totals();
+    assert_eq!(
+        (active, received, sent),
+        (0, CLIENT_PAYLOAD.len() as u64, DC_REPLY.len() as u64)
+    );
+    assert!(last_seen > 0);
+    assert_eq!(replacement.totals(), (0, 0, 0, 0));
+    let retired = Arc::downgrade(&original);
+    drop(original);
+    assert!(retired.upgrade().is_none());
 
     let _ = stop_tx.send(());
     let _ = reload_task.await;
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// INV-06/08. Only an unchanged name and secret retain their counters.
+#[test]
+fn account_counters_follow_credentials_not_position() -> Result<()> {
+    let named = |name: &str, byte| NamedSecret {
+        name: name.into(),
+        key: Zeroizing::new([byte; 16]),
+    };
+    let access = access_lock(vec![named("alice", 1), named("bob", 2)], "example.com");
+    let publish = |entries, sni: &str| {
+        access.publish(
+            AccessCandidate {
+                secrets: Arc::new(entries),
+                allowed_snis: sni.into(),
+            },
+            &access.current(),
+        );
+        access.current()
+    };
+    let first = access.current();
+    let original = first.session(0)?;
+    original.received(17);
+    let sni = publish(vec![named("alice", 1), named("bob", 2)], "new.example.com");
+    assert!(Arc::ptr_eq(&first.users[0], &sni.users[0]));
+    let sorted = publish(vec![named("bob", 2), named("alice", 1)], "new.example.com");
+    assert!(Arc::ptr_eq(&first.users[0], &sorted.users[1]));
+    let rotated = publish(vec![named("bob", 2), named("alice", 3)], "new.example.com");
+    assert!(Arc::ptr_eq(&sorted.users[0], &rotated.users[0]));
+    let current = rotated.session(1)?;
+    current.received(4);
+    original.sent(11);
+    drop(original);
+    let (active, from, to, seen) = rotated.users[1].totals();
+    assert_eq!((active, from, to), (1, 4, 0));
+    assert!(seen > 0);
+    assert_eq!(rotated.users[1].totals().3, seen);
+    let (active, from, to, _) = first.users[0].totals();
+    assert_eq!((active, from, to), (0, 17, 11));
+    drop(current);
+    assert_eq!(rotated.users[1].totals().0, 0);
+    let renamed = publish(vec![named("carol", 3)], "new.example.com");
+    assert_eq!(renamed.users[0].totals(), (0, 0, 0, 0));
+    publish(vec![], "new.example.com");
+    let recreated = publish(vec![named("carol", 3)], "new.example.com");
+    assert!(!Arc::ptr_eq(&renamed.users[0], &recreated.users[0]));
+    Ok(())
+}
+
+/// INV-03/05. Each accepted payload byte belongs to exactly one account.
+#[tokio::test]
+async fn account_partial_write_and_abort() -> Result<()> {
+    let state = state("127.0.0.1:1".parse()?, "127.0.0.1:1".parse()?);
+    let access = state.current_access();
+    let counters = &access.users[0];
+    let stats = RelayStats {
+        user: Some(access.session(0)?),
+        ..Default::default()
+    };
+    let mut writer = ResetAfterWriter {
+        out: Vec::new(),
+        reset_after: 8,
+    };
+    let result = write_client_bytes(
+        &mut writer,
+        &[2; 32],
+        5,
+        RELAY_WRITE_TIMEOUT,
+        &stats,
+        |_| {},
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(counters.totals().2, 3);
+    let other = access.session(0)?;
+    let task = tokio::spawn(async move {
+        let _guard = other;
+        std::future::pending::<()>().await;
+    });
+    assert_eq!(counters.totals().0, 2);
+    task.abort();
+    assert!(task.await.is_err_and(|e| e.is_cancelled()));
+    assert_eq!(counters.totals().0, 1);
+    drop(stats);
+    assert_eq!(counters.totals().0, 0);
     Ok(())
 }

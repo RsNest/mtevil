@@ -781,3 +781,54 @@ async fn inv06_panel_reload_errors_clear_independently_without_disclosing_input(
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn inv08_panel_writer_persists_last_delta_and_reopens_without_duplication() -> Result<()> {
+    let dir = stats_test_dir("panel-restart");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("runtime-stats.json");
+    for pass in 1..=2 {
+        let st = state("127.0.0.1:1".parse()?, "127.0.0.1:2".parse()?);
+        let (stop, rx) = tokio::sync::oneshot::channel();
+        let writer = spawn_stats_writer(
+            crate::background::StatsSource::client(&st, true),
+            "direct",
+            path.clone(),
+            Duration::from_secs(60),
+            None,
+            rx,
+        );
+        timeout(Duration::from_secs(3), async {
+            while !path.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        let user = st.current_access().session(0)?;
+        user.received(17);
+        user.sent(13);
+        st.counters
+            .downstream_rx_bytes
+            .fetch_add(52, std::sync::atomic::Ordering::Relaxed);
+        drop(user);
+        ensure!(stop.send(()).is_ok());
+        timeout(Duration::from_secs(3), writer).await??;
+        let raw = std::fs::read_to_string(&path)?;
+        ensure!(!raw.contains(&hex::encode(secret())) && !raw.contains("127.0.0.1"));
+        let val: serde_json::Value = serde_json::from_str(&raw)?;
+        assert_eq!(val["access_generation"], 1);
+        assert_eq!(val["access_checked_unix_ms"], 0);
+        assert_eq!(val["users"][0]["primary"], true);
+        assert_eq!(val["users"][0]["bytes_24h"], json!([17 * pass, 13 * pass]));
+        assert_eq!(val["users"][0]["to_client_bytes"], 13);
+        assert_eq!(val["users"][0]["active"], 0);
+        let mut rx = 0;
+        for point in val["history"]["days"].as_array().context("missing days")? {
+            rx += point[1].as_u64().context("missing total")?;
+        }
+        assert_eq!(rx, 52 * pass);
+        std::fs::remove_file(&path)?;
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
