@@ -105,3 +105,31 @@ class CliTests(unittest.TestCase):
                     self.assertEqual(argv[1:3], ["--dir", str(self.root)])
                     with self.assertRaises(Dispatched):
                         setup.main(argv)
+
+    def test_stray_operands_stop_before_mutation(self):
+        for command, handler in (
+            ("update v0.2.0", "run_update_command"),
+            ("rollback v0.6.1", "perform_rollback"),
+            ("users del phone tablet", "run_user_command"),
+            ("routes del 1 2", "run_egress_command"),
+            ("sni example.com extra", "run_sni_command"),
+            ("adtag clear extra", "run_adtag_command"),
+            ("tuning extra", "run_tuning_command"),
+        ):
+            with self.subTest(command=command), patch.object(setup, handler) as dispatch:
+                argv = json.loads(self.cli(*shlex.split(command)).stdout)
+                with patch("sys.stderr"), self.assertRaises(SystemExit) as exc:
+                    setup.main(argv)
+                self.assertEqual(exc.exception.code, 2)
+                dispatch.assert_not_called()
+        with patch.object(setup, "run_update_command") as update:
+            setup.main(json.loads(self.cli("update", "--version", "v0.2.0").stdout))
+            self.assertEqual(update.call_args.kwargs["target_version_override"], "v0.2.0")
+
+    def test_operands_and_flags_survive_mixed_order(self):
+        with patch.object(setup, "run_user_command") as user:
+            setup.main(json.loads(self.cli("users", "add", "test-a", "--sni", "example.com").stdout))
+            user.assert_called_once_with(self.root.resolve(), "add", "test-a", sni_override="example.com")
+        with patch.object(setup, "run_egress_command") as egress:
+            setup.main(json.loads(self.cli("routes", "add", "--force", "node-2.example:443").stdout))
+            egress.assert_called_once_with(self.root.resolve(), "add", "node-2.example:443", force=True)
