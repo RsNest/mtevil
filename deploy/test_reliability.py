@@ -43,6 +43,44 @@ class ReliabilityTests(unittest.TestCase):
         self.err = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
 
+    def test_update_does_not_mistake_configured_tag_for_running_version(self):
+        (self.root / ".env").write_text("MTEVIL_IMAGE=local:v0.8.0\n")
+        def result(rc, out=""):
+            return subprocess.CompletedProcess([], rc, out, "private-error")
+        found = result(0, "cid")
+        cases = [
+            [result(125)], [found, result(1)], [found, result(0, "")],
+            [found, result(0, "[]")], [found, result(0, "[{}]")],
+            [found, result(0, '[{"Image":"invalid"}]')],
+            [found, result(0, json.dumps([{"Image": OLD_IMAGE}]))],
+        ]
+        for responses in cases:
+            with self.subTest(responses=responses), \
+                    patch.object(setup, "_ensure_release_panel") as stage, \
+                    patch.object(setup, "inspect_image_metadata",
+                                 return_value=(NEW_IMAGE, None, "v0.8.0")):
+                self.run.side_effect = responses
+                self.assertEqual(setup.run_update_command(self.root, "v0.8.0"), 1)
+                stage.assert_not_called()
+                self.assertFalse((self.root / "rollback.json").exists())
+        self.assertNotIn("private-error", self.err.getvalue())
+
+    def test_stopped_container_can_use_local_image_after_successful_ps(self):
+        self.run.return_value = subprocess.CompletedProcess([], 0, "", "")
+        expected = (OLD_IMAGE, None, "v0.7.0")
+        with patch.object(setup, "inspect_image_metadata", return_value=expected) as inspect:
+            self.assertEqual(setup.inspect_current_deployment(self.root, "test", "local"), expected)
+            inspect.assert_called_once_with("local")
+
+    def test_status_and_cluster_report_fail_cleanly_without_docker(self):
+        self.cfg.write_text('{"role":"egress"}')
+        self.run.return_value = subprocess.CompletedProcess([], 125, "", "private-error")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(setup.run_status_command(self.root), 1)
+            self.assertEqual(setup.cluster_report(self.root), 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertNotIn("private-error", self.err.getvalue())
+
     def test_compose_failure_is_not_an_absent_volume_file(self):
         for rc in (1, 125):
             with self.subTest(rc=rc):

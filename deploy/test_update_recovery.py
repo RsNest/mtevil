@@ -254,6 +254,52 @@ esac
             output = json.dumps([{"Image": live, "State": {"Health": {"Status": "healthy"}}}])
         return subprocess.CompletedProcess(argv, 0, output, "")
 
+    def test_recovery_keeps_live_and_snapshot_tags_distinct(self):
+        rb = "mtevil:rollback-example"
+        for configured, starting in (("mtevil:local", False), (rb, True)):
+            with self.subTest(configured=configured):
+                root = self.installation()
+                (root / ".env").write_text(f"MTEVIL_IMAGE={configured}\nMTEVIL_PROJECT=example\n")
+                (root / "rollback.json").write_text(json.dumps({"local_tag": rb, "image_id": NEW_IMAGE}))
+                tags = {rb: NEW_IMAGE, configured: OLD_IMAGE}
+                def docker(argv, **kwargs):
+                    if argv[:3] == ["docker", "image", "tag"]:
+                        tags[argv[4]] = tags.get(argv[3], argv[3])
+                    if argv[:3] == ["docker", "image", "inspect"]:
+                        return subprocess.CompletedProcess(argv, 0, json.dumps([{"Id": tags.get(argv[3], argv[3])}]), "")
+                    if "up" in argv:
+                        self.assertEqual(tags[configured], OLD_IMAGE)
+                    return self._docker(argv)
+                with patch.object(setup, "run", side_effect=docker):
+                    setup._stage_recovery(root, OLD_IMAGE, build_ref=configured if not starting else "")
+                    pending = root / ".update-pending"
+                    if starting:
+                        (pending / "prepared").rename(pending / "starting")
+                    tags[rb] = OLD_IMAGE
+                    tags[configured] = "sha256:" + "c" * 64
+                    setup._recover_locked(root)
+                    self.assertEqual(tags[configured], OLD_IMAGE)
+                    if configured != rb:
+                        self.assertEqual(tags[rb], NEW_IMAGE)
+                    self.assertEqual(json.loads((root / "rollback.json").read_text())["image_id"], NEW_IMAGE)
+
+    def test_rejected_upgrade_keeps_previous_rollback_point(self):
+        root = self.installation()
+        with patch.object(setup, "run", side_effect=self._docker), \
+                patch.dict(os.environ, {"MTEVIL_SKIP_E2E_PROBE": "1"}), \
+                contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            setup.save_rollback_snapshot(root, "example", "v0.6.0", "local:v0.6.0", NEW_IMAGE, None)
+            def saved():
+                return {name: (root / name).read_bytes() for name in setup._SWITCH_FILES
+                        if (root / name).exists()}
+            before = saved()
+            with setup._traffic_lock(root) as lock:
+                self.assertEqual(setup._update_locked(
+                    root, "v0.8.0", lock_fd=lock, staged_tools=root / "candidate",
+                    reexec=True, drain=None, allow_prerelease=False, proxy_protocol_allow_from=None), 1)
+            self.assertEqual(saved(), before)
+            self.assertFalse((root / ".update-pending").exists())
+
     def test_update_and_rollback_refuse_a_different_healthy_image(self):
         for action in ("update", "rollback"):
             with self.subTest(action=action), patch.object(setup, "run", side_effect=self._docker), \
@@ -270,9 +316,8 @@ esac
                     setup.save_rollback_snapshot(root, "example", "v0.6.0", "local:v0.6.0", NEW_IMAGE, None)
                     rc = setup.perform_rollback(root)
                 self.assertEqual(rc, 1)
-                if action == "update":
-                    data, mode = before[".env"]
-                    before[".env"] = data.replace(b"local:v0.7.0", b"mtevil:rollback-example"), mode
+                # Undo restores the original .env byte-for-byte, including
+                # the user's tag, and verifies the exact running image ID.
                 self.assertEqual(self.files(root), before)
                 self.assertFalse((root / ".update-pending").exists())
 
@@ -324,6 +369,32 @@ esac
         self.assertFalse((root / ".update-pending").exists())
         self.assertEqual((root / "rollback.json").read_text(), "invalid")
         self.assertIn("private-value", (root / "config.json").read_text())
+
+    def test_rollback_never_retags_before_journal_and_rejects_foreign_metadata(self):
+        for error in ("space", "local_tag", "project"):
+            with self.subTest(error=error), patch.object(setup, "run", side_effect=self._docker) as docker, \
+                    contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                root = self.installation()
+                setup.save_rollback_snapshot(root, "example", "v0.6.0", "local:v0.6.0", OLD_IMAGE, None)
+                path = root / "rollback.json"
+                if error != "space":
+                    meta = json.loads(path.read_text())
+                    meta[error] = "unrelated"
+                    path.write_text(json.dumps(meta))
+                docker.reset_mock()
+                with patch.object(setup, "_stage_recovery", side_effect=OSError(errno.ENOSPC, "full")) as stage:
+                    self.assertEqual(setup.perform_rollback(root), 1)
+                    if error != "space":
+                        stage.assert_not_called()
+                self.assertFalse(any("tag" in call.args[0] for call in docker.call_args_list))
+
+    def test_snapshot_does_not_fall_back_to_mutable_tag_when_pinning_fails(self):
+        root = self.installation()
+        def docker(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, int(OLD_IMAGE in argv), "", "")
+        with patch.object(setup, "run", side_effect=docker), self.assertRaises(RuntimeError):
+            setup.save_rollback_snapshot(root, "example", "v0.7.0", "mtevil:local", OLD_IMAGE, None)
+        self.assertFalse((root / "rollback.json").exists())
 
     def test_rollback_refuses_reused_tag_when_original_image_is_gone(self):
         root = self.installation()

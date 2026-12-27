@@ -1718,8 +1718,8 @@ cat > "$tmp"
     )
 
 
-def remove_volume_file(base: list[str], path_in_container: str) -> None:
-    run(
+def remove_volume_file(base: list[str], path_in_container: str) -> bool:
+    result = run(
         base
         + [
             "run",
@@ -1733,6 +1733,7 @@ def remove_volume_file(base: list[str], path_in_container: str) -> None:
         ],
         check=False,
     )
+    return result.returncode == 0
 
 
 def read_volume_secret(base: list[str], path_in_container: str) -> str:
@@ -2424,26 +2425,41 @@ def inspect_image_metadata(image_ref: str) -> tuple[str | None, str | None, str 
     return image_id, repo_digest, version
 
 
-def inspect_current_deployment(deploy_dir: Path, project: str, configured_image: str) -> tuple[str | None, str | None, str | None]:
-    """Inspect the running container first (if any), falling back to the configured image in .env."""
-    base = compose_cmd(deploy_dir, project)
-    cid_proc = run(base + ["ps", "-q", compose_service(base)], check=False)
-    cid = cid_proc.stdout.strip() if cid_proc.returncode == 0 else ""
+def _running_container(base: list[str]) -> str:
+    proc = run(base + ["ps", "-q", compose_service(base)], check=False)
+    cid = proc.stdout.strip()
+    if proc.returncode or (cid and not re.fullmatch(r"[a-zA-Z0-9]+", cid)):
+        raise RuntimeError("Не удалось определить контейнер. Проверьте Docker Compose и повторите команду")
+    return cid
+
+
+def _container_info(cid: str) -> dict:
+    proc = run(["docker", "inspect", cid], check=False)
+    try:
+        records = json.loads(proc.stdout) if not proc.returncode else None
+        if isinstance(records, list) and len(records) == 1 and isinstance(records[0], dict):
+            return records[0]
+    except (TypeError, ValueError):
+        pass
+    raise RuntimeError("Docker не вернул данные контейнера. Проверьте его состояние и повторите команду")
+
+
+def _container_image(info: dict) -> tuple[str, str | None, str | None]:
+    image_id = _require_image_id(str(info.get("Image") or ""))
+    actual, digest, version = inspect_image_metadata(image_id)
+    if actual != image_id:
+        raise RuntimeError("Не удалось подтвердить образ контейнера. Проверьте Docker и повторите команду")
+    return image_id, digest, version
+
+
+def inspect_current_deployment(
+    deploy_dir: Path, project: str, configured_image: str, *, cid: str | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Only a successful empty Compose query permits a mutable tag lookup."""
+    if cid is None:
+        cid = _running_container(compose_cmd(deploy_dir, project))
     if cid:
-        c_proc = run(["docker", "inspect", cid], check=False)
-        if c_proc.returncode == 0:
-            try:
-                c_info = json.loads(c_proc.stdout)[0]
-                c_image_id = str(c_info.get("Image") or "").strip()
-                if c_image_id:
-                    img_id, digest, ver = inspect_image_metadata(c_image_id)
-                    if not ver and ":" in configured_image:
-                        cand = configured_image.rsplit(":", 1)[-1]
-                        if parse_semver_tag(cand) is not None:
-                            ver = cand
-                    return img_id or c_image_id, digest, ver
-            except Exception:
-                pass
+        return _container_image(_container_info(cid))
     return inspect_image_metadata(configured_image)
 
 
@@ -3325,7 +3341,7 @@ def _write_private(path: Path, data: bytes) -> None:
         os.fsync(stream.fileno())
 
 
-def _stage_recovery(root: Path, image_id: str | None) -> None:
+def _stage_recovery(root: Path, image_id: str | None, *, build_ref: str = "") -> None:
     """Reserve the bytes for undo before any migration, even an in-place one."""
     pending = root / _PENDING
     if pending.exists() or pending.is_symlink():
@@ -3345,7 +3361,8 @@ def _stage_recovery(root: Path, image_id: str | None) -> None:
                 files[name] = [hashlib.sha256(data).hexdigest(), info.st_mode & 0o777, info.st_uid, info.st_gid]
         # Never put a configured URL, environment, user-provided path, or key in metadata.
         image = image_id if re.fullmatch(r"sha256:[a-f0-9]{64}", image_id or "") else ""
-        manifest = json.dumps({"files": files, "image": image}).encode()
+        restore_tag = bool(image and build_ref and inspect_image_metadata(build_ref)[0] == image)
+        manifest = json.dumps({"files": files, "image": image, "restore_tag": restore_tag}).encode()
         _write_private(staging / "manifest.json", manifest)
         _write_private(staging / "prepared", hashlib.sha256(manifest).digest())
         _sync_directory(staging)
@@ -3369,7 +3386,7 @@ def _finish_switch(root: Path) -> None:
     shutil.rmtree(done, ignore_errors=True)
 
 
-def _recover_locked(root: Path) -> None:
+def _recover_locked(root: Path, *, keep_first_snapshot: bool = False) -> None:
     """Idempotent recovery under .traffic.lock, including a crash during undo."""
     pending = root / _PENDING
     invalid = ValueError("Повреждён журнал обновления")
@@ -3404,6 +3421,10 @@ def _recover_locked(root: Path) -> None:
     for name, metadata in files.items():
         source, target = pending / name, root / name
         if metadata is None:
+            # A normal failed activation already saved a complete working
+            # snapshot. Keep that safety copy only on the first update.
+            if keep_first_snapshot and files["rollback.json"] is None and name not in _LIVE_FILES:
+                continue
             target.unlink(missing_ok=True)
         elif source.exists():
             digest, mode, owner, group = metadata
@@ -3419,13 +3440,14 @@ def _recover_locked(root: Path) -> None:
     _sync_directory(pending)
     saved = load_existing_defaults(root)
     project = saved.get("MTEVIL_PROJECT") or "mtevil-" + str(saved.get("config", {}).get("role") or "direct")
-    if starting:
-        configured = saved.get("MTEVIL_IMAGE")
+    configured = saved.get("MTEVIL_IMAGE")
+    if starting or state.get("restore_tag") is True:
         image = _require_image_id(image or inspect_image_metadata(configured or "")[0])
         if image and configured and "@" not in configured and not configured.startswith("sha256:"):
             # A pull may have changed a mutable tag even with an unchanged .env.
             if inspect_image_metadata(configured)[0] != image:
                 run(["docker", "image", "tag", image, configured], timeout=30)
+    if starting:
         base = compose_cmd(root, project)
         run(base + ["up", "-d", "--no-build", "--pull", "never", "--force-recreate",
                     compose_service(base)], timeout=90)
@@ -3438,12 +3460,23 @@ def _recover_locked(root: Path) -> None:
         except ValueError:
             prior = None
         tag = f"mtevil:rollback-{project}"
-        if isinstance(prior, dict) and prior.get("local_tag") == tag:
+        if configured != tag and isinstance(prior, dict) and prior.get("local_tag") == tag:
             old_image = prior.get("image_id")
             if isinstance(old_image, str) and re.fullmatch(r"sha256:[a-f0-9]{64}", old_image):
                 if inspect_image_metadata(tag)[0] != old_image and inspect_image_metadata(old_image)[0] == old_image:
                     run(["docker", "image", "tag", old_image, tag], timeout=30)
     _finish_switch(root)
+
+
+def _undo_preflight(root: Path) -> None:
+    # Called by the wizard's ExitStack before releasing the installation lock.
+    # Successful preflight already removed this journal.
+    if (root / _PENDING).exists():
+        try:
+            _recover_locked(root)
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            print(err_text("Не удалось вернуть предыдущий снимок. Проверьте Docker и место на диске, "
+                           "затем повторите команду."), file=sys.stderr)
 
 
 def recover_interrupted_update(deploy_dir: Path) -> bool:
@@ -3571,8 +3604,6 @@ def save_rollback_snapshot(
         with _publish_files(deploy_dir, staged, remove=stale):
             source_ref = prev_image_id or prev_image_ref
             tag_proc = run(["docker", "image", "tag", source_ref, rollback_tag], check=False, pass_fds=pass_fds)
-            if tag_proc.returncode != 0 and prev_image_ref and source_ref != prev_image_ref:
-                tag_proc = run(["docker", "image", "tag", prev_image_ref, rollback_tag], check=False, pass_fds=pass_fds)
             if tag_proc.returncode != 0:
                 detail = (tag_proc.stderr or tag_proc.stdout or "").strip()
                 raise RuntimeError(f"Не удалось сохранить локальный тег образа для отката ({rollback_tag}): {detail}")
@@ -3686,6 +3717,21 @@ def perform_rollback(
     # Automatic recovery already holds the update lock.
     lock = contextlib.nullcontext() if switch is not None else _traffic_lock(deploy_dir)
     try:
+        if auto_from_failed_update and switch is not None:
+            # The journal also contains the snapshot from BEFORE this attempt.
+            # Restoring only the new rollback files would replace it, leaving
+            # the running installation pinned to its own mutable rollback tag.
+            _recover_locked(deploy_dir, keep_first_snapshot=True)
+            if verify_e2e and os.environ.get("MTEVIL_SKIP_E2E_PROBE") != "1":
+                saved = load_existing_defaults(deploy_dir)
+                project = saved.get("MTEVIL_PROJECT") or "mtevil-" + str(saved.get("config", {}).get("role") or "direct")
+                ok, _ = verify_telegram_e2e(compose_cmd(deploy_dir, project), attempts=3, delay_s=2.0,
+                                            fallback_probe_image=probe_image_hint)
+                if not ok:
+                    print(err_text("После отката нет ответа Telegram. Выполните mtevilctl doctor."), file=sys.stderr)
+                    return 1
+                print(ok_text("Сквозная проверка Telegram после отката пройдена."))
+            return 0
         with lock as fd, tempfile.TemporaryDirectory(dir=deploy_dir, prefix=".restore-") as directory:
             with contextlib.ExitStack() as stack:
                 def protect(image_id):
@@ -3739,11 +3785,15 @@ def _perform_rollback(deploy_dir, staging, auto_from_failed_update, verify_e2e, 
     saved_cfg = saved.get("config") if isinstance(saved.get("config"), dict) else {}
     role = str(saved_cfg.get("role") or "direct")
     project = str(meta.get("project") or saved.get("MTEVIL_PROJECT") or f"mtevil-{role}")
+    if saved.get("MTEVIL_PROJECT") and saved["MTEVIL_PROJECT"] != project:
+        raise ValueError("Снимок относится к другому проекту Docker. Проверьте каталог установки")
+    local_tag = f"mtevil:rollback-{project}"
+    if meta.get("local_tag", local_tag) != local_tag:
+        raise ValueError("В снимке указан посторонний тег. Проверьте rollback.json")
     cur_image_cfg = str(saved.get("MTEVIL_IMAGE") or "")
     cur_image_id, _, cur_version = inspect_current_deployment(deploy_dir, project, cur_image_cfg)
 
     target_version = str(meta.get("version") or meta.get("image") or "previous")
-    local_tag = str(meta.get("local_tag") or f"mtevil:rollback-{project}")
     image_id = str(meta.get("image_id") or "").strip()
     if image_id:
         _require_image_id(image_id)
@@ -3756,9 +3806,12 @@ def _perform_rollback(deploy_dir, staging, auto_from_failed_update, verify_e2e, 
         return run(["docker", "image", "inspect", ref], check=False).returncode == 0
 
     chosen_image = local_tag
+    retag = False
     if not available(local_tag):
         if image_id and available(image_id):
-            run(["docker", "image", "tag", image_id, local_tag])
+            if local_tag == cur_image_cfg:
+                chosen_image = f"mtevil:recovered-{project}"
+            retag = True
         else:
             orig_img = str(meta.get("image") or "").strip()
             if orig_img and available(orig_img):
@@ -3773,6 +3826,8 @@ def _perform_rollback(deploy_dir, staging, auto_from_failed_update, verify_e2e, 
         print(heading(f"Откат mtevil: {from_label} -> {target_version}"))
 
     switch = protect(cur_image_id)
+    if retag:
+        run(["docker", "image", "tag", image_id, chosen_image], pass_fds=switch.pass_fds)
     try:
         for name in ("compose.yaml", ".env", "config.json"):
             data = (deploy_dir / f"{name}.rollback").read_bytes()
@@ -5151,33 +5206,32 @@ def run_status_command(deploy_dir: Path) -> int:
     base = compose_cmd(deploy_dir, project)
     svc = compose_service(base)
 
-    cid_proc = run(base + ["ps", "-q", svc], check=False)
-    cid = cid_proc.stdout.strip() if cid_proc.returncode == 0 else ""
     running = False
     health_status = "остановлен"
     uptime_str = "нет данных"
     net_mode_label = "host (--network-host)" if "network_mode: host" in compose_file.read_text(encoding="utf-8", errors="ignore") else "bridge"
 
-    if cid:
-        c_proc = run(["docker", "inspect", cid], check=False)
-        if c_proc.returncode == 0:
-            try:
-                c_info = json.loads(c_proc.stdout)[0]
-                state = c_info.get("State") or {}
-                running = bool(state.get("Running"))
-                status_raw = str(state.get("Status") or "unknown")
-                health_raw = str((state.get("Health") or {}).get("Status") or "")
-                if running:
-                    health_status = f"{health_raw} (работает)" if health_raw else f"{status_raw} (работает)"
-                    started_epoch = parse_iso_timestamp_to_epoch(str(state.get("StartedAt") or ""))
-                    if started_epoch is not None:
-                        uptime_str = format_duration_ru(max(0.0, time.time() - started_epoch))
-                else:
-                    health_status = f"остановлен ({status_raw})"
-            except Exception:
-                pass
-
-    _, _, cur_version = inspect_current_deployment(deploy_dir, project, configured_image)
+    try:
+        cid = _running_container(base)
+        if cid:
+            info = _container_info(cid)
+            _, _, cur_version = _container_image(info)
+            state = info.get("State") or {}
+            running = bool(state.get("Running"))
+            status_raw = str(state.get("Status") or "unknown")
+            health_raw = str((state.get("Health") or {}).get("Status") or "")
+            if running:
+                health_status = f"{health_raw} (работает)" if health_raw else f"{status_raw} (работает)"
+                started_epoch = parse_iso_timestamp_to_epoch(str(state.get("StartedAt") or ""))
+                if started_epoch is not None:
+                    uptime_str = format_duration_ru(max(0.0, time.time() - started_epoch))
+            else:
+                health_status = f"остановлен ({status_raw})"
+        else:
+            _, _, cur_version = inspect_image_metadata(configured_image)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        print(err_text("Не удалось проверить состояние прокси. Проверьте Docker и повторите команду."), file=sys.stderr)
+        return 1
     if not cur_version and running:
         ver_proc = run(base + ["exec", "-T", svc, "mtevil", "--version"], check=False)
         if ver_proc.returncode == 0 and ver_proc.stdout.strip():
@@ -7050,11 +7104,16 @@ def cluster_report(root: Path) -> int:
     project = str(saved.get("MTEVIL_PROJECT") or "mtevil-egress")
     base = compose_cmd(root, project)
     svc = compose_service(base)
-    cid = run(base + ["ps", "-q", svc], check=False).stdout.strip()
-    _, _, version = inspect_current_deployment(root, project, str(saved.get("MTEVIL_IMAGE") or ""))
+    try:
+        cid = _running_container(base)
+        if not cid:
+            return 1
+        _, _, version = inspect_current_deployment(root, project, str(saved.get("MTEVIL_IMAGE") or ""), cid=cid)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return 1
     data = read_container_runtime_stats(base, svc) or {}
     age = runtime_stats_age_ms(data)
-    if (not cid or not parse_semver_tag(version or "") or data.get("role") != "egress"
+    if (not parse_semver_tag(version or "") or data.get("role") != "egress"
             or age is None or age > RUNTIME_STATS_STALE_AFTER_MS
             or not valid_count(data.get("active_relays")) or type(data.get("draining")) is not bool):
         return 1
@@ -8680,6 +8739,10 @@ def _wizard(args, repo_root, deploy_dir, cli_pp_allow_from, stack, locked):
     cand_tproxy_profiles_in_volume = False
     token_written_to_volume = False
     had_backup = False
+    # A previous rollback may have left its reserved tag in .env.
+    # Never build the next candidate over the only pinned rollback image.
+    if not args.no_build and args.image == f"mtevil:rollback-{project}":
+        args.image = f"mtevil:build-{project}"
     env_text = (
         f"MTEVIL_PROJECT={project}\n"
         f"MTEVIL_IMAGE={args.image}\n"
@@ -8739,6 +8802,10 @@ def _wizard(args, repo_root, deploy_dir, cli_pp_allow_from, stack, locked):
                 deploy_dir, project, prev_image_ref
             )
             if prev_image_id:
+                # The build may move the tag. Pin now, keep the previous
+                # snapshot recoverable until the candidate passes validation.
+                _stage_recovery(deploy_dir, prev_image_id, build_ref=prev_image_ref)
+                stack.callback(_undo_preflight, deploy_dir)
                 pinned_rollback_tag = save_rollback_snapshot(
                     deploy_dir,
                     project,
@@ -8996,25 +9063,34 @@ def _wizard(args, repo_root, deploy_dir, cli_pp_allow_from, stack, locked):
             tproxy_sidecar=tproxy_sidecar_live,
             managed_caddy=managed_caddy_live,
         )
+        if pinned_rollback_tag:
+            _finish_switch(deploy_dir)
         preflight_passed = True
     finally:
-        if cand_token_in_volume:
-            remove_volume_file(cand_base, cand_token_path)
-        if cand_tproxy_profiles_in_volume:
-            remove_volume_file(cand_base, cand_tproxy_profiles)
+        # Keep Compose and its env file until the last volume operation. A
+        # failed removal must not hide the preflight error or stop cleanup.
+        incomplete = False
+        for created, path in (
+            (cand_token_in_volume, cand_token_path),
+            (cand_tproxy_profiles_in_volume, cand_tproxy_profiles),
+            (not preflight_passed and created_tproxy_token_key, "/var/lib/mtevil/tproxy-token.key"),
+            (not preflight_passed and created_proxy_secret, "/var/lib/mtevil/proxy-secret"),
+            (not preflight_passed and created_users_json, "/var/lib/mtevil/users.json"),
+        ):
+            if not created:
+                continue
+            try:
+                if not remove_volume_file(cand_base, path):
+                    incomplete = True
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                incomplete = True
+        if incomplete:
+            print(err_text("Неполная очистка тома state. Проверьте доступность Docker и содержимое "
+                           "тома перед повторной установкой."), file=sys.stderr)
         for p in (cand_compose, cand_env, cand_config, cand_tproxy_cfg, cand_tproxy_df, cand_caddyfile):
             if p.exists():
                 p.unlink()
         if not preflight_passed:
-            if created_tproxy_token_key:
-                remove_volume_file(cand_base, "/var/lib/mtevil/tproxy-token.key")
-                created_tproxy_token_key = False
-            if created_proxy_secret:
-                remove_volume_file(cand_base, "/var/lib/mtevil/proxy-secret")
-                created_proxy_secret = False
-            if created_users_json:
-                remove_volume_file(cand_base, "/var/lib/mtevil/users.json")
-                created_users_json = False
             if created_site_index:
                 idx_p = deploy_dir / "site" / "index.html"
                 if idx_p.exists():
