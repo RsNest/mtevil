@@ -1,5 +1,6 @@
 """Private adapter between the owner panel, local runtime statistics and mtevilctl."""
 import datetime
+import hashlib
 import hmac
 from http.client import HTTPException
 import json
@@ -7,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import threading
@@ -359,19 +361,47 @@ def _links(output, name, second):
             proxy = _PROXY.fullmatch(url)
             if not proxy or int(proxy[1]) > 65535:
                 continue
-            label = "Telegram"
+            label = "FakeTLS"
         elif line.startswith(f"[{name}] "):
             url = line[len(name) + 3:]
             if not _WEB.fullmatch(url):
                 continue
-            label = "WEB Proxy" if url.startswith("https://") else "WEB Proxy в приложении"
+            label = "WEB через t.me" if url.startswith("https://") else "WEB в Telegram"
         else:
             continue
         found.setdefault(label, []).append(url)
     index = 1 if second else 0
     if not found or any(len(urls) != index + 1 for urls in found.values()):
         raise PanelError("Не удалось однозначно определить ссылку пользователя. Обновите список.")
-    return {"links": [{"label": label, "url": urls[index]} for label, urls in found.items()]}
+    priority = ("WEB в Telegram", "FakeTLS", "WEB через t.me")
+    return {"links": [{"label": label, "url": found[label][index]} for label in priority if label in found]}
+
+
+def _public_check(root, domain):
+    """Read an optional owner-supplied result. No outbound request from the panel."""
+    if not domain or setup.is_ip_literal(domain):
+        return None
+    try:
+        fd = os.open(root / "public-https.json", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 256:
+                return None
+            data = _object(os.read(fd, 257).decode("ascii"))
+        finally:
+            os.close(fd)
+        if set(data) != {"checked_unix_ms", "status", "domain_sha256"}:
+            return None
+        if data["domain_sha256"] != hashlib.sha256(domain.lower().encode("ascii")).hexdigest():
+            return None
+        at, status = data["checked_unix_ms"], data["status"]
+        if type(at) is not int or not 0 < at <= int(time.time() * 1000) + 30000:
+            return None
+        if status not in ("ok", "redirect", "http_error", "dns_error", "tls_error", "network_error", "timeout"):
+            return None
+        return {"checked_unix_ms": at, "status": status}
+    except (OSError, ValueError):
+        return None
 
 
 def _doctor(report):
@@ -432,7 +462,11 @@ class Installation:
             project = saved.get("MTEVIL_PROJECT") or f"mtevil-{role}"
             if not isinstance(project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", project):
                 raise PanelError("Проверьте имя проекта Docker Compose.")
-            return role, cfg, setup.compose_cmd(self.root, project)
+            host = saved.get("MTEVIL_PUBLIC_HOST")
+            if saved.get("webproxy"):
+                tp = saved.get("tproxy_config", {})
+                host = tp.get("public_hostname") or saved.get("MTEVIL_WEBPROXY_HOST")
+            return role, cfg, setup.compose_cmd(self.root, project), _host(host)
         except (OSError, ValueError):
             raise PanelError("Не удалось прочитать конфигурацию установки.") from None
 
@@ -454,12 +488,12 @@ class Installation:
             return None
         # Only a per-session MAC crosses the HTTP boundary. Even two nodes
         # sharing a hostname can differ by a private path or by position.
-        identity = [issued, generation, policy, service, base, cfg, stamps,
+        identity = [issued, generation, policy, service, base, cfg, stamps, view["public_host"],
                     [(u["name"], u["primary"]) for u in view["users"]]]
         payload = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
         return hmac.digest(self._revision_key, payload, "sha256").hex()
 
-    def _read(self, role, cfg, base, *, logs):
+    def _read(self, role, cfg, base, public_host, *, logs):
         try:
             service = setup.compose_service(base)
         except (OSError, ValueError):
@@ -468,12 +502,13 @@ class Installation:
         if stats.get("role", role) != role:
             stats = {}
         value = _snapshot(role, cfg, running, stats, _policy(base, service, stats))
+        value["public_host"] = public_host
         value["users_supported"] = (isinstance(stats.get("users"), list)
                                     and len(value["users"]) == len(stats["users"]))
         value["revision"] = self._revision(base, service, cfg, stats, value)
         if not logs:
             return value
-        value.update(available_version=self._version, events=[])
+        value.update(available_version=self._version, events=[], public_check=_public_check(self.root, public_host))
         try:
             log = _run(base + ["logs", "--no-color", "--no-log-prefix", "--tail", "80", service], logs=True)
             if not log.returncode:
@@ -502,7 +537,7 @@ class Installation:
         if not isinstance(data, dict):
             raise PanelError("Ожидалась команда панели.")
         if data.get("action") == "doctor":
-            role, cfg, _ = self._config()
+            role, cfg, _, _ = self._config()
             proc = _run([sys.executable, "-I", str(SETUP), "--dir", str(self.root),
                          *_arguments(data, role, cfg)], timeout=45)
             report = _object(proc.stdout)
@@ -517,12 +552,12 @@ class Installation:
             raise PanelError("Не удалось получить блокировку установки. Повторите после завершения другой команды.") from None
 
     def _perform_locked(self, data, fd):
-        role, cfg, base = self._config()
+        role, cfg, base, public_host = self._config()
         argv = _arguments(data, role, cfg)
         revision = data.get("revision")
         if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision):
             raise PanelError("Нет подтверждённых данных. Обновите страницу и откройте действие заново.")
-        current = self._read(role, cfg, base, logs=False)
+        current = self._read(role, cfg, base, public_host, logs=False)
         if not current["revision"] or not hmac.compare_digest(current["revision"], revision):
             raise PanelError("Настройки изменились или данные устарели. Обновите страницу и откройте действие заново.")
         if data["action"] == "remove" and not cfg.get("secret_file") and len(current["users"]) == 1:

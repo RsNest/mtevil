@@ -5610,9 +5610,9 @@ def render_webproxy_links_output(
     # A previous installation may have left an inactive main key on the volume.
     # Match the credentials actually enabled in config.json.
     sec_path = saved_cfg.get("secret_file")
-    users_path = str(saved_cfg.get("users_file") or "/var/lib/mtevil/users.json")
+    users_path = saved_cfg.get("users_file")
     default_sec = read_volume_secret(base, sec_path) if sec_path and volume_file_exists(base, sec_path) else None
-    users_map = read_users_map_from_volume(base, users_path)
+    users_map = read_users_map_from_volume(base, users_path) if users_path else {}
 
     entries: list[tuple[str, str]] = []
     if user:
@@ -5643,12 +5643,20 @@ def render_webproxy_links_output(
     for uname, sec in entries:
         info = format_webproxy_links(host, prefix, sec)
         if multi:
-            lines.append(f"[{uname}] {info['tme']}")
             lines.append(f"[{uname}] {info['tg']}")
+            lines.append(f"[{uname}] {info['tme']}")
         else:
-            lines.append(info["tme"])
             lines.append(info["tg"])
+            lines.append(info["tme"])
     return lines
+
+
+def _external_backend(bind: str) -> bool:
+    try:
+        address = ipaddress.ip_address(bind.strip("[]"))
+    except ValueError:
+        return False
+    return not (_is_canonical_loopback_ip(address) or address.is_multicast or address.is_link_local)
 
 
 def run_link_command(
@@ -5660,6 +5668,12 @@ def run_link_command(
     dd: bool = False,
     webproxy_only: bool = False,
 ) -> int:
+    if user is not None and (all_users or not re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", user)):
+        print(err_text("Выберите одно имя через --user или запросите все ссылки через --all."), file=sys.stderr)
+        return 1
+    if webproxy_only and (dd or sni_override is not None):
+        print(err_text("Для WEB используйте --webproxy без --dd и --sni."), file=sys.stderr)
+        return 1
     check_prerequisites()
     compose_file = deploy_dir / "compose.yaml"
     env_file = deploy_dir / ".env"
@@ -5693,24 +5707,33 @@ def run_link_command(
     svc = compose_service(base)
     bind_val = str(saved.get("MTEVIL_BIND") or "").strip()
 
+    if saved.get("webproxy") and (dd or sni_override is not None) and not _external_backend(bind_val):
+        print(err_text("Для этой установки доступна только WEB-ссылка. Используйте mtevilctl link --webproxy."), file=sys.stderr)
+        return 1
     if saved.get("webproxy") and not dd and sni_override is None:
         try:
             wp_lines = render_webproxy_links_output(base, saved, user=user, all_users=all_users)
         except Exception as exc:
             print(err_text(f"Не удалось сформировать ссылку WEB Proxy: {exc}"), file=sys.stderr)
             return 1
+        if sys.stderr.isatty():
+            print("Сначала откройте tg://webproxy в актуальном Telegram.", file=sys.stderr)
+            if not webproxy_only and _external_backend(bind_val):
+                print("Если WEB не подключается, попробуйте резервную ссылку FakeTLS.", file=sys.stderr)
         print("\n".join(wp_lines))
-        if webproxy_only or bind_val in ("127.0.0.1", "::1"):
+        if webproxy_only or not _external_backend(bind_val):
             return 0
         print()
 
     server_host, pub_port = resolve_client_server_and_port(saved)
 
-    cid = run(base + ["ps", "-q", svc], check=False).stdout.strip()
-    cmd_prefix = base + (["exec", "-T", svc] if cid else ["run", "--rm", "-T", "--no-deps", svc])
-    write_prefix = base + ["run", "--rm", "-T", "--no-deps", compose_write_service(base)]
+    status = run(base + ["ps", "-q", svc], check=False)
+    if status.returncode:
+        print(err_text("Не удалось проверить контейнер. Проверьте Docker."), file=sys.stderr)
+        return 1
+    cid = status.stdout.strip()
+    cmd_prefix = base + (["exec", "-T", svc, "mtevil"] if cid else ["run", "--rm", "-T", "--no-deps", svc])
     link_args = [
-        "mtevil",
         "link",
         "--config",
         "/etc/mtevil/config.json",
@@ -5731,7 +5754,7 @@ def run_link_command(
     proc = run(cmd_prefix + link_args, check=False)
     if proc.returncode != 0 and sni_override:
         # Backward compatibility if container runs an older binary (< v0.1.5) without `mtevil link --sni`:
-        retry_args = [a for a in link_args if a not in ("--sni", sni_override)]
+        retry_args = link_args[:-2]
         retry_proc = run(cmd_prefix + retry_args, check=False)
         if retry_proc.returncode == 0:
             old_sni_hex = str(saved_cfg.get("sni") or "").encode("utf-8").hex()
@@ -5745,8 +5768,7 @@ def run_link_command(
             print("\n".join(out_lines))
             return 0
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        print(err_text(f"Не удалось сформировать ссылку: {detail}"), file=sys.stderr)
+        print(err_text("Не удалось сформировать ссылку. Проверьте имя и состояние прокси."), file=sys.stderr)
         return 1
     print(proc.stdout.strip())
     return 0
@@ -5946,6 +5968,12 @@ def _user_command(deploy_dir: Path, action: str, name: str | None, sni_override:
             return 1
     users_file = str(saved_cfg.get("users_file") or "/var/lib/mtevil/users.json")
     if not saved_cfg.get("users_file"):
+        if act in ("list", "ls"):
+            print("Именованные пользователи не настроены. Включён только основной доступ.")
+            return 0
+        if act != "add" or not name or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]{0,31}", name):
+            print(err_text("Именованные пользователи не настроены. Используйте mtevilctl users add <имя>."), file=sys.stderr)
+            return 1
         new_cfg = dict(saved_cfg)
         new_cfg["users_file"] = users_file
         replace_config(cfg_file, (json.dumps(new_cfg, indent=2) + "\n").encode())
@@ -7380,6 +7408,125 @@ def run_panel_command(deploy_dir: Path) -> int:
     return panel.main(deploy_dir)
 
 
+def _public_domain(value: str) -> str:
+    # DNS syntax only. Never resolve a supplied name or make a connection.
+    if value != value.strip() or not value.isascii():
+        raise ValueError
+    host = validate_sni(value.removesuffix(".")).lower()
+    prefix, _, suffix = host.rpartition(".")
+    if (not prefix or suffix in ("localhost", "local", "internal")
+            or not re.fullmatch(r"[a-z]{2,63}|xn--[a-z0-9-]+", suffix)):
+        raise ValueError
+    return host
+
+
+def _domain_settings(root: Path):
+    import stat
+
+    path = root / ".env"
+    if not (root / "compose.yaml").is_file() or (root / "config.json").is_symlink():
+        raise ValueError
+    cfg = json.loads((root / "config.json").read_bytes())
+    if not isinstance(cfg, dict):
+        raise ValueError
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        original = os.fstat(stream.fileno())
+        if not stat.S_ISREG(original.st_mode):
+            raise ValueError
+        lines = stream.read().decode("utf-8").splitlines(keepends=True)
+
+    settings = {}
+    host_index = None
+    for index, line in enumerate(lines):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        key = key.strip().replace("MTVEIL_", "MTEVIL_", 1)
+        if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", key):
+            raise ValueError
+        # A multiline value could contain text that looks like an assignment.
+        value = value.strip()
+        if value.startswith(("'", '"')) and (len(value) == 1 or value[-1] != value[0]):
+            raise ValueError
+        if key not in ("MTEVIL_PUBLIC_HOST", "MTEVIL_PUBLIC_PORT", "MTEVIL_PORT", "MTEVIL_BIND",
+                       "MTEVIL_WEBPROXY", "MTEVIL_WEBPROXY_HOST", "MTEVIL_MANAGED_CADDY"):
+            continue
+        if key in settings:
+            raise ValueError  # An ambiguous public address must never be edited in place.
+        settings[key] = value
+        if key == "MTEVIL_PUBLIC_HOST":
+            host_index = index
+    return cfg.get("role", "direct"), settings, lines, host_index, original
+
+
+def _domain_locked(root: Path, domain: str | None) -> int:
+    role, env, lines, index, original = _domain_settings(root)
+    if role not in ("direct", "edge"):
+        print(err_text("Публичный адрес доступен только на сервере входа direct или edge."), file=sys.stderr)
+        return 1
+    if (env.get("MTEVIL_WEBPROXY", "0") != "0" or env.get("MTEVIL_WEBPROXY_HOST")
+            or env.get("MTEVIL_MANAGED_CADDY") == "1" or os.path.lexists(root / "tproxy.json")):
+        print(err_text("Для WEB используйте mtevilctl setup --webproxy. "
+                       "Для нового домена нужен HTTPS с действующим сертификатом."), file=sys.stderr)
+        return 1
+    port_text = env.get("MTEVIL_PUBLIC_PORT") or env.get("MTEVIL_PORT") or "443"
+    if not re.fullmatch(r"[0-9]{1,5}", port_text):
+        raise ValueError
+    port = validate_port(port_text)
+    current = env.get("MTEVIL_PUBLIC_HOST") or env.get("MTEVIL_BIND", "")
+    if current:
+        if is_ip_literal(current) and "%" not in current:
+            ip = ipaddress.ip_address(current.strip("[]"))
+            current = "" if ip.is_unspecified else (f"[{ip}]" if ip.version == 6 else str(ip))
+        else:
+            current = _public_domain(current)
+    if domain is None:
+        if current:
+            print(f"Адрес в новых ссылках — {current}:{port}.")
+        else:
+            print(f"Публичный адрес не задан явно. Порт {port}.")
+        return 0
+
+    if env.get("MTEVIL_PUBLIC_HOST") != domain:
+        assignment = f"MTEVIL_PUBLIC_HOST={domain}"
+        if index is None:
+            newline = "\r\n" if lines and lines[0].endswith("\r\n") else "\n"
+            if lines and not lines[-1].endswith("\n"):
+                lines.append(newline)
+            lines.append(assignment + newline)
+        else:
+            line = lines[index]
+            lines[index] = assignment + line[len(line.rstrip("\r\n")):]
+        path = root / ".env"
+        if not os.path.samestat(original, path.lstat()):
+            raise ValueError
+        replace_config(path, "".join(lines).encode())
+    print(f"Адрес для новых ссылок — {domain}:{port}. Порт, ключи и SNI сохранены.")
+    print("Направьте DNS этого имени на тот же сервер. Доступность не проверялась.")
+    print("Старые ссылки используют прежний адрес. Новую ссылку покажет mtevilctl link "
+          "или mtevilctl link --user <имя>.")
+    return 0
+
+
+def run_domain_command(root: Path, target: str | None = None) -> int:
+    try:
+        domain = _public_domain(target) if target is not None else None
+    except ValueError:
+        print(err_text("Укажите полное DNS-имя без схемы и порта, например backup.example.org. "
+                       "Для кириллицы используйте Punycode."), file=sys.stderr)
+        return 1
+    try:
+        with _traffic_lock(root):
+            return _domain_locked(root, domain)
+    except RuntimeError:
+        print(err_text("Сейчас меняются настройки. Повторите команду позже."), file=sys.stderr)
+    except (OSError, ValueError, TypeError):
+        # Raw errors may include a private value from the environment file.
+        print(err_text("Проверьте файлы установки, права на .env и свободное место. "
+                       "Публичный адрес не изменён."), file=sys.stderr)
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Interactive Docker Compose wizard and lifecycle tool for mtevil")
     parser.add_argument(
@@ -7399,6 +7546,7 @@ def main(argv: list[str] | None = None) -> int:
             "traffic",
             "traf",
             "link",
+            "domain",
             "sni",
             "user",
             "adtag",
@@ -7409,7 +7557,7 @@ def main(argv: list[str] | None = None) -> int:
             "cluster", "history", "diagnostics", "schedule",
         ),
         default="wizard",
-        help="Action to perform: wizard (default), setup, panel, backup, restore, status, doctor, update, rollback, traffic, link, sni, user, adtag, egress, tuning",
+        help="Action to perform: wizard (default), setup, panel, backup, restore, status, doctor, update, rollback, traffic, link, domain, sni, user, adtag, egress, tuning",
     )
     parser.add_argument("extra", nargs="*", help=argparse.SUPPRESS)
     parser.add_argument("--dir", type=Path, default=None, help="Target deployment directory (default: deploy/wizard)")
@@ -7504,7 +7652,19 @@ def main(argv: list[str] | None = None) -> int:
         help="Trusted source CIDR(s) allowed to send PROXY protocol v2 headers (comma-separated or repeatable)",
     )
     # mtevilctl inserts --dir between the command and its positional operands.
+    raw = sys.argv[1:] if argv is None else argv
+    # Refuse unrelated wizard flags before argparse can echo their values.
+    offset = 2 if raw and raw[0] == "--dir" else 1 if raw and raw[0].startswith("--dir=") else 0
+    def check_domain_flags():
+        options = [arg for arg in raw if arg.startswith("-")]
+        if (sum(arg.partition("=")[0] == "--dir" for arg in options) > 1
+                or any(arg not in ("--dir", "-h", "--help") and not arg.startswith("--dir=") for arg in options)):
+            parser.error("Команда domain принимает только одно DNS-имя или вызывается без имени.")
+    if len(raw) > offset and raw[offset] == "domain":
+        check_domain_flags()
     args = parser.parse_intermixed_args(argv)
+    if args.command == "domain":
+        check_domain_flags()
     if args.command in ("backup", "restore") and len(args.extra) != 1:
         parser.error(f"Укажите один файл, например mtevilctl {args.command} proxy.gpg")
     # Commands passing args.extra wholesale validate it in their own handlers.
@@ -7514,6 +7674,7 @@ def main(argv: list[str] | None = None) -> int:
         max_args = {
             "backup": 1,
             "restore": 1,
+            "domain": 1,
             "sni": 1,
             "user": 3 if action == "weight" else 1 if action in ("list", "ls") else 2,
             "adtag": 2 if action == "set" else 1,
@@ -7547,12 +7708,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "backup" and root.absolute() == root.resolve() and not recover_interrupted_update(root):
             return 1
         return run_archive_command(root, args.command, Path(args.extra[0]))
-    if args.command in ("status", "panel", "doctor", "update", "rollback", "traffic", "traf", "link", "sni", "user", "adtag", "egress", "tuning", "flow", "multipath", "cluster", "history", "diagnostics", "schedule"):
-        deploy_dir = (args.dir or default_deploy_dir(repo_root)).resolve()
+    if args.command in ("status", "panel", "doctor", "update", "rollback", "traffic", "traf", "link", "domain", "sni", "user", "adtag", "egress", "tuning", "flow", "multipath", "cluster", "history", "diagnostics", "schedule"):
+        directory = args.dir or default_deploy_dir(repo_root)
+        deploy_dir = directory.resolve()
+        if args.command == "domain" and directory.absolute() != deploy_dir:
+            print(err_text("Укажите прямой путь к каталогу установки без символических ссылок."), file=sys.stderr)
+            return 1
         if not recover_interrupted_update(deploy_dir):
             return 1
         if args.command == "panel":
             return run_panel_command(deploy_dir)
+        if args.command == "domain":
+            return run_domain_command(deploy_dir, args.extra[0] if args.extra else None)
         if args.command == "schedule":
             return run_schedule(deploy_dir, args.extra, args.version)
         if (args.command in ("history", "diagnostics")
@@ -9250,8 +9417,9 @@ def _wizard(args, repo_root, deploy_dir, cli_pp_allow_from, stack, locked):
             saved_post = load_existing_defaults(deploy_dir)
             wp_out = render_webproxy_links_output(base, saved_post)
             print("\n" + heading("Ссылки WEB Proxy для подключения в Telegram"))
+            print("Сначала откройте tg://webproxy в актуальном Telegram.")
             print("\n".join(wp_out))
-            if bind_ip not in ("127.0.0.1", "::1"):
+            if _external_backend(bind_ip):
                 ee_link = run(
                     base
                     + [

@@ -93,6 +93,7 @@ class FakeInstallation:
 
     def __init__(self):
         self.state = fixture("normal")
+        self.state["public_check"] = {"status": "ok", "checked_unix_ms": int(datetime.now().timestamp() * 1000)}
         self.state["users"][0]["name"] = "default"
         self.lock = threading.Lock()
         self.changes = 0
@@ -124,7 +125,9 @@ class FakeInstallation:
                 case ["link", "--user", name] if user:
                     # A reserved example host with a deterministic dummy value.
                     url = f"https://t.me/proxy?server=proxy.example&port=443&secret=ee{self.keys.get(name, 1):032x}"
-                    return panel_data._links(f"{name}: {url}" + b"example.org".hex(), name, False)
+                    traditional = f"{name}: {url}" + b"example.org".hex()
+                    web = f"[{name}] tg://webproxy?server=proxy.example&secret={self.keys.get(name, 1):032x}"
+                    return panel_data._links(traditional + "\n" + web, name, False)
                 case ["flow", limit] if limit.isdigit():
                     self.state.update(flow_mbps=int(limit), flow_ceiling=int(limit), flow_auto=False)
                 case ["egress", "strategy", mode]:
