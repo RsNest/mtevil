@@ -16,13 +16,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import panel_auth
 from panel_data import Installation, PanelError
 
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/panel.js": ("panel.js", "text/javascript; charset=utf-8"),
+    "/panel_accounts.js": ("panel_accounts.js", "text/javascript; charset=utf-8"),
     "/qr.js": ("qr.js", "text/javascript; charset=utf-8"),
     "/panel.css": ("panel.css", "text/css; charset=utf-8"),
+    "/panel_accounts.css": ("panel_accounts.css", "text/css; charset=utf-8"),
     "/font.woff2": ("font.woff2", "font/woff2"),
     "/LICENSE.txt": ("LICENSE.txt", "text/plain; charset=utf-8"),
 }
@@ -48,6 +51,13 @@ ASSETS = {key: (mime, read_asset(name)) for key, (name, mime) in STATIC.items()}
 def same(value, expected: str) -> bool:
     return bool(expected and isinstance(value, str) and value.isascii()
                 and hmac.compare_digest(value, expected))
+
+
+def unique_fields(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("Duplicate JSON field")
+    return data
 
 
 class Owner:
@@ -126,10 +136,11 @@ class _Panel:
     request_queue_size = 16
     cookie = COOKIE
     secure = False
+    credentials = None
 
     def __init__(self, installation, address):
         self.installation = installation
-        self.owner = Owner(ready=not self.secure)
+        self.owner = self.credentials if self.credentials is not None else Owner(ready=not self.secure)
         self.slots = threading.BoundedSemaphore(12)
         self.logout_reply = threading.Lock()
         self.action = threading.Lock()
@@ -196,7 +207,7 @@ class PublicServer(_Panel, socketserver.ThreadingUnixStreamServer):
     secure = True
     timeout = 0.2
 
-    def __init__(self, installation, path: Path, authority: str):
+    def __init__(self, installation, path: Path, authority: str, *, credentials=None):
         # A caller supplies the canonical authority after checking the public
         # target. Only that literal authority can appear on the terminal.
         if not re.fullmatch(r"[a-z0-9.:\[\]-]+", authority):
@@ -213,6 +224,8 @@ class PublicServer(_Panel, socketserver.ThreadingUnixStreamServer):
             raise ValueError("Нужен короткий путь в закрытом каталоге панели.")
         self.authority = authority
         self.origin = "https://" + authority
+        self.credentials = credentials
+        self.login_slot = threading.BoundedSemaphore(1)
         super().__init__(installation, str(path))
         try:
             path.chmod(0o600)
@@ -269,72 +282,153 @@ class Handler(BaseHTTPRequestHandler):
         return values[0] if len(values) == 1 else ""
 
     def do_GET(self):
-        if not self.valid():
+        self.dispatch(write=False)
+
+    def do_POST(self):
+        self.dispatch(write=True)
+
+    def dispatch(self, write):
+        if not self.valid(write=write):
             return self.send_error(403)
-        if self.path in ASSETS:
+        if not write and self.path in ASSETS:
             return self.output(200, *ASSETS[self.path])
-        if self.path != "/api/state":
+        if getattr(self.server, "checking", False):
+            return self.send_error(503)
+        try:
+            if write:
+                return self.post()
+            return self.get()
+        except panel_auth.RateLimited:
+            return self.reply(429, {"error": "Слишком много попыток. Повторите позже."})
+        except panel_auth.Denied:
+            return self.send_error(401 if self.path in ("/api/login", "/api/enroll") else 403)
+        except panel_auth.Invalid as exc:
+            return self.reply(400, {"error": str(exc)})
+        except Exception:
+            if self.server.credentials is None:
+                raise
+            return self.reply(503, {"error": "Панель временно недоступна. Повторите позже."})
+
+    def authorization(self):
+        keys = self.headers.get_all("X-Mtevil-Csrf", [])
+        if len(keys) == 1:
+            pair = self.session(), keys[0]
+            if self.server.owner.verify(*pair):
+                return pair
+        return None
+
+    def get(self):
+        manager = self.server.credentials
+        if not (self.path == "/api/state" or (self.path == "/api/auth" and self.server.secure)
+                or (self.path == "/api/accounts" and manager is not None)):
             return self.send_error(404)
         if self.headers.get_all("X-Mtevil-Request") != ["panel"]:
             return self.send_error(403)
-        keys = self.headers.get_all("X-Mtevil-Csrf", [])
-        if len(keys) != 1 or not self.server.owner.verify(self.session(), keys[0]):
+        if self.path == "/api/auth":
+            return self.reply(200, {"mode": "password" if manager is not None else "link"})
+        auth = self.authorization()
+        if not auth:
             return self.send_error(401)
-        snapshot = self.server.snapshot()
-        if not self.server.owner.verify(self.session(), keys[0]):
+        if self.path == "/api/accounts":
+            result = manager.accounts(*auth)
+        else:
+            result = {"state": self.server.snapshot()}
+            if manager is not None:
+                # Identity belongs to the request, never to the shared snapshot.
+                result["account"] = manager.identity(*auth)
+                if result["account"] is None:
+                    return self.send_error(401)
+        if not self.server.owner.verify(*auth):
             return self.send_error(401)
-        self.reply(200, {"state": snapshot})
+        self.reply(200, result)
 
-    def do_POST(self):
-        if not self.valid(write=True):
-            return self.send_error(403)
-        if self.path not in ("/api/session", "/api/action", "/api/logout"):
+    def post(self):
+        manager = self.server.credentials
+        public = ("/api/session",) if manager is None else ("/api/login", "/api/enroll")
+        if (self.path not in public and self.path not in ("/api/action", "/api/logout")
+                and not (self.path == "/api/accounts" and manager is not None)):
             return self.send_error(404)
+        if manager is not None and self.headers.get_all("X-Mtevil-Request") != ["panel"]:
+            return self.send_error(403)
         sizes = self.headers.get_all("Content-Length", [])
         if (len(sizes) != 1 or len(sizes[0]) > 5 or not sizes[0].isascii()
                 or not sizes[0].isdigit() or not 1 <= int(sizes[0]) <= LIMIT):
             return self.send_error(413)
         if self.headers.get_all("Content-Type") != ["application/json"]:
             return self.send_error(415)
-        if self.path != "/api/session":
-            tokens = self.headers.get_all("X-Mtevil-Csrf", [])
-            if len(tokens) != 1 or not self.server.owner.verify(self.session(), tokens[0]):
+        if self.path not in public:
+            auth = self.authorization()
+            if not auth:
                 return self.send_error(403)
         try:
             raw = self.rfile.read(int(sizes[0]))
             if len(raw) != int(sizes[0]):
                 return self.send_error(400)
-            data = json.loads(raw.decode("utf-8"))
+            data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
             if not isinstance(data, dict):
                 return self.send_error(400)
         except (ValueError, RecursionError):
             return self.send_error(400)
+        if self.path in ("/api/login", "/api/enroll"):
+            return self.sign_in(data)
         if self.path == "/api/session":
             exchanged = self.server.owner.exchange(data.get("token"))
             if not exchanged:
                 return self.send_error(401)
             cookie, csrf = exchanged
             return self.reply(200, {"csrf": csrf}, cookie)
-        if not self.server.owner.verify(self.session(), tokens[0]):
+        if not self.server.owner.verify(*auth):
             return self.send_error(403)
         if self.path == "/api/logout":
+            if manager is not None:
+                manager.logout(*auth)
+                return self.reply(200, {"ok": True}, "")
             with self.server.logout_reply:
                 self.server.owner.logout()
                 return self.reply(200, {"ok": True}, "")
+        if self.path == "/api/accounts":
+            # A successful change may revoke this very session.
+            return self.reply(200, manager.change(*auth, data))
+        if manager is not None and not manager.authorize(*auth, data):
+            return self.send_error(403)
         try:
             result = self.server.perform(data)
         except PanelError as exc:
             return self.reply(400, {"error": str(exc)})
         except Exception:
             return self.reply(503, {"error": "Команда не завершилась. Проверьте состояние прокси в терминале."})
-        if self.server.secure and not self.server.owner.verify(self.session(), tokens[0]):
+        if self.server.secure and not self.server.owner.verify(*auth):
             return self.send_error(403)
         self.reply(200, result)
+
+    def sign_in(self, data):
+        enroll = self.path == "/api/enroll"
+        keys = {"login", "password"} if enroll else {"login", "password", "code"}
+        if data.keys() != keys or not all(isinstance(value, str) for value in data.values()):
+            return self.send_error(400)
+        # Bound costly password checks without blocking existing sessions.
+        if not self.server.login_slot.acquire(False):
+            raise panel_auth.RateLimited()
+        try:
+            if enroll:
+                result = self.server.owner.enroll(data["login"], data["password"])
+            else:
+                result = self.server.owner.login(data["login"], data["password"], data["code"])
+        finally:
+            self.server.login_slot.release()
+        if result is None:
+            return self.send_error(401)
+        if enroll:
+            return self.reply(200, result)
+        cookie, csrf = result
+        self.reply(200, {"csrf": csrf}, cookie)
 
 
 def serve_public(server: PublicServer) -> int:
     """Call only after TLS is ready. Never write the bearer URL to a pipe."""
     with server:
+        if server.credentials is not None:
+            return 1
         try:
             if not sys.stdout.isatty():
                 return 1

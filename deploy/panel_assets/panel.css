@@ -218,3 +218,69 @@ footer{padding-top:12px}
 #reading{font-size:11px}
 .meta{flex-wrap:wrap}
 }
+
+/* Until the server confirms the session, only the brand and sign-in controls exist on screen. */
+.locked{min-height:100vh;min-height:100svh;display:grid;align-content:center;justify-items:center;gap:20px;padding:24px 16px}
+.locked header,#access{width:min(420px,100%);min-width:0}
+.locked header{background:none;border:0}
+.locked .bar{width:100%;height:auto}
+.locked nav,.locked .tools>:not(#theme),.locked .skip,.locked #main,.locked #notice{display:none}
+#access .box{padding:32px}
+#access h1{font-size:27px}
+.endpoint{display:flex;align-items:center;gap:6px;color:var(--muted);margin:8px 0 24px;overflow-wrap:anywhere}
+.endpoint svg{width:16px;height:16px;color:var(--green)}
+#login-form,#enrollment,#auth-retry{display:grid;gap:20px;grid-template-columns:100%}
+#login-form label{display:block;font-weight:550;margin-bottom:8px}
+#login-form input{font-size:16px;min-height:46px;border-color:color-mix(in srgb,var(--muted) 65%,var(--stroke))}
+#login-form input:focus{border-color:var(--green);outline:1px solid var(--green);outline-offset:0}
+.password-field{position:relative}
+#password{padding-right:48px}
+#reveal{position:absolute;inset:2px 2px 2px auto;width:42px}
+.code-label{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0 8px}
+#enroll{font-size:13px;color:var(--green);min-height:28px;padding:0 2px;margin-bottom:8px}
+#enroll:not(:disabled):hover{background:none;text-decoration:underline}
+#code{letter-spacing:.32em;font-variant-numeric:tabular-nums}
+#code::placeholder{letter-spacing:normal}
+#signin{min-height:46px;font-size:16px;margin-top:4px}
+#login-error{color:var(--bad);text-wrap:pretty}
+#login-error:empty{display:none}
+#access summary{cursor:pointer;width:fit-content;padding:8px 0}
+#access summary:hover{color:var(--text)}
+#recovery{color:var(--muted);text-align:center;margin:12px auto 0;font-size:13px}
+#recovery summary{margin:auto}
+#recovery code{display:block;color:var(--text);margin-top:4px}
+#enrollment{gap:12px;font-size:13px;text-align:center;background:var(--bg);border-radius:var(--small);padding:16px}
+#enrollment summary{color:var(--green);margin:auto}
+#enroll-key{display:block;overflow-wrap:anywhere;user-select:all;letter-spacing:.08em}
+#enroll-qr{width:min(100%,216px)}
+#account{gap:8px;text-align:left;padding:4px 8px}
+#account-login,#account-role{display:block}
+#account-login{max-width:15ch;text-overflow:ellipsis;overflow:hidden}
+#account-role{color:var(--muted);font-size:12px;font-weight:450}
+#account svg{color:var(--muted);width:16px}
+@media(max-width:1050px){
+.bar:has(#account:not([hidden])) nav a:nth-child(2){display:none}
+}
+@media(max-width:900px){
+.bar:has(#account:not([hidden])) nav{display:none}
+}
+@media(max-width:610px){
+#account:not([hidden])+.bordered{padding:0;width:36px;font-size:0;gap:0}
+#account:not([hidden])+.bordered span{display:inline-flex}
+#account-login{max-width:10ch}
+#account{padding:0;gap:4px}
+}
+@media(max-width:450px){
+.locked{gap:16px;padding:20px 12px}
+#access .box{padding:24px 20px}
+#access h1{font-size:25px}
+#login-form{gap:16px}
+#account-login{max-width:9ch}
+#account{font-size:13px}
+#account svg{display:none}
+#account:not([hidden])+.bordered{display:none}
+}
+@media(max-width:350px){
+#access .box{padding:20px 16px}
+#account-role{font-size:11px}
+}

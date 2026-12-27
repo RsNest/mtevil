@@ -1,0 +1,38 @@
+#accounts-modal{width:min(496px,100% - 24px)}
+#accounts-modal>.line{gap:8px}
+#accounts-title{flex:1;outline:none}
+#account-back svg{transform:rotate(180deg)}
+#account-content,#account-form,.account-options{display:grid;grid-template-columns:100%;gap:16px}
+#account-content{margin-top:16px}
+#account-form label{margin-bottom:6px;font-weight:550}
+#account-form .hint{margin-top:6px}
+#account-form>.hint{margin:0}
+#account-form input,#account-form select{min-height:44px;border-color:color-mix(in srgb,var(--muted) 65%,var(--stroke))}
+#account-result,#account-error{margin-top:12px;overflow-wrap:anywhere}
+#account-result{color:var(--green)}
+#account-error{color:var(--bad)}
+#account-result:empty,#account-error:empty,.account-list:empty{display:none}
+#account-content button{white-space:normal;min-height:44px}
+#account-content .account-row,.account-identity{display:flex;align-items:center;text-align:left;width:100%;min-width:0;gap:12px}
+#account-content .account-row{padding:12px 4px;gap:8px}
+#account-content #account-self{background:var(--soft);padding:12px}
+#account-self .initial{background:var(--panel);color:var(--green)}
+#account-self:hover .account-name{color:var(--green)}
+.account-identity>span:nth-child(2){min-width:0}
+.account-name{display:block;font-weight:580;overflow-wrap:anywhere}
+.account-state{margin-left:auto;font-size:12px;font-weight:500;max-width:128px;text-align:right;flex-shrink:0}
+.account-arrow{color:var(--muted);font-size:22px;font-weight:400}
+.account-heading{flex-wrap:wrap;font-size:13px;gap:8px}
+.account-list{max-height:min(350px,40dvh);overflow-y:auto;padding:4px}
+.account-list .account-row+.account-row{border-top:1px solid var(--hair);border-radius:0}
+.account-list .account-row:focus-visible{outline-offset:-2px}
+.account-options{gap:10px}
+@media(max-width:500px){
+#accounts-modal{padding:16px}
+#accounts-modal h2{font-size:19px}
+#account-content .account-row{padding-block:10px}
+.account-identity{display:grid;grid-template-columns:32px minmax(0,1fr);gap:4px 10px}
+.account-identity .initial{grid-row:1/3;align-self:start;margin-top:4px}
+.account-state{grid-column:2;max-width:none;text-align:left;margin:0}
+.account-heading .primary{padding:8px 12px}
+}

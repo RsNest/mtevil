@@ -93,8 +93,10 @@ show_help() {
   mtevilctl doctor --media 30  Измерить трафик всех подключений за 30 секунд
   mtevilctl doctor --all-dcs   Проверить Telegram DC 1–5 и время ответа
   mtevilctl doctor [--json]   Проверить HTTPS, Telegram DC 2 и счётчики соединений
-  mtevilctl panel             Открыть панель и получить одноразовую ссылку
+  mtevilctl panel             Открыть панель в выбранном режиме
   mtevilctl panel setup       Выбрать SSH, HTTPS по IP или по домену
+  mtevilctl panel auth        Создать или восстановить администратора с 2FA
+  mtevilctl panel serve       Запустить HTTPS с логином, паролем и 2FA
   mtevilctl panel status      Проверить шлюз и срок действия сертификата
   mtevilctl panel ssh         Открыть панель только через SSH
   mtevilctl panel disable     Отключить публичный вход и освободить порты

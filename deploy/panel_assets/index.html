@@ -3,13 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Обзор сети · mtevil</title>
+<title>mtevil</title>
 <link rel="preload" href="/font.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/panel.css">
+<link rel="stylesheet" href="/panel_accounts.css">
 <script src="/panel.js" defer></script>
 <script src="/qr.js" defer></script>
+<script src="/panel_accounts.js" defer></script>
 </head>
-<body>
+<body class="locked">
 <a class="skip" href="#main">К содержимому</a>
 <header><div class="page bar">
 <div class="brand"><svg aria-hidden="true" width="31" height="27" viewBox="0 0 34 29" fill="none" stroke="currentColor" stroke-width="5.3" stroke-linecap="round"><path d="M3 25V10a7 7 0 0 1 14 0v15M17 10a7 7 0 0 1 14 0v6M31 25v.2"/></svg>mtevil</div>
@@ -19,11 +21,40 @@
 <button data-action="system" id="system">Система</button>
 </nav>
 <div class="tools">
+<button id="account" hidden aria-haspopup="dialog"><span><span id="account-login"></span><span id="account-role"></span></span><span data-icon="down"></span></button>
 <button class="bordered" data-action="doctor" title="Проверить работу прокси"><span data-icon="pulse"></span>Проверить</button>
 <button class="icon" data-action="theme" id="theme" aria-label="Светлая тема"></button>
 <button class="icon" data-action="logout" title="Выйти" aria-label="Выйти"><span data-icon="exit"></span></button>
 </div>
 </div></header>
+<main id="access" hidden>
+<div class="box">
+<h1>Вход в панель</h1>
+<p class="endpoint"><span data-icon="lock"></span><span id="login-host"></span></p>
+<form id="login-form" method="post" novalidate hidden>
+<div><label for="login">Логин</label>
+<input id="login" name="login" autocomplete="username" autocapitalize="none" spellcheck="false" required></div>
+<div><label for="password">Пароль</label>
+<div class="password-field"><input id="password" name="password" type="password" autocomplete="current-password" required>
+<button id="reveal" type="button" class="icon" aria-label="Показать пароль"><span data-icon="eye"></span></button></div></div>
+<div id="enrollment" hidden>
+<p>Отсканируйте QR-код в приложении для двухфакторной аутентификации.</p>
+<canvas id="enroll-qr" class="qr" role="img" aria-label="QR-код для настройки 2FA"></canvas>
+<details id="manual"><summary>Ввести ключ вручную</summary><code id="enroll-key"></code></details>
+<button type="button" class="bordered" id="hide-key">Скрыть ключ и QR-код</button>
+</div>
+<div><div class="code-label"><label for="code">Код из приложения</label>
+<button id="enroll" type="button">Настроить 2FA</button></div>
+<input id="code" name="code" inputmode="numeric" pattern="[0-9]{6}" autocomplete="one-time-code" placeholder="6 цифр" required></div>
+<p id="login-error" role="alert"></p>
+<button type="submit" class="primary" id="signin">Войти <span data-icon="arrow"></span></button>
+</form>
+<div id="auth-retry" hidden><p role="alert">Не удалось подключиться к панели.</p>
+<button type="button" class="bordered" id="retry">Повторить</button></div>
+</div>
+<details id="recovery"><summary>Как восстановить доступ?</summary>
+<p>В терминале сервера выполните команду <code>mtevilctl panel auth</code></p></details>
+</main>
 <main id="main" class="page" tabindex="-1">
 <section class="heading" aria-label="Состояние прокси">
 <div><h1 id="health" aria-live="polite">Получаем данные…</h1><p id="advice"></p></div>
@@ -64,5 +95,13 @@
 <dialog id="modal" aria-labelledby="title"><div class="line"><h2 id="title"></h2>
 <button class="icon" data-action="close" aria-label="Закрыть"><span data-icon="x"></span></button></div>
 <div id="detail"></div><p id="error" role="alert"></p></dialog>
+<dialog id="accounts-modal" aria-labelledby="accounts-title">
+<div class="line"><button type="button" class="icon" id="account-back" aria-label="Назад" hidden><span data-icon="arrow"></span></button>
+<h2 id="accounts-title" tabindex="-1"></h2>
+<button type="button" class="icon" id="accounts-close" aria-label="Закрыть"><span data-icon="x"></span></button></div>
+<p id="account-result" role="status"></p>
+<div id="account-content"></div>
+<p id="account-error" role="alert"></p>
+</dialog>
 <div id="notice" role="status"></div>
 </body></html>

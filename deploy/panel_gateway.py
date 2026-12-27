@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 
+import panel_auth
 import setup
 
 IMAGE = "caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
@@ -389,7 +390,7 @@ def prompt(root):
     cfg = {"kind": kind, "host": host, "port": port, "id": secrets.token_hex(16)}
     print(f"Панель по адресу https://{authority(cfg)}. Caddy займёт TCP 80 и {port}.")
     print("Адрес передаётся в Let's Encrypt и станет публичным в журналах сертификатов.")
-    print("Caddy остаётся запущенным для продления. Ссылка входа выдаётся командой mtevilctl panel.")
+    print("Caddy остаётся запущенным для продления. Для входа по паролю и 2FA выполните mtevilctl panel auth.")
     if not setup.ask_yes_no("Открыть HTTPS и запросить сертификат?", default=False):
         return None
     return cfg
@@ -403,20 +404,38 @@ def disable(directory, cfg):
     print("Публичный вход отключён. Сертификаты сохранены. Для входа используйте mtevilctl panel.")
 
 
-def open_session(directory, cfg, root, panel):
-    if not sys.stdout.isatty():
+def open_session(directory, cfg, root, panel, *, require_accounts=False):
+    accounts = panel_auth.Accounts(directory) if require_accounts or panel_auth.required(directory) else None
+    if accounts is None and not sys.stdout.isatty():
         raise SetupError("Откройте панель в терминале. Одноразовую ссылку нельзя записывать в журнал.")
     path = socket_path(directory)
     private_folder(path.parent)
     if path.is_symlink() or (path.exists() and not path.is_socket()):
         raise SetupError("Проверьте содержимое закрытого каталога .panel-https/run.")
     path.unlink(missing_ok=True)
-    with panel.PublicServer(panel.Installation(root), path, authority(cfg)) as server:
+    with panel.PublicServer(panel.Installation(root), path, authority(cfg), credentials=accounts) as server:
         try:
+            server.checking = True
             verify_public(cfg, server, panel)
+            server.checking = False
+            if accounts is not None:
+                print("Вход по логину, паролю и 2FA доступен. Для остановки нажмите Ctrl+C.", flush=True)
+                try:
+                    server.serve_forever()
+                except KeyboardInterrupt:
+                    pass
+                return 0
             return panel.serve_public(server)
         finally:
             path.unlink(missing_ok=True)
+
+
+def instructions(directory):
+    if panel_auth.required(directory):
+        print("Настроены учётные записи и 2FA. Запуск панели — mtevilctl panel serve.")
+    else:
+        print("Для одноразовой ссылки выполните mtevilctl panel.")
+        print("Для входа по логину, паролю и 2FA выполните mtevilctl panel auth.")
 
 
 def control(root, action, panel):
@@ -425,6 +444,23 @@ def control(root, action, panel):
         return panel.main(root)
     if action in ("setup", "install") and not sys.stdin.isatty():
         raise SetupError("Для настройки HTTPS нужен интерактивный терминал. Выполните mtevilctl panel setup.")
+    # Status does not modify the installation and must work during a long-lived session.
+    if action == "status":
+        if directory.exists() or directory.is_symlink():
+            private_folder(directory)
+        cfg = load(directory)
+        if not cfg:
+            print("Публичный вход выключен. Для настройки выполните mtevilctl panel setup.")
+            return 0
+        print(f"Адрес панели https://{authority(cfg)}")
+        existing = find_owned(cfg)
+        if not existing or existing[1] != "running":
+            raise SetupError("Шлюз остановлен. Для запуска выполните mtevilctl panel.")
+        current_image(existing[0])
+        wait_tls(cfg, timeout=0)
+        print("Шлюз отвечает.")
+        instructions(directory)
+        return 0
     with locked(directory):
         cfg = load(directory)
         if action in ("setup", "install"):
@@ -436,40 +472,43 @@ def control(root, action, panel):
                 print("Панель доступна только через SSH. Для запуска выполните mtevilctl panel.")
                 return 0
         if not cfg:
+            if action in ("auth", "serve"):
+                raise SetupError("Для учётных записей нужен HTTPS. Сначала выполните mtevilctl panel setup.")
             if action:
                 print("Публичный вход выключен. Для настройки выполните mtevilctl panel setup.")
                 return 0
         elif action == "disable":
             disable(directory, cfg)
             return 0
+        elif action == "auth":
+            panel_auth.configure(directory)
+            instructions(directory)
+            return 0
         else:
-            if not action and not sys.stdout.isatty():
+            require_accounts = panel_auth.required(directory)
+            if action == "serve" and not require_accounts:
+                raise SetupError("Сначала настройте администратора через mtevilctl panel auth.")
+            if not action and not sys.stdout.isatty() and not require_accounts:
                 raise SetupError("Запустите mtevilctl panel в терминале без перенаправления вывода.")
             print(f"Адрес панели https://{authority(cfg)}")
-            if action == "status":
-                existing = find_owned(cfg)
-                if not existing or existing[1] != "running":
-                    raise SetupError("Шлюз остановлен. Для запуска выполните mtevilctl panel.")
-                current_image(existing[0])
-                wait_tls(cfg, timeout=0)
-                print("Шлюз отвечает. Для одноразовой ссылки выполните mtevilctl panel.")
-                return 0
             ensure_gateway(directory, cfg)
             print("Проверяем сертификат. Первый выпуск может занять до 90 секунд.", flush=True)
             wait_tls(cfg)
-            if action:
-                print("HTTPS настроен. Для одноразовой ссылки выполните mtevilctl panel.")
+            if action in ("setup", "install"):
+                print("HTTPS настроен.")
+                instructions(directory)
                 return 0
-            print("Проверяем доступ по публичному адресу. Откройте полную ссылку в течение пяти минут.")
-            print("Не пересылайте её. Оставьте команду работать. Для завершения сеанса нажмите Ctrl+C.")
-            return open_session(directory, cfg, root, panel)
+            if not require_accounts:
+                print("Проверяем доступ по публичному адресу. Откройте полную ссылку в течение пяти минут.")
+                print("Не пересылайте её. Оставьте команду работать. Для завершения сеанса нажмите Ctrl+C.")
+            return open_session(directory, cfg, root, panel, require_accounts=require_accounts)
     return panel.main(root)
 
 
 def run(root, action, panel):
     try:
         return control(root, action, panel)
-    except SetupError as exc:
+    except (SetupError, panel_auth.Invalid) as exc:
         print(str(exc), file=sys.stderr)
     except (OSError, RuntimeError, ValueError):
         print("Не удалось открыть панель. Проверьте место на диске и права на .panel-https.", file=sys.stderr)
