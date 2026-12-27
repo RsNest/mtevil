@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Обзор сети · mtevil</title>
+<link rel="preload" href="/font.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/panel.css">
+<script src="/panel.js" defer></script>
+<script src="/qr.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">К содержимому</a>
+<header><div class="page bar">
+<div class="brand"><svg aria-hidden="true" width="31" height="27" viewBox="0 0 34 29" fill="none" stroke="currentColor" stroke-width="5.3" stroke-linecap="round"><path d="M3 25V10a7 7 0 0 1 14 0v15M17 10a7 7 0 0 1 14 0v6M31 25v.2"/></svg>mtevil</div>
+<nav aria-label="Панель">
+<a href="#main" aria-current="page">Обзор сети</a>
+<a href="#people">Пользователи</a>
+<button data-action="system" id="system">Система</button>
+</nav>
+<div class="tools">
+<button class="bordered" data-action="doctor" title="Проверить работу прокси"><span data-icon="pulse"></span>Проверить</button>
+<button class="icon" data-action="theme" id="theme" aria-label="Светлая тема"></button>
+<button class="icon" data-action="logout" title="Выйти" aria-label="Выйти"><span data-icon="exit"></span></button>
+</div>
+</div></header>
+<main id="main" class="page" tabindex="-1">
+<section class="heading" aria-label="Состояние прокси">
+<div><h1 id="health" aria-live="polite">Получаем данные…</h1><p id="advice"></p></div>
+<div class="meta"><span id="mode"></span><span id="fresh"></span></div>
+</section>
+<div id="dash" hidden>
+<section class="metrics" aria-label="Текущие показатели">
+<div><div class="label"><span data-icon="links"></span>Соединения</div><div class="value" id="active"></div></div>
+<div><div class="label"><span data-icon="gauge"></span>К клиентам <button class="edit" aria-label="Настроить скорость" data-action="flow"><span data-icon="tune"></span></button></div><div class="value" id="speed"></div></div>
+<div><div class="label"><span data-icon="server"></span><span id="scope">Выходы</span></div><div class="value" id="counts"></div></div>
+</section>
+<div class="layout">
+<section class="box chart" aria-labelledby="graph-title">
+<div class="line"><h2 id="graph-title">Трафик сети</h2>
+<div id="ranges" role="group" aria-label="Период графика"><button data-range="60" aria-pressed="true">1 ч</button><button data-range="1440" aria-pressed="false">24 ч</button><button data-range="30" aria-pressed="false">30 дней</button></div></div>
+<div class="legend"><span>К клиентам</span><span>От клиентов</span><span>Мбит/с</span></div>
+<div id="plot"><canvas id="graph" tabindex="0" role="img" aria-label="Скорость сети. Выбирайте точку стрелками"></canvas><p class="empty" id="nochart"></p></div>
+<output id="reading" for="graph"></output>
+</section>
+<section class="box routes" aria-labelledby="nodes-title">
+<div class="line"><h2 id="nodes-title">Выходы</h2><button class="subtle" data-action="strategy" id="strategy"></button></div>
+<div id="nodes" role="region" aria-label="Результаты проверки серверов"></div>
+</section>
+</div>
+<section class="box" id="people" aria-labelledby="people-title">
+<div class="line"><h2 id="people-title">Пользователи <span id="total"></span></h2>
+<div class="controls">
+<label class="search"><span data-icon="search"></span><input id="query" type="search" autocomplete="off" placeholder="Поиск по имени" aria-label="Поиск по имени"></label>
+<button class="primary" data-action="add"><span data-icon="plus"></span>Добавить</button>
+</div></div>
+<div id="labels" class="row"><button data-sort="name">Имя</button><button data-sort="active">Соединения</button><button data-sort="rate">Мбит/с</button><button data-sort="day">За 24 ч</button><button data-sort="month">За 30 дней</button><span>Вес</span><span></span></div>
+<div id="users"></div>
+<div id="pager"></div>
+</section>
+</div>
+<footer><span id="version"></span><button data-action="system"><span data-icon="server"></span>Система и события</button></footer>
+</main>
+<dialog id="modal" aria-labelledby="title"><div class="line"><h2 id="title"></h2>
+<button class="icon" data-action="close" aria-label="Закрыть"><span data-icon="x"></span></button></div>
+<div id="detail"></div><p id="error" role="alert"></p></dialog>
+<div id="notice" role="status"></div>
+</body></html>

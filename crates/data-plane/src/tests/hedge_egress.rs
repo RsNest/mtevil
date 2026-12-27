@@ -519,24 +519,21 @@ async fn inv10_f24_background_probe_separates_transport_negative_ack_and_positiv
     EgressHealth::apply_background_probe(
         &health,
         0,
-        2,
-        BackgroundProbeOutcome::PositiveAck,
+        EgressCheck::new(2, BackgroundProbeOutcome::PositiveAck, Duration::ZERO),
         base,
         max,
     );
     EgressHealth::apply_background_probe(
         &health,
         0,
-        4,
-        BackgroundProbeOutcome::PositiveAck,
+        EgressCheck::new(4, BackgroundProbeOutcome::PositiveAck, Duration::ZERO),
         base,
         max,
     );
     EgressHealth::apply_background_probe(
         &health,
         0,
-        -2,
-        BackgroundProbeOutcome::NegativeAck,
+        EgressCheck::new(-2, BackgroundProbeOutcome::NegativeAck, Duration::ZERO),
         base,
         max,
     );
@@ -560,8 +557,7 @@ async fn inv10_f24_background_probe_separates_transport_negative_ack_and_positiv
     EgressHealth::apply_background_probe(
         &health,
         0,
-        -2,
-        BackgroundProbeOutcome::PositiveAck,
+        EgressCheck::new(-2, BackgroundProbeOutcome::PositiveAck, Duration::ZERO),
         base,
         max,
     );
@@ -571,8 +567,7 @@ async fn inv10_f24_background_probe_separates_transport_negative_ack_and_positiv
     EgressHealth::apply_background_probe(
         &health,
         0,
-        -2,
-        BackgroundProbeOutcome::TransportFailure,
+        EgressCheck::new(-2, BackgroundProbeOutcome::TransportFailure, Duration::ZERO),
         base,
         max,
     );
@@ -823,5 +818,67 @@ async fn inv10_f32_egress_long_download_exceeding_idle_survives_while_true_idle_
     let _ = timeout(Duration::from_secs(2), srv).await;
     dc_task.abort();
     silent_dc_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn inv10_panel_empty_health_is_not_a_failed_session_but_truncated_header_is() -> Result<()> {
+    let l = TcpListener::bind("127.0.0.1:0").await?;
+    let security = EgressRuntimeSecurity::new(EgressSecurityConfig::default_for(16));
+    let c = Arc::new(telemetry::Counters::default());
+    for bytes in [b"".as_slice(), b"MT".as_slice()] {
+        let mut client = TcpStream::connect(l.local_addr()?).await?;
+        let (socket, peer) = l.accept().await?;
+        client.write_all(bytes).await?;
+        client.shutdown().await?;
+        let result = egress_connection(
+            socket,
+            peer.ip(),
+            &HashMap::new(),
+            &[7; 16],
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            c.clone(),
+            &security,
+        )
+        .await;
+        assert_eq!(result.is_ok(), bytes.is_empty());
+    }
+    assert_eq!(c.egress_preface_aborted.load(Relaxed), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn inv10_panel_health_does_not_inflate_transfer_counters() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let c = Arc::new(telemetry::Counters::default());
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(serve_egress_with_security(
+        listener,
+        Arc::new(HashMap::new()),
+        [9; 16],
+        16,
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        Duration::from_secs(1),
+        c.clone(),
+        EgressSecurityConfig::default_for(16),
+        async move {
+            let _ = rx.await;
+        },
+    ));
+    drop(TcpStream::connect(addr).await?);
+    timeout(Duration::from_secs(2), async {
+        while c.egress_preface_aborted.load(Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let _ = tx.send(());
+    task.await??;
+    assert_eq!(c.completed.load(Relaxed), 0);
+    assert_eq!(c.failed.load(Relaxed), 0);
+    assert_eq!(c.active.load(Relaxed), 0);
     Ok(())
 }

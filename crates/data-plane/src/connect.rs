@@ -3,7 +3,7 @@ use crate::alerts::emit_edge_route_alert;
 use crate::config;
 use crate::config::{Config, EgressStrategy, Role};
 use crate::egress_health::{
-    AckTimeoutEscalation, EdgeRouteState, EgressAttemptClaim, EgressHealth,
+    AckTimeoutEscalation, DcCheck, EdgeRouteState, EgressAttemptClaim, EgressHealth,
 };
 use crate::relay::TlsReader;
 use crate::serve::configure_tcp_socket;
@@ -554,9 +554,9 @@ pub(crate) async fn run_dc_reachability_check_once(
     overrides: &HashMap<i16, Vec<SocketAddr>>,
     counters: &telemetry::Counters,
     per_target_limit: Duration,
+    period: Duration,
 ) -> (usize, usize) {
     use std::sync::atomic::Ordering::Relaxed;
-    let mut targets: Vec<(i16, SocketAddr)> = Vec::new();
     let mut ids: Vec<i16> = dcs.keys().copied().collect();
     for &id in overrides.keys() {
         if !ids.contains(&id) && dcs.contains_key(&id.abs()) {
@@ -564,36 +564,55 @@ pub(crate) async fn run_dc_reachability_check_once(
         }
     }
     ids.sort();
-    for id in ids {
-        for addr in lookup_dc_candidates_with_overrides(dcs, overrides, id, 0) {
-            if !targets.iter().any(|(_, a)| *a == addr) {
-                targets.push((id, addr));
-            }
-        }
-    }
     let mut ok_count = 0usize;
     let mut fail_count = 0usize;
-    let mut checks = Vec::with_capacity(targets.len());
-    for (dc_id, addr) in targets {
-        let t0 = Instant::now();
-        let reachable = timeout(per_target_limit, TcpStream::connect(addr))
-            .await
-            .is_ok_and(|res| res.is_ok());
-        let rtt_ms = t0.elapsed().as_millis() as u64;
-        if reachable {
-            ok_count += 1;
-            counters.dc_self_check_ok.fetch_add(1, Relaxed);
-        } else {
-            fail_count += 1;
-            counters.dc_self_check_failed.fetch_add(1, Relaxed);
+    let mut checks = Vec::new();
+    let mut tested = HashMap::<SocketAddr, DcCheck>::new();
+    let mut by_dc = Vec::with_capacity(ids.len());
+    for dc in ids {
+        let mut selected: Option<DcCheck> = None;
+        for addr in lookup_dc_candidates_with_overrides(dcs, overrides, dc, 0) {
+            // A media DC and a regular DC may share a candidate. Count and
+            // dial it only once, then reuse the observation for both IDs.
+            let mut result = if let Some(&cached) = tested.get(&addr) {
+                cached
+            } else {
+                let t0 = Instant::now();
+                let reachable = timeout(per_target_limit, TcpStream::connect(addr))
+                    .await
+                    .is_ok_and(|res| res.is_ok());
+                let rtt_ms = t0.elapsed().as_millis() as u64;
+                let check = DcCheck::new(dc, reachable.then_some(rtt_ms), period);
+                tested.insert(addr, check);
+                if reachable {
+                    ok_count += 1;
+                    counters.dc_self_check_ok.fetch_add(1, Relaxed);
+                } else {
+                    fail_count += 1;
+                    counters.dc_self_check_failed.fetch_add(1, Relaxed);
+                }
+                checks.push(json!({
+                    "dc": dc,
+                    "address": addr.to_string(),
+                    "reachable": reachable,
+                    "rtt_ms": rtt_ms,
+                }));
+                check
+            };
+            // Report the first reachable candidate in configured order.
+            if selected.is_none_or(|prior| prior.rtt_ms.is_none()) {
+                result.dc = dc;
+                selected = Some(result);
+            }
         }
-        checks.push(json!({
-            "dc": dc_id,
-            "address": addr.to_string(),
-            "reachable": reachable,
-            "rtt_ms": rtt_ms,
-        }));
+        if let Some(check) = selected {
+            by_dc.push(check);
+        }
     }
+    *counters
+        .telegram_dc
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = by_dc;
     telemetry::event(
         "dc_self_check",
         0,
@@ -616,8 +635,14 @@ pub(crate) async fn monitor_dc_reachability(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
-        let _ = run_dc_reachability_check_once(&dcs, &overrides, &counters, Duration::from_secs(3))
-            .await;
+        let _ = run_dc_reachability_check_once(
+            &dcs,
+            &overrides,
+            &counters,
+            Duration::from_secs(3),
+            period,
+        )
+        .await;
     }
 }
 
@@ -1240,7 +1265,7 @@ async fn connect_egress_with_mode(
                 continue;
             };
             attempted_any = true;
-            let per_try = EgressHealth::adaptive_per_try(&state.egress_health, idx, max_per_try);
+            let (claim, per_try) = claim.prepare_dial(&state.egress_probe_notify, max_per_try);
             let hedge_delay = (state.egress_hedge_ms > 0)
                 .then(|| Duration::from_millis(state.egress_hedge_ms))
                 .filter(|d| *d < per_try);
@@ -1312,8 +1337,8 @@ async fn connect_egress_with_mode(
                 };
                 hedged_this_conn = true;
                 state.counters.hedge_started.fetch_add(1, Relaxed);
-                let per_try2 =
-                    EgressHealth::adaptive_per_try(&state.egress_health, idx2, max_per_try);
+                let (claim2, per_try2) =
+                    claim2.prepare_dial(&state.egress_probe_notify, max_per_try);
                 let fut2 = dial_egress_candidate(state, idx2, dc_id, dc_abs, mode, per_try2);
                 tokio::pin!(fut2);
                 enum HedgeRace {
@@ -1426,13 +1451,6 @@ async fn connect_egress_with_mode(
                     anyhow::anyhow!("all egress upstreams are in MTV4 unsupported cooldown")
                 }));
             }
-            struct NotifyOnDrop<'a>(&'a tokio::sync::Notify);
-            impl Drop for NotifyOnDrop<'_> {
-                fn drop(&mut self) {
-                    self.0.notify_waiters();
-                }
-            }
-
             let notified = state.egress_probe_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -1442,9 +1460,8 @@ async fn connect_egress_with_mode(
                     !state.paused(idx)
                 })
             {
-                let _notify_guard = NotifyOnDrop(&state.egress_probe_notify);
-                let forced_per_try =
-                    EgressHealth::adaptive_per_try(&state.egress_health, idx, max_per_try);
+                let (claim, forced_per_try) =
+                    claim.prepare_dial(&state.egress_probe_notify, max_per_try);
                 match dial_egress_candidate(state, idx, dc_id, dc_abs, mode, forced_per_try).await {
                     Ok(upstream) => {
                         finalize_egress_success(
@@ -1462,8 +1479,7 @@ async fn connect_egress_with_mode(
                     }
                 }
             } else {
-                // Another connection is already running a forced probe; wait in single-flight
-                // until a node recovers or all active forced probes finish (bounded by handshake budget).
+                // A forced or half-open probe is already in flight.
                 notified.await;
                 // A successful probe can wake hundreds of sessions at once.
                 // Bound the recovery burst inside the original handshake deadline.
@@ -1487,8 +1503,8 @@ async fn connect_egress_with_mode(
                         ) else {
                             continue;
                         };
-                        let sf_per_try =
-                            EgressHealth::adaptive_per_try(&state.egress_health, idx, max_per_try);
+                        let (claim, sf_per_try) =
+                            claim.prepare_dial(&state.egress_probe_notify, max_per_try);
                         match dial_egress_candidate(state, idx, dc_id, dc_abs, mode, sf_per_try)
                             .await
                         {

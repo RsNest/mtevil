@@ -213,8 +213,7 @@ pub struct Config {
     /// Optional bulk-phase TCP MSS applied on the client socket after ServerHello completes.
     #[serde(default)]
     pub client_mss_bulk: Option<u16>,
-    /// Optional webhook URL on edge to receive one alert per egress state transition
-    /// (primary_ok, failover_backup, all_down).
+    /// Optional webhook URL for host warnings and edge route transitions.
     #[serde(default)]
     pub alert_webhook_url: Option<String>,
     /// Base cooldown in milliseconds for an egress upstream or DC after a failure.
@@ -732,12 +731,12 @@ impl Config {
             });
         }
         if let Some(path) = &self.users_file {
-            if path.exists() || self.secret_file.is_none() {
+            if path.try_exists().context("users file")? || self.secret_file.is_none() {
                 let meta = std::fs::metadata(path).context("users file")?;
                 ensure!(meta.len() <= 262_144, "users file exceeds 256 KiB");
                 let text = Zeroizing::new(std::fs::read_to_string(path).context("users file")?);
-                let map: HashMap<String, String> =
-                    serde_json::from_str(&text).context("invalid users file JSON")?;
+                let map: HashMap<String, String> = serde_json::from_str(&text)
+                    .map_err(|_| anyhow::anyhow!("invalid users file JSON"))?;
                 let mut names: Vec<_> = map.keys().cloned().collect();
                 names.sort();
                 for name in names {
@@ -1180,6 +1179,15 @@ mod tests {
         }))?;
         std::fs::write(&users, "{}\n")?;
         assert!(only_users.load_secrets_allow_empty()?.is_empty());
+        std::fs::write(&users, r#""private-input""#)?;
+        let error = both
+            .load_secrets_allow_empty()
+            .err()
+            .context("missing load error")?;
+        ensure!(
+            !format!("{error:#}").contains("private-input"),
+            "users content in startup error"
+        );
         // If the only users file disappears, loading fails instead of using stale values.
         std::fs::remove_file(&users)?;
         assert!(only_users.load_secrets_allow_empty().is_err());

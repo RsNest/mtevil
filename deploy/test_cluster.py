@@ -80,7 +80,7 @@ class Cluster(unittest.TestCase):
         stats = dict(ts_unix_ms=int(time.time()*1000), role="egress",
                      draining=False, active_relays=2, extra="private-data")
         output = io.StringIO()
-        with patch.multiple(setup, run=Mock(return_value=Mock(stdout="private-cid")),
+        with patch.multiple(setup, run=Mock(return_value=Mock(returncode=0, stdout="privatecid")),
                             inspect_current_deployment=Mock(return_value=(None, None, "v0.6.0")),
                             read_container_runtime_stats=Mock(return_value=stats)), contextlib.redirect_stdout(output):
             self.assertEqual(self.cli("report"), 0)

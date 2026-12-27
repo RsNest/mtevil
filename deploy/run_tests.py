@@ -33,6 +33,8 @@ SUITES = ("unit", "smoke", "integration", "upgrade", "full")
 # (real_container_token_rotation), config/cover check in container (cover_cert).
 SUITE_TESTS = {
     "smoke": (
+        "test_panel_gateway_docker.PanelGatewayDockerTests.test_loopback_https_restart_and_disable",
+        "test_backup.BackupDockerTests.test_restore_on_fresh_project_preserves_telegram_link",
         "test_setup.SetupValidationTests.test_real_container_token_rotation_rollback_reconnects_edge_to_egress",
         "test_setup.SetupValidationTests.test_busy_443_prompts_new_port_and_starts_container",
         "test_setup.SetupValidationTests.test_short_direct_path_defaults_non_tty_no_ansi",
@@ -43,6 +45,7 @@ SUITE_TESTS = {
         "test_setup.SetupValidationTests.test_linux_real_wss_egress_and_shared443_e2e",
     ),
     "upgrade": (
+        "test_upgrade070.Upgrade070Tests.test_linux_real_v070_links_update_and_rollback",
         "test_setup.SetupValidationTests.test_linux_real_v060_traffic_upgrade",
         "test_setup.SetupValidationTests.test_linux_real_v040_to_head_update_matrix_and_rollback",
         "test_setup.SetupValidationTests.test_linux_real_v041_to_head_direct_split_and_rollback",

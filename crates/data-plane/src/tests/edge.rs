@@ -125,6 +125,7 @@ async fn edge_to_egress_with_failover_relays_end_to_end() -> Result<()> {
     state_mut.egress_token = token;
     state_mut.handshake = Duration::from_secs(2);
 
+    let account = cfg.current_access().users[0].clone();
     let (mut client, task) = proxy(cfg).await?;
     let dc_task = tokio::spawn(async move {
         let (mut peer, _) = dc.accept().await?;
@@ -162,6 +163,11 @@ async fn edge_to_egress_with_failover_relays_end_to_end() -> Result<()> {
     assert_eq!(reply, fixture("reply")?);
     timeout(Duration::from_secs(3), task).await???;
     timeout(Duration::from_secs(3), dc_task).await???;
+    let (active, from, to, _) = account.totals();
+    assert_eq!(
+        (active, from, to),
+        (0, CLIENT_PAYLOAD.len() as u64, DC_REPLY.len() as u64)
+    );
     let _ = bad_tx.send(());
     let _ = shutdown_tx.send(());
     timeout(Duration::from_secs(2), bad_task).await???;

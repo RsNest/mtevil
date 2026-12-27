@@ -49,5 +49,5 @@ COPY --from=build /src/target/release/mtevil /usr/local/bin/mtevil
 USER 10001:10001
 EXPOSE 24443
 STOPSIGNAL SIGTERM
-ENTRYPOINT ["/usr/local/bin/mtevil"]
+ENTRYPOINT ["/usr/local/bin/mtevil", "--supervise"]
 CMD ["--config", "/etc/mtevil/config.json"]

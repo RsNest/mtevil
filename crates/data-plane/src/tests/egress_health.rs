@@ -457,8 +457,7 @@ async fn hedged_connect_starts_backup_after_hedge_ms_and_tracks_metrics() -> Res
     EgressHealth::apply_background_probe(
         &cfg.egress_health,
         0,
-        2,
-        BackgroundProbeOutcome::PositiveAck,
+        EgressCheck::new(2, BackgroundProbeOutcome::PositiveAck, Duration::ZERO),
         cfg.egress_cooldown,
         cfg.egress_cooldown_max,
     );
@@ -727,6 +726,7 @@ async fn dc_media_override_is_configurable_and_background_dc_self_check_leaves_r
         &self_check_overrides,
         &counters,
         Duration::from_millis(300),
+        Duration::from_secs(60),
     )
     .await;
     assert_eq!((ok, fail), (1, 1));
@@ -854,4 +854,245 @@ async fn diagnostics_flag_gates_timeline_marks_and_preserves_close_attribution()
         }
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn inv10_f24_recovery_wakes_waiters_after_expired_cooldown() -> Result<()> {
+    // Hold the first ordinary half-open attempt until all other dials have
+    // actually blocked on its result. Also exercise cancellation of a DC probe.
+    for cancel in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let mut st = state(addr, addr);
+        let s = Arc::get_mut(&mut st).context("unique state")?;
+        s.egress_upstreams = vec![addr.into()];
+        s.handshake = Duration::from_secs(2);
+        let mut health = EgressHealth::new(1);
+        let slot = if cancel {
+            health.dc_slots.entry((0, -2)).or_default()
+        } else {
+            &mut health.nodes[0]
+        };
+        slot.until = Some(Instant::now());
+        s.egress_health = std::sync::Mutex::new(health);
+
+        let dial =
+            |st: Arc<State>| async move { connect_upstream(&st, -2, &[0; 64]).await.map(|_| ()) };
+        let leader = tokio::spawn(dial(st.clone()));
+        let mut probe = timeout(st.handshake, listener.accept()).await??.0;
+        timeout(st.handshake, probe.read_exact(&mut [0; 88])).await??;
+
+        const WAITERS: usize = 32;
+        let mut waiters = tokio::task::JoinSet::new();
+        for _ in 0..WAITERS {
+            let mut pending = Box::pin(dial(st.clone()));
+            tokio::select! {
+                biased;
+                _ = &mut pending => anyhow::bail!("probe is still pending"),
+                () = std::future::ready(()) => {}
+            }
+            waiters.spawn(pending);
+        }
+        if cancel {
+            leader.abort();
+            assert!(leader.await.is_err_and(|e| e.is_cancelled()));
+        } else {
+            probe.write_all(&[EGRESS_ACK_OK]).await?;
+            leader.await??;
+        }
+        let serve = async {
+            for _ in 0..WAITERS {
+                let (mut socket, _) = listener.accept().await?;
+                socket.read_exact(&mut [0; 88]).await?;
+                socket.write_all(&[EGRESS_ACK_OK]).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let finish = async {
+            while let Some(join) = waiters.join_next().await {
+                join??;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(serve, finish)?;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn inv08_inv10_panel_routes_separate_probe_and_client_ack_and_hide_addresses() -> Result<()> {
+    let addr: SocketAddr = "192.0.2.1:12345".parse()?;
+    let mut st = state(addr, addr);
+    let s = Arc::get_mut(&mut st).context("unique state")?;
+    s.egress_upstreams = vec![
+        addr.into(),
+        "wss://node.example.org/ws/secret-path?connect=192.0.2.2:443".parse()?,
+    ];
+    s.egress_probe_interval = Duration::from_secs(30);
+    s.egress_health = std::sync::Mutex::new(EgressHealth::new(2));
+    s.counters = Arc::new(telemetry::Counters::with_flow(0));
+    let dir = std::env::temp_dir().join(format!("mtevil-pause-{}", rand::random::<u64>()));
+    std::fs::create_dir(&dir)?;
+    std::fs::write(
+        dir.join("traffic-policy.json"),
+        br#"{"revision":1,"paused":[1]}"#,
+    )?;
+    s.counters.flow.as_ref().context("flow")?.reload(&dir, 2)?;
+    std::fs::remove_dir_all(dir)?;
+
+    let snapshot = || {
+        let mut val = json!({});
+        append_panel_routes(&mut val, Some(s), &s.counters);
+        val
+    };
+    let initial = snapshot();
+    let first = &initial["egress_nodes"][0];
+    assert!(first["checked_unix_ms"].is_null() && first["probe_result"].is_null());
+    assert!(first["ack_ms"].is_null() && first["ack_unix_ms"].is_null());
+    assert_eq!(first["paused"], false);
+    assert_eq!(initial["egress_nodes"][1]["paused"], true);
+    assert_eq!(initial["telegram_dc"], json!([]));
+
+    let h = &s.egress_health;
+    let base = Duration::from_secs(10);
+    EgressHealth::record_ack_latency(h, 0, Duration::from_millis(450));
+    EgressHealth::apply_background_probe(
+        h,
+        0,
+        EgressCheck::new(
+            -2,
+            BackgroundProbeOutcome::NegativeAck,
+            Duration::from_millis(77),
+        ),
+        base,
+        base,
+    );
+    EgressHealth::apply_background_probe(
+        h,
+        1,
+        EgressCheck::new(
+            4,
+            BackgroundProbeOutcome::TransportFailure,
+            Duration::from_secs(4),
+        ),
+        base,
+        base,
+    );
+    let live = snapshot();
+    let first = &live["egress_nodes"][0];
+    assert_eq!(first["node"], 1);
+    assert_eq!(
+        first["breaker"], "closed",
+        "negative ACK is specific to one DC"
+    );
+    assert_eq!(first["probe_dc"], -2);
+    assert_eq!(first["probe_result"], "negative_ack");
+    assert_eq!(first["probe_ms"], 77);
+    assert_eq!(first["ack_ms"], 450);
+    assert!(first["ack_unix_ms"].is_u64() && first["checked_unix_ms"].is_u64());
+    let second = &live["egress_nodes"][1];
+    assert_eq!(second["node"], 2);
+    assert_eq!(second["breaker"], "open");
+    assert_eq!(second["probe_result"], "transport_failure");
+    assert!(second["ack_ms"].is_null());
+    let encoded = live.to_string();
+    for forbidden in ["192.0.2.", "node.example.org", "secret-path", "connect="] {
+        assert!(!encoded.contains(forbidden));
+    }
+    tokio::time::advance(Duration::from_secs(15)).await;
+    let probe = EgressHealth::try_claim(h, 1, 4, Instant::now()).context("probe should be due")?;
+    assert_eq!(snapshot()["egress_nodes"][1]["breaker"], "half_open");
+    drop(probe);
+
+    tokio::time::advance(Duration::from_secs(45)).await;
+    let expired = &snapshot()["egress_nodes"][0];
+    assert_eq!(expired["stale"], true);
+    assert_eq!(expired["checked_unix_ms"], first["checked_unix_ms"]);
+    assert!(expired["probe_result"].is_null() && expired["probe_ms"].is_null());
+    assert_eq!(expired["ack_ms"], 450);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    EgressHealth::apply_background_probe(
+        h,
+        0,
+        EgressCheck::new(
+            2,
+            BackgroundProbeOutcome::PositiveAck,
+            Duration::from_millis(10),
+        ),
+        base,
+        base,
+    );
+    let refreshed = &snapshot()["egress_nodes"][0];
+    assert_eq!(refreshed["stale"], false);
+    assert_eq!(refreshed["probe_result"], "positive_ack");
+    assert!(refreshed["ack_ms"].is_null());
+    assert_eq!(refreshed["ack_unix_ms"], first["ack_unix_ms"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn inv07_inv08_panel_routes_reuse_shared_dc_checks_without_extra_dials() -> Result<()> {
+    let live = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = live.local_addr()?;
+    let dead = closed_port().await?;
+    let dcs = HashMap::from([(2, addr), (4, dead)]);
+    let overrides = HashMap::from([(-2, vec![dead, addr])]);
+    let counters = telemetry::Counters::default();
+    let counts = run_dc_reachability_check_once(
+        &dcs,
+        &overrides,
+        &counters,
+        Duration::from_secs(1),
+        Duration::from_secs(60),
+    )
+    .await;
+    assert_eq!(counts, (1, 1));
+    let _ = timeout(Duration::from_secs(1), live.accept()).await??;
+    for _ in 0..3 {
+        let mut val = json!({});
+        append_panel_routes(&mut val, None, &counters);
+        assert_eq!(val["egress_nodes"], json!([]));
+        assert!(!val.to_string().contains("127.0.0.1"));
+        let rows = val["telegram_dc"].as_array().context("DC rows")?;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["dc"], -2);
+        assert_eq!(rows[1]["dc"], 2);
+        for row in &rows[..2] {
+            assert_eq!(row["reachable"], true);
+            assert!(row["rtt_ms"].is_u64());
+            assert_eq!(row["stale"], false);
+        }
+        assert_eq!(rows[0]["checked_unix_ms"], rows[1]["checked_unix_ms"]);
+        assert_eq!(rows[2]["dc"], 4);
+        assert_eq!(rows[2]["reachable"], false);
+        assert!(rows[2]["rtt_ms"].is_null());
+    }
+    assert!(timeout(Duration::from_millis(30), live.accept())
+        .await
+        .is_err());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn inv10_panel_routes_expire_dc_checks_after_two_intervals() {
+    let counters = telemetry::Counters::default();
+    let mut val = json!({});
+    append_panel_routes(&mut val, None, &counters);
+    assert_eq!(val["telegram_dc"], json!([]));
+    counters
+        .telegram_dc
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(DcCheck::new(4, Some(15), Duration::from_secs(90)));
+    tokio::time::advance(Duration::from_secs(179)).await;
+    append_panel_routes(&mut val, None, &counters);
+    assert_eq!(val["telegram_dc"][0]["rtt_ms"], 15);
+    let checked = val["telegram_dc"][0]["checked_unix_ms"].clone();
+    assert!(checked.is_u64());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    append_panel_routes(&mut val, None, &counters);
+    let dc = &val["telegram_dc"][0];
+    assert_eq!(dc["stale"], true);
+    assert!(dc["reachable"].is_null() && dc["rtt_ms"].is_null());
+    assert_eq!(dc["checked_unix_ms"], checked);
 }

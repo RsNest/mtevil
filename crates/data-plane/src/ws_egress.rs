@@ -1026,6 +1026,17 @@ impl WsWarmPool {
         let mut found = None;
         while let Some((conn, created_at)) = q.pop_front() {
             if now.saturating_duration_since(created_at) < WARM_CONN_MAX_IDLE {
+                // Check only already observable EOF/errors, without consuming
+                // bytes or waiting. An in-flight close is handled by fresh dial.
+                let mut byte = [0u8; 1];
+                let mut buf = ReadBuf::new(&mut byte);
+                let mut cx = TaskContext::from_waker(std::task::Waker::noop());
+                if matches!(
+                    conn.inner_ref().tcp_ref().poll_peek(&mut cx, &mut buf),
+                    Poll::Ready(Ok(0) | Err(_))
+                ) {
+                    continue;
+                }
                 found = Some(conn);
                 break;
             }
@@ -1159,6 +1170,27 @@ impl WsWarmPool {
 mod ws_tests {
     use super::*;
     use aes::cipher::KeyIvInit;
+
+    #[tokio::test]
+    async fn inv10_panel_skip_closed_warm_connection_even_before_idle_ttl() -> Result<()> {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = l.local_addr()?;
+        let pool = WsWarmPool::new(&[format!("ws://{addr}/ws/pool-test").parse()?], 1, None)?;
+        let client = TcpStream::connect(addr).await?;
+        let (server, _) = l.accept().await?;
+        drop(server);
+        let mut buf = [0; 1];
+        assert_eq!(
+            timeout(Duration::from_secs(2), client.peek(&mut buf)).await??,
+            0
+        );
+        assert!(pool.push_warm_for_test(
+            0,
+            WsStream::new(MaybeTlsStream::Plain(client), true, Vec::new())
+        ));
+        assert!(pool.pop_warm(0).is_none());
+        Ok(())
+    }
 
     #[test]
     fn endpoint_parsing_redaction_and_rfc6455_accept_vector() -> Result<()> {
@@ -1748,6 +1780,8 @@ mod ws_tests {
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
 
         let srv_active = active_conns.clone();
+        let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let srv_closed = closed.clone();
         let srv_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -1755,6 +1789,7 @@ mod ws_tests {
                     acc = listener.accept() => {
                         let Ok((mut s, peer)) = acc else { break; };
                         let active = srv_active.clone();
+                        let closed = srv_closed.clone();
                         tokio::spawn(async move {
                             struct Guard(Arc<std::sync::atomic::AtomicUsize>);
                             impl Drop for Guard {
@@ -1775,8 +1810,13 @@ mod ws_tests {
                             };
                             let mut buf = [0u8; 16];
                             if let Ok(2) = ws.read_exact(&mut buf[..2]).await {
-                                let _ = ws.write_all(&buf[..2]).await;
-                                let _ = ws.shutdown().await;
+                                // Let the client send its masked Close before dropping
+                                // the mock. An immediate drop races the final write.
+                                if ws.write_all(&buf[..2]).await.is_ok()
+                                    && matches!(timeout(Duration::from_secs(3), ws.read(&mut buf)).await, Ok(Ok(0)))
+                                    && ws.shutdown().await.is_ok() {
+                                    closed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
                             }
                         });
                     }
@@ -1862,7 +1902,11 @@ mod ws_tests {
                     let mut ack = [0u8; 2];
                     stream.read_exact(&mut ack).await?;
                     ensure!(&ack == b"ok", "unexpected WS echo ack");
-                    stream.shutdown().await?;
+                    stream.shutdown().await.context("sending client Close")?;
+                    ensure!(
+                        timeout(Duration::from_secs(3), stream.read(&mut ack)).await?? == 0,
+                        "missing server Close"
+                    );
                 }
                 Ok::<_, anyhow::Error>(())
             });
@@ -1887,6 +1931,10 @@ mod ws_tests {
             active_conns.load(std::sync::atomic::Ordering::Relaxed),
             0,
             "all 10,000 server WS handler tasks should have exited"
+        );
+        assert_eq!(
+            closed.load(std::sync::atomic::Ordering::Relaxed),
+            WORKERS * SESSIONS_PER_WORKER
         );
         if let (Some(before), Some(after)) = (before_fds, detect_fd_used()) {
             assert!(

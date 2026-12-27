@@ -15,7 +15,7 @@ sha1 = "0.10"
 rand = "0.8"
 zeroize = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
-mtevil-egress = { path = "../egress" }
+mtevil-egress = { version = "=0.1.0", path = "../egress" }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

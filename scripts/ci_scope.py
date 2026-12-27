@@ -87,7 +87,7 @@ def select(paths) -> set[str]:
 def deploy_matrix(selected) -> list[str]:
     """Suites executed as a GitHub Actions matrix job.
 
-    Unit runs inside the scope job. A smoke-only selection runs inline in the
+    Unit has its own Python version matrix. A smoke-only selection runs inline in the
     Docker build job to avoid artifact transfer and a second runner startup;
     multi-suite selections run smoke/integration/upgrade in parallel.
     """

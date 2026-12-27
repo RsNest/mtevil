@@ -10,6 +10,40 @@ import announce_release as release
 
 
 class CommunityTests(unittest.TestCase):
+    def test_owner_panel_announcement_is_one_photo_per_topic_on_retry(self):
+        tag = "v0.8.0"
+        item = {"id": 123, "body": "notes", "tag_name": tag,
+                "html_url": f"https://github.com/RsNest/mtevil/releases/tag/{tag}"}
+        sent = []
+
+        def metadata(endpoint, payload=None):
+            if payload is not None:
+                item.update(payload)
+            return dict(item)
+
+        def deliver(token, payload, photo, receipt):
+            self.assertTrue(photo.startswith(b"\xff\xd8"))
+            self.assertLessEqual(len(payload["text"].encode("utf-16-le")), 2048)
+            self.assertIn("mtevilctl panel", payload["text"])
+            self.assertIn("HTTPS", payload["text"])
+            self.assertIn("продление", payload["text"])
+            self.assertIn("mtevilctl update", payload["text"])
+            sent.append(payload.get("message_thread_id"))
+            receipt.update(message_thread_id=sent[-1], photo=True, caption=payload["text"])
+            return "sent", str(100 + len(sent))
+
+        with patch.dict(release.os.environ, {
+                "GITHUB_REPOSITORY": "RsNest/mtevil", "TELEGRAM_CHAT_ID": "@mtevil_chat",
+                "TELEGRAM_MESSAGE_THREAD_ID": "22", "TELEGRAM_BOT_TOKEN": "fixture",
+        }, clear=True), patch.object(release, "github_api", side_effect=metadata), \
+                patch.object(release, "send_payload", side_effect=deliver), \
+                patch.object(release, "pin_telegram_message", return_value=(True, "")) as pin:
+            self.assertEqual(release.announce_all(tag), 0)
+            self.assertEqual(release.announce_all(tag), 0)
+            self.assertEqual(sent, [22, None])
+            pin.assert_called_once_with("fixture", "@mtevil_chat", "101")
+            self.assertEqual(item["body"].count("mtevil-telegram-announced"), 2)
+
     def message(self, body="", draft=False):
         event = {"number": 36, "pull_request": {
             "title": "TCP & WS <b>fix</b> @spam", "body": body,

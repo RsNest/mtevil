@@ -40,11 +40,16 @@ mod cover;
 mod egress_health;
 mod egress_server;
 mod flow;
+mod history;
+mod host_health;
 mod me;
 mod multipath;
+mod private_file;
 mod relay;
 mod serve;
 mod smart;
+#[cfg(unix)]
+mod watchdog;
 mod ws_egress;
 
 use access::{access_lock, AccessCandidate, AccessSnapshot};
@@ -69,6 +74,10 @@ const BUILD_VERSION: &str = match option_env!("MTEVIL_BUILD_VERSION") {
 #[derive(Parser)]
 #[command(name = "mtevil", version = BUILD_VERSION, about = "Experimental MTProto Direct proxy")]
 struct Args {
+    // Docker entrypoint only. One-shot commands must run in this process.
+    #[cfg(unix)]
+    #[arg(long, hide = true)]
+    supervise: bool,
     #[command(subcommand)]
     command: Option<Action>,
     #[arg(long, conflicts_with_all=["listen","secret_file","users_file","replay_file","sni","cover","dc","egress_upstreams","egress_strategy","egress_token_file","egress_ws_path","egress_ws_pool_size","egress_tls_ca_file","role","enable_dd","proxy_protocol","proxy_protocol_allow_from","max_connections","client_hello_timeout_secs","handshake_timeout_secs","idle_timeout_secs","drain_timeout_secs","fake_tls_cert_bytes","fake_tls_cert_jitter","flight_shaping","client_mss","client_mss_bulk","egress_cooldown_base_ms","egress_cooldown_max_ms","egress_probe_interval_secs","egress_probe_degraded_interval_secs","egress_hedge_ms","egress_accept_legacy","egress_use_mtv3","egress_allow_from","egress_max_failed_per_ip","dc_media_override","dc_probe_interval_secs","cover_dns_ttl_secs","diagnostics","metrics_listen"])]
@@ -196,6 +205,13 @@ enum Action {
         #[arg(long)]
         name: String,
     },
+    /// Replace the key of one existing named user without displaying it.
+    UserRotate {
+        #[arg(long)]
+        users_file: PathBuf,
+        #[arg(long)]
+        name: String,
+    },
     /// Remove a named user secret from a JSON users file.
     UserDel {
         #[arg(long)]
@@ -218,7 +234,7 @@ enum Action {
         port: u16,
         #[arg(long)]
         dd: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "all")]
         user: Option<String>,
         #[arg(long)]
         all: bool,
@@ -459,7 +475,14 @@ impl State {
     }
 
     fn record_reload_failure(&self, code: &'static str) {
-        self.access.record_failure(code);
+        let flag = if code == "traffic_policy" {
+            &self.counters.policy_reload_failed
+        } else {
+            &self.counters.access_reload_failed
+        };
+        if !flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            self.access.record_failure(code);
+        }
     }
 
     fn publish_access_candidate(
@@ -477,7 +500,7 @@ impl State {
 }
 
 // OS-level exclusive advisory file lock (flock on Unix, LockFileEx on Windows) so the
-// kernel automatically releases the lock if a CLI user-add/user-del process crashes.
+// kernel automatically releases the lock if a CLI user edit crashes.
 #[allow(unsafe_code)]
 fn lock_users_file(users_file: &std::path::Path) -> Result<std::fs::File> {
     if let Some(parent) = users_file.parent() {
@@ -553,44 +576,130 @@ fn lock_users_file(users_file: &std::path::Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
+const MAX_USERS_FILE: usize = 262_144;
+
 fn write_users_map_atomic(
     users_file: &std::path::Path,
     map: &std::collections::BTreeMap<String, String>,
 ) -> Result<()> {
-    use std::io::Write;
-    let encoded = Zeroizing::new(serde_json::to_string_pretty(map)?);
+    publish_users(users_file, map)
+}
+
+fn publish_users(users_file: &std::path::Path, map: &impl serde::Serialize) -> Result<()> {
+    let mut encoded = Zeroizing::new(serde_json::to_string_pretty(map)?);
+    // The publisher appends a newline. Keep large files readable by Config.
+    if encoded.len() >= MAX_USERS_FILE {
+        encoded = Zeroizing::new(serde_json::to_string(map)?);
+    }
+    ensure!(encoded.len() < MAX_USERS_FILE, "users file exceeds 256 KiB");
     let tmp = users_file.with_extension(format!("tmp.{}", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    {
-        let mut f = options.open(&tmp)?;
-        f.write_all(encoded.as_bytes())?;
-        f.write_all(b"\n")?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, users_file)?;
+    private_file::publish(users_file, &tmp, encoded.as_bytes(), true)?;
     Ok(())
 }
 
+fn valid_user_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+// Deserializing straight into a map would silently discard duplicate names.
+// Rotation must never repair an ambiguous file by overwriting it.
+struct DistinctUsers;
+
+impl<'de> serde::de::Visitor<'de> for DistinctUsers {
+    type Value = std::collections::BTreeMap<String, Zeroizing<String>>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a users object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut entries: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut users = Self::Value::new();
+        while let Some((name, key)) = entries.next_entry::<String, String>()? {
+            let key = Zeroizing::new(key);
+            if !valid_user_name(&name) || users.insert(name, key).is_some() {
+                return Err(serde::de::Error::custom("invalid or duplicate user name"));
+            }
+        }
+        Ok(users)
+    }
+}
+
+fn rotate_user(users_file: &std::path::Path, name: &str) -> Result<()> {
+    use rand::RngCore;
+    use serde::Deserializer;
+    ensure!(valid_user_name(name), "invalid user name");
+    let _lock = lock_users_file(users_file)?;
+    let meta = std::fs::symlink_metadata(users_file).context("opening users file")?;
+    ensure!(
+        meta.is_file() && meta.len() <= MAX_USERS_FILE as u64,
+        "invalid users file"
+    );
+    let raw = Zeroizing::new(std::fs::read_to_string(users_file)?);
+    let mut decoder = serde_json::Deserializer::from_str(&raw);
+    let users = decoder
+        .deserialize_map(DistinctUsers)
+        .and_then(|users| decoder.end().map(|()| users))
+        .map_err(|_| anyhow::anyhow!("invalid users file JSON"))?;
+    ensure!(users.contains_key(name), "user not found in users file");
+    let mut keys = Zeroizing::new(Vec::with_capacity(users.len()));
+    let mut updated = std::collections::BTreeMap::new();
+    for (user, secret) in &users {
+        let mut bytes = Zeroizing::new([0u8; 16]);
+        hex::decode_to_slice(secret.trim(), &mut bytes[..])
+            .map_err(|_| anyhow::anyhow!("invalid key in users file"))?;
+        keys.push(*bytes);
+        updated.insert(user.as_str(), secret.as_str());
+    }
+    keys.sort_unstable();
+    ensure!(
+        keys.windows(2).all(|pair| pair[0] != pair[1]),
+        "duplicate key in users file"
+    );
+    let mut fresh = Zeroizing::new([0u8; 16]);
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut fresh[..])
+        .context("generating user key")?;
+    ensure!(keys.binary_search(&fresh).is_err(), "key generation failed");
+    let encoded = Zeroizing::new(hex::encode(&fresh[..]));
+    updated.insert(name, encoded.as_str());
+    publish_users(users_file, &updated)
+}
+
 fn main() -> Result<()> {
+    let args = Args::parse();
+    #[cfg(unix)]
+    if args.supervise && args.command.is_none() && !args.check_config {
+        return watchdog::supervise();
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("initializing Tokio runtime")?;
-    let result = runtime.block_on(async_main());
+    let result = runtime.block_on(async_main(args));
     // Bound process shutdown even if a runtime-stats spawn_blocking write is
     // still stuck on a slow disk: dropping this JoinHandle does not stop it.
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
     result
 }
 
-async fn async_main() -> Result<()> {
-    let mut args = Args::parse();
+#[cfg(unix)]
+use watchdog::shutdown_signal;
+
+#[cfg(not(unix))]
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    Ok(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+}
+
+async fn async_main(mut args: Args) -> Result<()> {
     if let Some(action) = args.command.take() {
         match action {
             Action::Secret { output } => {
@@ -616,21 +725,16 @@ async fn async_main() -> Result<()> {
             }
             Action::UserAdd { users_file, name } => {
                 use rand::RngCore;
-                ensure!(
-                    !name.is_empty()
-                        && name.len() <= 32
-                        && name
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
-                    "invalid user name"
-                );
+                ensure!(valid_user_name(&name), "invalid user name");
                 let _lock = lock_users_file(&users_file)?;
-                let mut map: std::collections::BTreeMap<String, String> = if users_file.exists() {
-                    let text = Zeroizing::new(std::fs::read_to_string(&users_file)?);
-                    serde_json::from_str(&text).context("invalid users file JSON")?
-                } else {
-                    std::collections::BTreeMap::new()
-                };
+                let mut map: std::collections::BTreeMap<String, String> =
+                    if users_file.try_exists()? {
+                        let text = Zeroizing::new(std::fs::read_to_string(&users_file)?);
+                        serde_json::from_str(&text)
+                            .map_err(|_| anyhow::anyhow!("invalid users file JSON"))?
+                    } else {
+                        std::collections::BTreeMap::new()
+                    };
                 ensure!(
                     !map.contains_key(&name),
                     "user '{name}' already exists (refusing to overwrite)"
@@ -642,12 +746,18 @@ async fn async_main() -> Result<()> {
                 println!("user '{name}' added");
                 return Ok(());
             }
+            Action::UserRotate { users_file, name } => {
+                rotate_user(&users_file, &name)?;
+                println!("user key rotated");
+                return Ok(());
+            }
             Action::UserDel { users_file, name } => {
                 let _lock = lock_users_file(&users_file)?;
-                ensure!(users_file.exists(), "users file does not exist");
+                ensure!(users_file.try_exists()?, "users file does not exist");
                 let text = Zeroizing::new(std::fs::read_to_string(&users_file)?);
                 let mut map: std::collections::BTreeMap<String, String> =
-                    serde_json::from_str(&text).context("invalid users file JSON")?;
+                    serde_json::from_str(&text)
+                        .map_err(|_| anyhow::anyhow!("invalid users file JSON"))?;
                 ensure!(
                     map.remove(&name).is_some(),
                     "user '{name}' not found in users file"
@@ -657,12 +767,13 @@ async fn async_main() -> Result<()> {
                 return Ok(());
             }
             Action::UserList { users_file } => {
-                if !users_file.exists() {
+                if !users_file.try_exists()? {
                     return Ok(());
                 }
                 let text = Zeroizing::new(std::fs::read_to_string(&users_file)?);
                 let map: std::collections::BTreeMap<String, String> =
-                    serde_json::from_str(&text).context("invalid users file JSON")?;
+                    serde_json::from_str(&text)
+                        .map_err(|_| anyhow::anyhow!("invalid users file JSON"))?;
                 for name in map.keys() {
                     println!("{name}");
                 }
@@ -921,6 +1032,11 @@ async fn async_main() -> Result<()> {
             None
         };
         let (stats_stop_tx, stats_stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let host_task = host_health::start_egress(
+            counters.clone(),
+            config.alert_webhook_url.clone(),
+            &stats_path,
+        );
         let stats_task = spawn_stats_writer(
             counters.clone(),
             "egress",
@@ -967,9 +1083,6 @@ async fn async_main() -> Result<()> {
                 Duration::from_secs(config.dc_probe_interval_secs),
             ))
         });
-        #[cfg(unix)]
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let res = serve_egress_with_security(
             listener,
             dcs_arc,
@@ -980,15 +1093,7 @@ async fn async_main() -> Result<()> {
             Duration::from_secs(config.drain_timeout_secs),
             counters,
             security,
-            async {
-                #[cfg(unix)]
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {},
-                    _ = terminate.recv() => {},
-                }
-                #[cfg(not(unix))]
-                let _ = tokio::signal::ctrl_c().await;
-            },
+            shutdown_signal()?,
         )
         .await;
         if let Some(task) = dc_monitor {
@@ -998,6 +1103,7 @@ async fn async_main() -> Result<()> {
         if let Some(me_rt) = &egress_me_rt {
             me_rt.shutdown();
         }
+        host_task.abort();
         let _ = metrics_stop_tx.send(());
         if let Some(task) = metrics_task {
             let _ = task.await;
@@ -1006,6 +1112,7 @@ async fn async_main() -> Result<()> {
         let _ = stats_task.await;
         return res;
     }
+    let access_checked = background::unix_ms_now();
     let secrets = config.secrets()?;
     if check_config {
         println!("configuration valid");
@@ -1041,9 +1148,15 @@ async fn async_main() -> Result<()> {
     let proxy_protocol_allow_from = config.parsed_proxy_protocol_allow_from()?;
     let egress_count = config.egress_upstreams.len();
     let counters = Arc::new(telemetry::Counters::with_flow(config.flow_mbps));
+    counters
+        .access_checked_unix_ms
+        .store(access_checked, std::sync::atomic::Ordering::Release);
     if let Some(dir) = config.users_file.as_deref().and_then(|p| p.parent()) {
         if let Some(flow) = &counters.flow {
             if flow.reload(dir, egress_count).is_err() {
+                counters
+                    .policy_reload_failed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 eprintln!("Ignoring invalid traffic policy");
             }
         }
@@ -1140,9 +1253,10 @@ async fn async_main() -> Result<()> {
     } else {
         "edge"
     };
+    let health_task = host_health::start(state.clone(), &stats_path);
     let (stats_stop_tx, stats_stop_rx) = tokio::sync::oneshot::channel::<()>();
     let stats_task = spawn_stats_writer(
-        state.counters.clone(),
+        background::StatsSource::client(&state, config.secret_file.is_some()),
         role_str,
         stats_path,
         RUNTIME_STATS_WRITE_PERIOD,
@@ -1282,18 +1396,8 @@ async fn async_main() -> Result<()> {
     let (users_stop_tx, users_stop_rx) = tokio::sync::oneshot::channel::<()>();
     let users_task = reload_config
         .map(|cfg| spawn_users_reloader(state.clone(), cfg, Duration::from_secs(1), users_stop_rx));
-    #[cfg(unix)]
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let res = serve(listener, state.clone(), effective_max, async {
-        #[cfg(unix)]
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {},
-            _ = terminate.recv() => {},
-        }
-        #[cfg(not(unix))]
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await;
+    let res = serve(listener, state.clone(), effective_max, shutdown_signal()?).await;
+    health_task.abort();
     let _ = stats_stop_tx.send(());
     let _ = stats_task.await;
     if let Some(me_rt) = &state.me {
