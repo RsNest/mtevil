@@ -26,6 +26,7 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [str(SCRIPTS.parent / "deploy"), str(SCRIPTS)]
 import backup
 import check_public_https
+import panel_auth
 import panel_data
 import panel_gateway
 import setup
@@ -253,9 +254,28 @@ def offline(event, args):
         raise RuntimeError("offline parser check")
 
 
+def account_record(rng):
+    row = dict(id="0" * 32, login="User.A-1", role="viewer", enabled=True,
+               version=1, salt="2" * 32, digest="1" * 64, secret="", counter=-1)
+    if rng.randrange(2):
+        row.update(secret="A" * 32, counter=rng.randrange(2**62))
+    mode = rng.randrange(6)
+    if mode == 1:
+        del row[rng.choice(list(row))]
+    elif mode == 2:
+        row[rng.choice(list(row))] = rng.choice((None, {}, [], "!", -5))
+    elif mode == 3:
+        row["other"] = small_value(rng)
+    elif mode == 4:
+        row["counter"] = -1 if row["secret"] else 0
+    elif mode == 5:
+        row["version"] = rng.choice((True, 0, 2**63, 1.0))
+    return bool(panel_auth._valid(row)) == (mode == 0)
+
+
 def run(seconds):
     targets = (panel_snapshot, panel_action, panel_links, panel_events, backup_document,
-               backup_traffic_policy, public_result, http_status, domain, gateway_address)
+               backup_traffic_policy, public_result, http_status, domain, gateway_address, account_record)
     counts = {target.__name__: 0 for target in targets}
     rng = random.Random(SEED)
     failure = None

@@ -3,7 +3,7 @@
   // The fragment is exchanged once. Neither the token nor credentials belong
   // in history, logs, local storage, chart labels or subsequent requests.
   let token = location.hash.slice(1);
-  if (token) history.replaceState(null, "", "/");
+  if (token || location.search) history.replaceState(null, "", "/");
   const https = location.protocol === "https:";
   const $ = id => document.getElementById(id);
   const el = (tag, cls, text) => {
@@ -18,6 +18,10 @@
     server:"M3 4h18v6H3zM3 14h18v6H3zM6 7h1m-1 10h1",
     tune:"M3 7h6m4 0h8M3 17h10m4 0h4M9 5h4v4H9zM13 15h4v4h-4z",
     pulse:"M2 12h5l3-9 4 18 3-9h5",
+    lock:"M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 15v2",
+    arrow:"M4 12h16m-6-6 6 6-6 6",
+    eye:"M2 12Q12 -3 22 12Q12 27 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
+    conceal:"M3 3l18 18M9 5Q16 3 22 12l-3 4M5 8l-3 4q6 9 14 6M10 10a3 3 0 0 0 4 4",
     exit:"M9 4H4v16h5m8-13 5 5-5 5m5-5H9",
     sun:"M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1",
     moon:"M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z",
@@ -57,7 +61,24 @@
   }
   const short = {ordered:"По порядку",smart:"Автовыбор","round-robin":"По очереди"};
   let revision, state={}, csrf=sessionStorage.getItem("mtevil-csrf")||"", range=60, sort="rate", asc=false, page=0, focusPoint=null;
-  let points=[], pending=false, loading=null, stopped=false, operation=0, toast;
+  let points=[], pending=false, loading=null, stopped=true, operation=0, toast;
+  let passwordMode=false, account=null;
+  const operatorActions=["doctor","weight","flow","strategy","pause","resume"];
+  const can=name=>!account || account.role==="admin" ||
+    (account.role==="operator" && operatorActions.includes(name));
+  function setAccount(next){
+    if(account && next && account.role!==next.role){
+      if(dialog.open)dialog.close();
+      clean();
+      window.mtevilAccountClose?.();
+    }
+    account=next||null;
+    const roles={admin:"Администратор",operator:"Оператор",viewer:"Наблюдатель"};
+    $("account").hidden=!account;
+    $("account-login").textContent=$("account").title=account?.login||"";
+    $("account-role").textContent=account && Object.hasOwn(roles,account.role)?roles[account.role]:"";
+    document.querySelectorAll('[data-action="doctor"],[data-action="add"]').forEach(b=>b.hidden=!can(b.dataset.action));
+  }
   const dialog=$("modal"), detail=$("detail");
   function theme(value) {
     document.documentElement.dataset.theme = value;
@@ -120,13 +141,13 @@
     const known=!stale && rows.some(n=>!n.stale&&n.checked_unix_ms);
     measure("counts",known?good.length:"—",known?"из "+rows.length+" в работе":"нет замеров");
     $("nodes-title").textContent=edge?"Выходы":"Доступность Telegram";
-    $("strategy").hidden=!edge;
+    $("strategy").hidden=!edge||!can("strategy");
     $("strategy").replaceChildren(short[s.strategy]||"Стратегия",icon("down"));
     $("people").hidden=s.role==="egress";
     for(const btn of document.querySelectorAll('[data-action="strategy"],[data-action="flow"],[data-action="add"]'))
       btn.disabled=stale||s.revision===null;
     $("query").disabled=stale && !(s.users||[]).length;
-    document.querySelector('[data-action="flow"]').hidden=s.role==="egress";
+    document.querySelector('[data-action="flow"]').hidden=s.role==="egress"||!can("flow");
     const nodes=$("nodes"), previous=document.activeElement?.dataset.node;
     const preferred=rows.find(n=>good.includes(n));
     nodes.replaceChildren();
@@ -138,14 +159,15 @@
         n.breaker==="half_open"?"Проверяем":!ok?"Нет связи":!edge?"Доступен":
         s.strategy==="ordered"&&n!==preferred?"Резерв":"Активный";
       const ms=current?(edge?n.ack_ms??n.probe_ms:n.rtt_ms):null;
-      const row=edge?button("",()=>nodeMenu(n,role),"node"):el("div","node");
+      const editable=edge&&can(n.paused?"resume":"pause");
+      const row=editable?button("",()=>nodeMenu(n,role),"node"):el("div","node");
       const mark=el("span","symbol "+(ok?"good":n.paused?"":"warn"));
       mark.append(icon("server"));
       const label=el("span","truncate",title);
       label.title=title;
       label.append(el("span","secondary",role+(n.checked_unix_ms?" · "+clock(n.checked_unix_ms):"")));
       row.append(mark,label,el("span","tail",ms==null?"—":num(ms)+" мс"));
-      if(edge){row.disabled=stale||s.revision===null;row.append(icon("right"));row.dataset.node=n.node;}
+      if(editable){row.disabled=stale||s.revision===null;row.append(icon("right"));row.dataset.node=n.node;}
       nodes.append(row);
     }
     if(!rows.length) nodes.append(el("p","empty",edge?"Выходы ещё не настроены.":"Ждём первую проверку Telegram."));
@@ -193,7 +215,7 @@
       target.append(row);
       if(key===row.dataset.user) row.focus({preventScroll:true});
     }
-    if(!rows.length) target.append(el("p","empty",term?"Пользователь не найден. Проверьте имя.":stale?"Список временно недоступен.":state.users_supported===false?"Для списка пользователей обновите прокси.":"Добавьте пользователя, чтобы выдать персональную ссылку."));
+    if(!rows.length) target.append(el("p","empty",term?"Пользователь не найден. Проверьте имя.":stale?"Список временно недоступен.":state.users_supported===false?"Для списка пользователей обновите прокси.":can("add")?"Добавьте пользователя, чтобы выдать персональную ссылку.":"Пользователей пока нет."));
     const pager=$("pager"); pager.replaceChildren();
     if(rows.length>count) {
       const back=button("Назад",()=>{page--;renderUsers();$("people").scrollIntoView();});
@@ -337,15 +359,43 @@
     f.onsubmit=event=>{event.preventDefault();submit();};
     return f;
   }
-  function expired(){
-    stopped=true;csrf="";sessionStorage.removeItem("mtevil-csrf");state={};
+  function dashboard(){
+    document.title="Обзор сети · mtevil";
+    $("access").hidden=true;
+    document.body.classList.remove("locked");
+  }
+  function clearView(){
+    stopped=true;state={};points=[];revision=undefined;
+    window.mtevilAccountClose?.();
     if(dialog.open)dialog.close();
+    clean();
+    setAccount(null);
+    clearTimeout(toast);
+    $("query").value="";
     $("dash").hidden=true;
-    $("mode").textContent=$("fresh").textContent=$("version").textContent="";
-    $("users").replaceChildren();$("nodes").replaceChildren();canvas.width=0;
+    for(const id of ["title","notice","health","advice","mode","fresh","version","users","nodes",
+      "active","speed","counts","total","pager","reading","strategy"])$(id).replaceChildren();
+    canvas.width=0;
+    clearLogin();
+  }
+  function reloadRoot(){
+    // A change from /#people to / alone would leave this same document open.
+    history.replaceState(null,"","/");
+    location.reload();
+  }
+  function expired(){
+    if(passwordMode && stopped)return;
+    csrf="";sessionStorage.removeItem("mtevil-csrf");
+    clearView();
+    if(passwordMode){
+      document.body.classList.add("locked");
+      reloadRoot();
+      return;
+    }
     health("Нужна новая ссылка","Выполните mtevilctl panel на сервере и откройте одноразовую ссылку из терминала.");
   }
   async function request(path,data){
+    if(stopped || (path==="action"&&!can(data?.action)))throw Error("Действие недоступно.");
     const headers={"X-Mtevil-Request":"panel"};
     const opts={method:data?"POST":"GET",headers,cache:"no-store",redirect:"error",signal:AbortSignal.timeout(data?65000:20000)};
     if(csrf)headers["X-Mtevil-Csrf"]=csrf;
@@ -355,6 +405,7 @@
     catch{throw Error(https
       ? "Панель не ответила. Проверьте соединение и убедитесь, что mtevilctl panel запущена на сервере."
       : "Панель не ответила. Проверьте туннель SSH и состояние прокси.");}
+    if(path==="accounts"&&res.status===403)throw Error("Проверьте пароль и права доступа.");
     if(res.status===401 || res.status===403 || (https && res.status===502)){
       expired();throw Error("Войдите заново.");
     }
@@ -369,15 +420,19 @@
       try{
         const result=await request("state");
         if(stopped)return;
+        if(account && account.id!==result.account?.id){expired();return;}
+        setAccount(result.account);
+        if(passwordMode)dashboard();
         render(result.state);
       } catch {
-        if(!stopped) render({...state,unavailable:true,stale:true});
+        if(!stopped && document.body.classList.contains("locked"))authScreen(false);
+        else if(!stopped) render({...state,unavailable:true,stale:true});
       } finally{loading=null;}
     })();
     return loading;
   }
   async function action(data,message,after){
-    if(pending||!csrf)return;
+    if(pending||!csrf||!can(data.action))return;
     pending=true;
     const id=operation;
     $("error").textContent="";
@@ -404,7 +459,7 @@
         if(after)after(answer);
         else dialog.close();
       }
-      if(message)notice(message);
+      if(message&&!stopped)notice(message);
     }catch(err){
       if(id===operation && dialog.open)$("error").textContent=err.message;
       else if(!stopped)notice(err.message);
@@ -465,13 +520,15 @@
           rotate?"Новый ключ записан":"Удаление записано. Дождитесь применения.",rotate?()=>open(u.name,hint("Новый ключ записан. Дождитесь применения настроек. При ошибке перезагрузки старая ссылка может остаться действующей."),button("Получить новую ссылку",()=>links(u),"primary")):null),"danger")));
     };
     if(state.stale||state.unavailable||state.revision===null) return open(u.name,hint("Для изменения доступа дождитесь свежих данных."));
-    open(u.name+(u.primary?" · основной ключ":""),button("Ссылка и QR-код",()=>links(u),"primary"),
+    open(u.name+(u.primary?" · основной ключ":""),
+      ...(can("link")?[button("Ссылка и QR-код",()=>links(u),"primary")]:[]),
       spread("Соединения",state.stale?"—":num(u.active)),spread("Последняя активность",ago(u.last_seen_unix_ms)),
       spread("К клиентам за 24 ч",size(u.bytes_24h&&[u.bytes_24h[1],0])),
       spread("От клиентов за 24 ч",size(u.bytes_24h&&[u.bytes_24h[0],0])),
       spread("Трафик за 30 дней",size(u.bytes_30d)),
       ...(u.bucket_minutes>1?[hint("Данные за сутки сгруппированы с шагом "+num(u.bucket_minutes)+" мин.")]:[]),
-      change,...(u.primary?[hint("Основной ключ управляется на сервере.")]:[
+      ...(can("weight")?[change]:[spread("Вес Flow",u.weight?"×"+u.weight:"—")]),
+      ...(!can("rotate")?[]:u.primary?[hint("Основной ключ управляется на сервере.")]:[
         button("Перевыпустить ключ",()=>confirm(true)),
         button("Удалить пользователя",()=>confirm(false),"bad bordered")
       ]));
@@ -512,7 +569,7 @@
       ()=>action({action:"strategy",value:mode.value},"Стратегия передана прокси")));
   }
   function updateText(){
-    if(!state.available_version||!state.version)return "Уточнить через «Проверить»";
+    if(!state.available_version||!state.version)return can("doctor")?"Уточнить через «Проверить»":"Нет данных";
     const parts=v=>v.replace(/^v/,"").split(".").map(Number);
     const a=parts(state.available_version),b=parts(state.version);
     for(let i=0;i<3;i++) if(a[i]!==b[i])return a[i]>b[i]?state.available_version:"Нет новой версии";
@@ -538,12 +595,12 @@
       spread("Промежуточный сервер ME",me?.degraded?"Проблема со связью":me?.enabled?"Включён":me?"Выключен":"—"),
       spread("Запущен",state.started_unix_ms?new Date(state.started_unix_ms).toLocaleString("ru-RU"):"—"),
       spread("Неудачные передачи",num(state.failed_sessions)),
-      button("Проверить соединение",doctor,"primary"),
+      ...(can("doctor")?[button("Проверить соединение",doctor,"primary")]:[]),
       hint("Для обновления выполните на сервере mtevilctl update. Для возврата к предыдущей версии используйте mtevilctl rollback."),
       el("h2","","Последние события"),...(state.events?.length?state.events.map(hint):[hint("Событий пока нет.")]));
   }
   function doctor(){
-    if(!csrf || pending)return;
+    if(!csrf || pending || !can("doctor"))return;
     open("Проверка прокси");
     action({action:"doctor"},null,result=>{
       const output=[];
@@ -558,8 +615,11 @@
   }
   async function logout(){
     try{if(csrf)await request("logout",{});expired();}
-    catch{notice("Не удалось выйти. Остановите панель в терминале.");}
+    catch{if(!stopped)notice(passwordMode?"Не удалось выйти. Проверьте соединение и повторите.":"Не удалось выйти. Остановите панель в терминале.");}
   }
+  $("account").onclick=()=>{
+    if(account&&!stopped)window.mtevilAccount(account,request,expired);
+  };
   const commands={add,system,doctor,flow,strategy,logout,
     close:()=>dialog.close(),
     theme:()=>{
@@ -576,20 +636,146 @@
     document.querySelectorAll("[data-range]").forEach(n=>n.setAttribute("aria-pressed",n===b));
     plot();
   };
-  async function start(){
+  const loginForm=$("login-form"), loginError=$("login-error");
+  function showPassword(visible){
+    $("password").type=visible?"text":"password";
+    $("reveal").setAttribute("aria-label",visible?"Скрыть пароль":"Показать пароль");
+    $("reveal").replaceChildren(icon(visible?"conceal":"eye"));
+  }
+  function clearKey(){
+    $("enrollment").hidden=true;
+    $("enroll-qr").width=0;
+    $("enroll-key").textContent="";
+    $("manual").open=false;
+    $("enroll").hidden=false;
+  }
+  function clearLogin(){
+    clearKey();
+    showPassword(false);
+    loginForm.reset();
+    loginError.textContent="";
+    $("recovery").open=false;
+  }
+  function authScreen(ready){
+    stopped=true;
+    clearLogin();
+    document.title="Вход в панель · mtevil";
+    const {host}=location;
+    $("login-host").textContent=host;
+    loginForm.hidden=!ready;
+    $("auth-retry").hidden=ready;
+    $("access").hidden=false;
+  }
+  function remember(answer){
+    if(typeof answer?.csrf!=="string"||!answer.csrf)throw Error();
+    sessionStorage.setItem("mtevil-csrf",answer.csrf);
+    csrf=answer.csrf;
+  }
+  function enrollKey({secret,uri}){
+    if(typeof secret!=="string" || !secret || typeof uri!=="string" || !uri.startsWith("otpauth://totp/"))
+      throw Error();
+    const qr=$("enroll-qr");
+    $("enroll-key").textContent=secret;
+    $("enroll").hidden=true;
+    $("enrollment").hidden=false;
+    qr.hidden=false;
+    try{window.mtevilQR(qr,uri);}
+    catch{qr.hidden=true;$("manual").open=true;}
+    $("enrollment").scrollIntoView({block:"nearest"});
+  }
+  async function submitLogin(enroll){
+    if(!https||!passwordMode||!stopped||loginForm.hidden||$("signin").disabled)return;
+    loginError.textContent="";
+    showPassword(false);
+    if(!$("login").value||!$("password").value){
+      loginError.textContent="Введите логин и пароль.";
+      (!$("login").value?$("login"):$("password")).focus();return;
+    }
+    if(!enroll&&!/^[0-9]{6}$/.test($("code").value)){
+      loginError.textContent="Введите 6 цифр из приложения или настройте 2FA при первом входе.";
+      $("code").focus();return;
+    }
+    const denied="Не удалось войти. Проверьте данные и повторите попытку.";
+    if(!/^[A-Za-z0-9._@-]{1,64}$/.test($("login").value)||!/^[\s\S]{15,128}$/u.test($("password").value)){
+      loginError.textContent=denied;return;
+    }
+    const controls=[...loginForm.elements];
+    controls.forEach(n=>n.disabled=true);
+    loginForm.setAttribute("aria-busy","true");
     try{
-      if(token && !["main","people"].includes(token)){
-        const answer=await request("session",{token});
-        csrf=answer.csrf;sessionStorage.setItem("mtevil-csrf",csrf);
+      // Only the form and the outgoing same-origin JSON body ever hold credentials.
+      const response=fetch(enroll?"/api/enroll":"/api/login",{
+        method:"POST",cache:"no-store",redirect:"error",mode:"same-origin",signal:AbortSignal.timeout(20000),
+        headers:{"X-Mtevil-Request":"panel","Content-Type":"application/json"},
+        body:JSON.stringify({login:$("login").value,password:$("password").value,
+          code:enroll?undefined:$("code").value})
+      });
+      $("code").value="";
+      if(!enroll)$("password").value="";
+      const res=await response;
+      if(res.status===429)loginError.textContent="Слишком много попыток. Попробуйте позже.";
+      else if(res.status===401||res.status===403)loginError.textContent=denied;
+      else if(!res.ok)throw Error();
+      else if(enroll)enrollKey(await res.json());
+      else{
+        remember(await res.json());
+        clearLogin();
+        $("access").hidden=true;
+        stopped=false;
+        await poll();
       }
+    }catch{
+      loginError.textContent="Вход временно недоступен. Попробуйте позже.";
+    }finally{
+      controls.forEach(n=>n.disabled=false);
+      loginForm.removeAttribute("aria-busy");
+      if(loginError.textContent){
+        $("password").value="";
+        loginError.scrollIntoView({block:"nearest"});
+      }
+    }
+  }
+  $("reveal").onclick=()=>showPassword($("password").type==="password");
+  $("hide-key").onclick=()=>{clearKey();$("code").focus();};
+  $("login").oninput=clearKey;
+  $("enroll").onclick=()=>submitLogin(true);
+  loginForm.onsubmit=event=>{event.preventDefault();submitLogin(false);};
+  $("retry").onclick=reloadRoot;
+  async function start(){
+    if(https){
+      try{
+        const res=await fetch("/api/auth",{headers:{"X-Mtevil-Request":"panel"},cache:"no-store",
+          mode:"same-origin",redirect:"error",signal:AbortSignal.timeout(20000)});
+        if(!res.ok)throw Error();
+        const {mode}=await res.json();
+        if(mode!=="password"&&mode!=="link")throw Error();
+        passwordMode=mode==="password";
+      }catch{token="";authScreen(false);return;}
+    }
+    if(passwordMode){
+      token="";
+      if(!csrf){authScreen(true);return;}
+    }else dashboard();
+    stopped=false;
+    try{
+      if(token && !["main","people"].includes(token))remember(await request("session",{token}));
       token="";
       await poll();
     }catch{token="";if(!stopped)health("Не удалось открыть панель",https
       ? "Запустите mtevilctl panel на сервере и откройте новую ссылку из терминала."
       : "Проверьте туннель SSH и запустите mtevilctl panel заново.","bad");}
-    setInterval(()=>{if(!document.hidden)poll();},5000);
-    document.addEventListener("visibilitychange",()=>{if(!document.hidden)poll();});
-    window.addEventListener("pagehide",()=>{if(dialog.open)dialog.close();clean();});
   }
+  setInterval(()=>{if(!document.hidden)poll();},5000);
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden)poll();});
+  window.addEventListener("pagehide",()=>{
+    if(passwordMode){
+      document.body.classList.add("locked");
+      clearView();
+    }else{
+      if(dialog.open)dialog.close();
+      clean();
+    }
+  });
+  window.addEventListener("pageshow",event=>{if(event.persisted&&passwordMode)reloadRoot();});
   start();
 })();

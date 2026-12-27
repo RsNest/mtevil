@@ -7727,8 +7727,8 @@ def main(argv: list[str] | None = None) -> int:
         check_domain_flags()
     if args.command in ("backup", "restore") and len(args.extra) != 1:
         parser.error(f"Укажите один файл, например mtevilctl {args.command} proxy.gpg")
-    if args.command == "panel" and args.extra and args.extra not in (["setup"], ["ssh"], ["status"], ["disable"]):
-        parser.error("Допустимы mtevilctl panel, panel setup, panel ssh, panel status и panel disable")
+    if args.command == "panel" and args.extra and args.extra not in (["setup"], ["ssh"], ["status"], ["disable"], ["auth"], ["serve"]):
+        parser.error("Допустимы mtevilctl panel, panel setup, panel ssh, panel status, panel auth, panel serve и panel disable")
     # Commands passing args.extra wholesale validate it in their own handlers.
     # Never silently discard an operand of a mutating command (e.g. update TAG).
     if args.extra and args.command not in ("flow", "multipath", "cluster", "schedule", "diagnostics", "history"):

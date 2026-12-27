@@ -11,6 +11,8 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+import build_panel
+import panel_auth
 import setup
 
 
@@ -18,7 +20,8 @@ DEPLOY = Path(__file__).resolve().parent
 TOOLS = ("setup.py", "mtevilctl", "panel.pyz")
 OLD_IMAGE = "sha256:" + "a" * 64
 NEW_IMAGE = "sha256:" + "b" * 64
-ASSETS = ("index.html", "panel.js", "panel.css", "qr.js", "font.woff2", "LICENSE.txt")
+ASSETS = ("index.html", "panel.js", "panel.css", "panel_accounts.js", "panel_accounts.css",
+          "qr.js", "font.woff2", "LICENSE.txt")
 
 
 class PanelDeliveryTests(unittest.TestCase):
@@ -32,18 +35,22 @@ class PanelDeliveryTests(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("MTEVIL_", "MTVEIL_"))}
         self.env.update(HOME=str(tmp), MTEVIL_DIR=str(self.root),
                         MTEVIL_RELEASE_BASE_URL=self.releases.as_uri())
-        for name in ("setup.py", "mtevilctl", "build_panel.py", "panel_gateway.py"):
+        for name in ("setup.py", "mtevilctl", "build_panel.py", "panel_gateway.py", "panel_auth.py"):
             shutil.copyfile(DEPLOY / name, self.source / name)
+        (self.source / "vendor").mkdir()
+        shutil.copyfile(DEPLOY / "vendor" / panel_auth.WHEEL, self.source / "vendor" / panel_auth.WHEEL)
         (self.source / "panel_assets").mkdir()
         for name in ASSETS:
             (self.source / "panel_assets" / name).write_bytes(name.encode())
         (self.source / "panel.py").write_text("""
 import panel_data
+import panel_auth
 import pkgutil
 import setup
 def main(deploy_dir):
     assert setup.parse_semver_tag("v0.7.0")
     assert pkgutil.get_data(__name__, "panel_assets/font.woff2") == b"font.woff2"
+    assert panel_auth.otp_module().TOTP
     print(panel_data.VERSION, deploy_dir)
     return 0
 """)
@@ -172,17 +179,38 @@ def run(root, action, archive):
         (self.source / "panel_assets" / "secret").write_text("must not be bundled")
         out = self.build()
         first = (out / "panel.pyz").read_bytes()
+        with zipfile.ZipFile(self.source / "vendor" / panel_auth.WHEEL) as wheel:
+            modules = {n: wheel.read(n) for n in wheel.namelist() if n.startswith("pyotp/") and n.endswith(".py")}
+            license_text = wheel.read(next(n for n in wheel.namelist() if n.endswith("/licenses/LICENSE")))
         with zipfile.ZipFile(out / "panel.pyz") as archive:
             self.assertCountEqual(archive.namelist(),
-                                  ["panel.py", "panel_data.py", "panel_gateway.py", "backup.py",
+                                  ["panel.py", "panel_data.py", "panel_gateway.py", "panel_auth.py", "backup.py",
+                                   *modules, "pyotp/LICENSE",
                                    *("panel_assets/" + n for n in ASSETS)])
+            for name, data in modules.items():
+                self.assertEqual(archive.read(name), data)
+            self.assertEqual(archive.read("pyotp/LICENSE"), license_text)
             self.assertTrue(all(i.compress_type == zipfile.ZIP_STORED for i in archive.infolist()))
         os.utime(self.source / "panel.py", (1000000000, 1000000000))
         self.assertEqual((self.build() / "panel.pyz").read_bytes(), first)
         self.install_tools(out)
+        for module in ("pyotp.py", "panel_auth.py"):
+            (self.root / module).write_text("raise AssertionError('unsafe import')")
         run = self.panel(self.root)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.strip(), f"v0.8.0 {self.root}")
+
+    def test_build_rejects_modified_or_linked_otp_files(self):
+        out = self.releases / "broken"
+        path = self.source / "vendor" / panel_auth.WHEEL
+        path.write_bytes(path.read_bytes() + b"bad")
+        with self.assertRaises(ValueError):
+            build_panel.build(self.source, out)
+        path.unlink()
+        path.symlink_to(DEPLOY / "vendor" / panel_auth.WHEEL)
+        with self.assertRaises(ValueError):
+            build_panel.build(self.source, out)
+        self.assertFalse((out / "panel.pyz").exists())
 
     def test_release_never_imports_a_substitute_module(self):
         self.install_tools(self.build())

@@ -8,9 +8,11 @@ import argparse
 import contextlib
 import http.client
 import io
+import json
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
 import ssl
 import subprocess
@@ -233,7 +235,43 @@ def browser(root, env, url, chromium):
             raise RuntimeError("Browser failed at " + (stage if f'"{stage}"' in BROWSER else "startup") + " " + safe)
 
 
-def exercise(root, env, hostname, caddy, chromium):
+def check_accounts(root, env, cfg, chromium, panel, gateway):
+    import panel_auth as auth
+    directory = root / gateway.DIRECTORY
+    gateway.private_folder(directory)
+    password, initial, changed = (secrets.token_urlsafe(24) for _ in range(3))
+    owner = auth._fresh("owner", password, "admin")
+    owner.update(secret=auth.otp_module().random_base32(), counter=0)
+    auth._save(directory, {owner["id"]: owner})
+    args = dict(origin="https://" + gateway.authority(cfg), password=password, initial=initial,
+                changed=changed, adminKey=owner["secret"])
+    script = Path(__file__).with_name("panel_browser_accounts.cjs").resolve()
+    # Caddy uses this test's private socket. Keep secrets in pipes, never argv.
+    with panel.PublicServer(panel.Installation(root), gateway.socket_path(root), gateway.authority(cfg),
+                            credentials=auth.Accounts(directory)) as backend:
+        worker = threading.Thread(target=backend.serve_forever, args=(0.05,), daemon=True)
+        worker.start()
+        try:
+            with socket.socket() as blocked:
+                blocked.bind((IP, 0))
+                completed = subprocess.run(
+                    ["node", str(script), chromium, str(blocked.getsockname()[1]), DOMAIN,
+                     sys.executable, str(Path(auth.__file__).parent)],
+                    input=json.dumps(args), text=True, cwd=root, timeout=60, capture_output=True,
+                    env=dict(env, NODE_PATH=os.environ.get("NODE_PATH", "")))
+            stage = completed.stdout.strip()
+            require(completed.returncode == 0, "Accounts browser failed at " +
+                    (stage if re.fullmatch(r"[a-z-]{1,20}", stage) else "startup"))
+        finally:
+            backend.shutdown()
+            worker.join(3)
+            gateway.socket_path(root).unlink(missing_ok=True)
+    rows = auth._read(directory)
+    require(len(rows) == 1 and rows[owner["id"]]["login"] == "owner-renamed"
+            and auth._matches(rows[owner["id"]], changed), "Profile was not persisted")
+
+
+def exercise(root, env, hostname, caddy, chromium, accounts=False):
     import panel
     import panel_gateway as gateway
     from check_https_compat import serve
@@ -308,7 +346,11 @@ def exercise(root, env, hostname, caddy, chromium):
         require(seen and all(row[0] for row in seen), "Host mismatch")
         require(all(row[1] for row in seen), "Origin mismatch")
         require(all(row[2] for row in seen), "Forwarded header reached backend")
+        if accounts:
+            check_accounts(root, env, cfg, chromium, panel, gateway)
     print(cfg["kind"], "TLS 1.3/h2, default port, readiness, headers, login, replay, polling, Flow, logout and 502 OK")
+    if accounts:
+        print(cfg["kind"], "scrypt, 2FA, replay, enrollment, concurrent roles, revoke, delete and profile change OK")
 
 
 def main():
@@ -316,6 +358,7 @@ def main():
     parser.add_argument("caddy")
     parser.add_argument("--chromium", default=os.environ.get("CHROMIUM_PATH", "chromium"))
     parser.add_argument("--certutil", default="certutil")
+    parser.add_argument("--accounts", action="store_true", help="Exercise real panel accounts with disposable data")
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1])
     args = parser.parse_args()
     sys.path[:0] = [str(args.repo.resolve() / folder) for folder in ("scripts", "deploy")]
@@ -326,7 +369,7 @@ def main():
         env = dict(PATH=os.environ["PATH"], HOME=str(root), TMPDIR=str(root))
         trust(root, env, executable(args.certutil))
         for hostname in (IP, DOMAIN):
-            exercise(root, env, hostname, executable(args.caddy), executable(args.chromium))
+            exercise(root, env, hostname, executable(args.caddy), executable(args.chromium), args.accounts)
 
 
 if __name__ == "__main__":
