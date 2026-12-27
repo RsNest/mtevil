@@ -106,7 +106,7 @@ class FakeInstallation:
         with self.lock:
             nodes = self.state["egress_nodes"]
             users = self.state["users"]
-            cfg = {"egress_upstreams": [n["name"] for n in nodes], "secret_file": "fixture"}
+            cfg = {"egress_upstreams": [n["name"] for n in nodes], "secret_file": "fixture", "users_file": "fixture-users"}
             args = panel_data._arguments(data, "edge", cfg)
             if args[0] != "doctor" and data.get("revision") != self.state["revision"]:
                 raise panel.PanelError("Unexpected fixture revision")

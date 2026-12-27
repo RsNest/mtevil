@@ -306,6 +306,8 @@ def _arguments(data, role, cfg):
         return ["doctor", "--json", "--all-dcs"]
     if role == "egress":
         raise PanelError("Управление доступно на входном сервере direct или edge.")
+    if action == "add" and not cfg.get("users_file"):
+        raise PanelError("В старой установке не настроен список пользователей. Укажите users_file и перезапустите прокси.")
     if action in ("add", "remove", "rotate", "weight", "link"):
         name = data.get("name")
         primary = data.get("primary", False)
@@ -521,6 +523,8 @@ class Installation:
         current = self._read(role, cfg, base, logs=False)
         if not current["revision"] or not hmac.compare_digest(current["revision"], revision):
             raise PanelError("Настройки изменились или данные устарели. Обновите страницу и откройте действие заново.")
+        if data["action"] == "remove" and not cfg.get("secret_file") and len(current["users"]) == 1:
+            raise PanelError("Это последний ключ. Перевыпустите его или добавьте нового пользователя, иначе прокси не запустится после перезагрузки.")
         if data["action"] in ("remove", "rotate", "weight", "link"):
             if not any(u["name"] == data["name"] and u["primary"] == data.get("primary", False)
                        for u in current["users"]):

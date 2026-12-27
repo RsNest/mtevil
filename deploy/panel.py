@@ -142,14 +142,15 @@ class Server(ThreadingHTTPServer):
 
     def snapshot(self):
         with self.poll:
-            if self.cached is None or time.monotonic() >= self.until:
+            started = time.monotonic()
+            if self.cached is None or started >= self.until:
                 try:
                     snapshot = self.installation.snapshot()
                     rates(snapshot, self.cached)
                 except Exception:
                     snapshot = dict(self.cached or {}, stale=True, unavailable=True)
                 self.cached = snapshot
-                self.until = time.monotonic() + 5
+                self.until = started + 4.5
             return self.cached
 
     def perform(self, data):

@@ -445,3 +445,17 @@ class PanelDataTests(unittest.TestCase):
         with self.assertRaises(panel.PanelError):
             self.install.perform(dict(action="link", name="absent", revision=rev))
         self.assertTrue(all(c.args[0][0] == "docker" for c in self.run.call_args_list))
+
+    def test_removing_last_key_cannot_break_next_start(self):
+        self.stats["users"] = self.stats["users"][:1]
+        del self.cfg["secret_file"]
+        self.write_config()
+        self.run.return_value=output("")
+        rev=self.dialog()
+        with self.assertRaisesRegex(panel.PanelError, "последний"):
+            self.install.perform(dict(action="remove",name="alice",revision=rev))
+        self.assertTrue(all(call.args[0][0]=="docker" for call in self.run.call_args_list))
+
+    def test_add_requires_live_reload_in_legacy_config(self):
+        with self.assertRaisesRegex(panel.PanelError, "перезапустите"):
+            panel._arguments({"action":"add","name":"adam"}, "direct", {"secret_file":"/private-key"})

@@ -145,3 +145,19 @@ class OwnerApi(unittest.TestCase):
             panel.rates(other,old)
             self.assertIsNone(other.get("to_clients_mbps"))
             self.assertIsNone(other["users"][0].get("rate_mbps"))
+
+    def test_five_second_poll_is_timed_from_start_of_collection(self):
+        from unittest.mock import patch
+        clock=[100.]
+        def collect():
+            self.stub.reads+=1
+            clock[0]+=1
+            return {"users":[]}
+        with patch.object(self.stub, "snapshot", collect), patch.object(panel.time, "monotonic", lambda: clock[0]):
+            self.server.snapshot()
+            clock[0]=104
+            self.server.snapshot()
+            self.assertEqual(self.stub.reads,1)
+            clock[0]=105
+            self.server.snapshot()
+            self.assertEqual(self.stub.reads,2)
