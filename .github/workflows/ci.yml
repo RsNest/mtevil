@@ -61,7 +61,7 @@ jobs:
       fail-fast: false
       matrix:
         # Keep the original Ubuntu 24.04 parser. Newer 3.12 patch releases also accept mixed arguments.
-        python: &deploy-python ['3.11', '3.12.3', '3.13']
+        python: ['3.11', '3.12.3', '3.13']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v6
@@ -215,12 +215,13 @@ jobs:
     needs: [scope, docker]
     if: needs.scope.outputs.deploy_matrix != '[]'
     name: Deploy tests (${{ matrix.suite }}, Python ${{ matrix.python }})
-    runs-on: ubuntu-24.04
+    # Match the Docker build and release runners so image IDs survive save/load.
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         suite: ${{ fromJson(needs.scope.outputs.deploy_matrix) }}
-        python: *deploy-python
+        python: ['3.11', '3.12', '3.13']
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -241,7 +242,9 @@ jobs:
           EXPECTED_ID: ${{ needs.docker.outputs.image_id }}
         run: |
           docker load -i /tmp/mtevil-image/mtevil-image.tar.gz
-          test "$(docker image inspect --format '{{.Id}}' mtevil:ci)" = "$EXPECTED_ID"
+          loaded_id=$(docker image inspect --format '{{.Id}}' mtevil:ci)
+          echo "Loaded image ID $loaded_id"
+          test "$loaded_id" = "$EXPECTED_ID"
 
       - name: Run deploy suite ${{ matrix.suite }}
         env:
