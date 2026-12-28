@@ -308,6 +308,77 @@ esac
         self.assertEqual(rolled_back.returncode, 0, rolled_back.stderr)
         self.assertIn("v0.8.0", self.panel(self.root).stdout)
 
+    def legacy_panel(self):
+        release = self.build()
+        archive = release / "panel.pyz"
+        with zipfile.ZipFile(archive) as current:
+            parts = [(p, current.read(p)) for p in current.namelist() if p != "panel_auth.py"]
+        old = hashlib.sha256(archive.read_bytes()).hexdigest()
+        with zipfile.ZipFile(archive, "w") as legacy:
+            for name, contents in parts:
+                legacy.writestr(name, contents)
+        helper = release / "setup.py"
+        helper.write_text(helper.read_text().replace(old, hashlib.sha256(archive.read_bytes()).hexdigest()))
+        (release / "SHA256SUMS").write_text("".join(
+            f"{hashlib.sha256((release / n).read_bytes()).hexdigest()}  {n}\n" for n in TOOLS))
+        return release
+
+    def test_public_accounts_require_disable_before_legacy_rollback(self):
+        old = self.legacy_panel()
+        self.install_tools(old)
+        self.fake_docker()
+        new = self.build("v0.8.1")
+        self.assertEqual(self.cli("update", "--version", "v0.8.1").returncode, 0)
+        directory = self.root / ".panel-https"
+        directory.mkdir(mode=0o700)
+        (directory / "access.json").touch()
+        for marker in ("accounts.json", "auth.required"):
+            (directory / marker).touch()
+            result = self.cli("rollback")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("panel disable", result.stderr)
+            self.assertIn("v0.8.1", (self.root / ".env").read_text())
+            for name in TOOLS:
+                self.assertEqual((self.root / name).read_bytes(), (new / name).read_bytes())
+            (directory / marker).unlink()
+        (directory / "accounts.json").touch()
+        (directory / "access.json").unlink()
+        self.assertEqual(self.cli("rollback").returncode, 0)
+        self.assertTrue((directory / "accounts.json").exists())
+        self.assertEqual((old / "panel.pyz").read_bytes(), (self.root / "panel.pyz").read_bytes())
+
+    def test_public_accounts_protected_before_handoff_from_older_image(self):
+        self.legacy_panel()
+        self.install_tools(self.build("v0.8.1"))
+        self.docker_mocks()
+        directory = self.root / ".panel-https"
+        directory.mkdir(mode=0o700)
+        (directory / "access.json").touch()
+        (directory / "auth.required").touch()
+        with patch.object(setup, "inspect_current_deployment", return_value=(OLD_IMAGE, None, "v0.7.0")), \
+                patch.object(subprocess, "call", return_value=0) as child:
+            self.assertEqual(setup.run_update_command(self.root, "v0.8.0"), 1)
+            child.assert_not_called()
+            (directory / "access.json").unlink()
+            self.assertEqual(setup.run_update_command(self.root, "v0.8.0"), 0)
+            child.assert_called_once()
+
+    def test_public_accounts_require_disable_before_explicit_downgrade(self):
+        self.legacy_panel()
+        new = self.build("v0.8.1")
+        self.install_tools(new)
+        self.fake_docker()
+        (self.root / ".env").write_text("MTEVIL_IMAGE=local:v0.8.1\n")
+        directory = self.root / ".panel-https"
+        directory.mkdir(mode=0o700)
+        (directory / "access.json").touch()
+        (directory / "auth.required").touch()
+        result = self.cli("update", "--version", "v0.8.0")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("panel disable", result.stderr)
+        self.assertFalse((self.root / "rollback.json").exists())
+        self.assertIn("v0.8.1", (self.root / ".env").read_text())
+
     def test_offline_rollback_restores_complete_bundle_and_checks_hashes(self):
         old = self.build()
         self.install_tools(old)

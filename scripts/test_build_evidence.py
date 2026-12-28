@@ -15,6 +15,10 @@ import build_evidence as evidence
 
 
 TAG = "v0.8.0"
+AUTH_TAG = "v0.8.1"
+AUTH_FILES = {"docs/panel/auth.md", "docs/panel/login-dark-360.png",
+              "docs/panel/create-light-360.png", "docs/panel/accounts-light-1440.png",
+              "scripts/panel_browser_accounts.cjs"}
 COMMIT = "abcd" * 10
 INSTALL = {"install.sh", "setup.py", "mtevilctl", "panel.pyz"}
 EXTRA = {"v0.8.0.jpg", "normal-dark-1440.png", "normal-light-360.png",
@@ -40,6 +44,59 @@ class EvidenceTests(unittest.TestCase):
 
     def build(self, tag=TAG):
         return evidence.build(self.root, tag, self.output, COMMIT)
+
+    def account_inputs(self):
+        shutil.copyfile(self.report, self.docs / f"{AUTH_TAG}.tests.md")
+        shutil.copyfile(self.cover, self.docs / f"{AUTH_TAG}.jpg")
+        for name in AUTH_FILES:
+            shutil.copyfile(evidence.ROOT / name, self.root / name)
+
+    def test_account_archive_keeps_gateway_and_browser_scenario_together(self):
+        self.account_inputs()
+        (self.root / "docs/panel/accounts.json").write_text("private fixture")
+        (self.root / "scripts/local.cjs").write_text("private fixture")
+        self.build()
+        with zipfile.ZipFile(self.output / f"{TAG}.tests.zip") as previous:
+            self.assertEqual(len(previous.namelist()), 50)
+            self.assertNotIn("--accounts", previous.read("README.md").decode())
+            expected = {name.replace(TAG, AUTH_TAG) for name in previous.namelist()} | AUTH_FILES
+        assets = self.build(AUTH_TAG)
+        self.assertEqual(set(assets), {name.replace(TAG, AUTH_TAG) for name in EXTRA})
+        path = self.output / f"{AUTH_TAG}.tests.zip"
+        with zipfile.ZipFile(path) as archive:
+            self.assertIsNone(archive.testzip())
+            self.assertEqual(len(expected), 55)
+            self.assertEqual(archive.namelist(), sorted(expected))
+            readme = archive.read("README.md").decode()
+            self.assertIn("docs/panel/auth.md", readme)
+            self.assertIn("--accounts", readme)
+            self.assertIn("--repo", readme)
+            archive.extractall(self.root / "unpacked")
+        script = self.root / "unpacked/scripts/check_panel_gateway.py"
+        for name in AUTH_FILES:
+            self.assertEqual((self.root / "unpacked" / name).read_bytes(), (self.root / name).read_bytes())
+        help_text = subprocess.check_output([sys.executable, "-I", "-B", script, "--help"], text=True, timeout=10)
+        self.assertIn("--accounts", help_text)
+        self.assertIn("--repo", help_text)
+        first = {name: (self.output / name).read_bytes() for name in assets}
+        os.utime(self.root / "scripts/panel_browser_accounts.cjs", (1_000_000_000, 1_000_000_000))
+        self.output = self.root / "rebuilt"
+        self.assertEqual(first, {name: (self.output / name).read_bytes() for name in self.build(AUTH_TAG)})
+
+    def test_account_release_rejects_missing_inputs_and_sensitive_content(self):
+        self.account_inputs()
+        for name in (*AUTH_FILES, f"docs/releases/{AUTH_TAG}.tests.md"):
+            with self.subTest(path=name):
+                path = self.root / name
+                data = path.read_bytes()
+                path.unlink()
+                with self.assertRaises(ValueError):
+                    self.build(AUTH_TAG)
+                path.write_bytes(data)
+        (self.root / "scripts/panel_browser_accounts.cjs").write_text("fixture?secret=" + "a" * 32)
+        with self.assertRaises(ValueError):
+            self.build(AUTH_TAG)
+        self.assertFalse(self.output.exists())
 
     def test_exact_inputs_archive_and_separate_checksums(self):
         self.output.mkdir()
@@ -175,7 +232,8 @@ if [[ "$name" == "$BAD_DOWNLOAD" ]]; then echo wrong >> "$4"; fi
                                  cwd=self.root, env=env, text=True, capture_output=True, timeout=30)
             self.assertEqual(run.returncode == 0, success, run.stderr)
             if success:
-                expected = INSTALL | {"SHA256SUMS"} | (EXTRA if tag == TAG else set())
+                extra = {name.replace(TAG, tag) for name in EXTRA} if tag in (TAG, AUTH_TAG) else set()
+                expected = INSTALL | {"SHA256SUMS"} | extra
                 self.assertEqual({file.name for file in store.iterdir()}, expected)
                 self.assertCountEqual(fetched.read_text().splitlines(), expected)
                 self.assertEqual({line.split()[1] for line in (store / "SHA256SUMS").read_text().splitlines()},
@@ -192,4 +250,6 @@ if [[ "$name" == "$BAD_DOWNLOAD" ]]; then echo wrong >> "$4"; fi
         (store / "v0.8.0.tests.zip").write_bytes(b"changed")
         simulate(TAG, success=False)
         self.assertFalse(report.exists(), "must compare all existing assets before uploading missing ones")
+        self.account_inputs()
+        simulate(AUTH_TAG)
         simulate("v0.7.1")  # Stale evidence in dist must not leak into a legacy release.
