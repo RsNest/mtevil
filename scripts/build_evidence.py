@@ -19,6 +19,9 @@ SCREENS = tuple(
 PREVIEWS = ("normal-dark-1440.png", "normal-light-360.png")
 HTTPS_TESTS = ("scripts/check_panel_gateway.py", "scripts/check_panel_renewal.py",
                "scripts/check_https_compat.py")
+ACCOUNT_FILES = ("docs/panel/auth.md", "docs/panel/login-dark-360.png",
+                 "docs/panel/create-light-360.png", "docs/panel/accounts-light-1440.png",
+                 "scripts/panel_browser_accounts.cjs")
 
 
 def _read(root, name):
@@ -59,7 +62,7 @@ def build(root: Path, tag: str, output: Path, commit: str, repo: str = "RsNest/m
         raise ValueError("invalid release tag")
     root = root.resolve()
     report = f"docs/releases/{tag}.tests.md"
-    if tag != "v0.8.0":
+    if tag not in ("v0.8.0", "v0.8.1"):
         if tuple(map(int, match.groups())) <= (0, 8, 0):
             return ()
         if not (root / report).exists() and not (root / report).is_symlink():
@@ -70,6 +73,28 @@ def build(root: Path, tag: str, output: Path, commit: str, repo: str = "RsNest/m
     # Never enumerate dist or a documentation directory. Logs, local state
     # and unrelated reports must not enter the publication list or the ZIP.
     files = {path: _read(root, path) for path in (report, *GUIDES, *SCREENS, *HTTPS_TESTS)}
+    accounts = ""
+    if tag == "v0.8.1":
+        files.update({path: _read(root, path) for path in ACCOUNT_FILES})
+        accounts = """
+## Проверка входа и ролей
+
+[Инструкция и ещё три снимка](docs/panel/auth.md) показывают вход и настройку аккаунтов.
+Распакуйте исходники по ссылке ниже в отдельный каталог. Из корня этого архива
+с проверками выполните команды, заменив путь к исходникам на свой.
+
+```bash
+repo=/path/to/mtevil
+(cd "$repo/deploy" && python3 -B -m unittest test_panel_accounts test_panel_auth_cli test_panel_login test_panel_delivery)
+python3 -I -B scripts/check_panel_gateway.py caddy --repo "$repo" --accounts
+```
+
+Для второго шага нужны Caddy, OpenSSL, certutil, Chromium и Node.js с Playwright.
+Укажите абсолютный путь к каталогу node_modules в NODE_PATH. Если Chromium
+не входит в PATH, передайте путь к нему через --chromium. Оставьте
+`panel_browser_accounts.cjs` рядом с `check_panel_gateway.py`. Сценарий создаёт
+временные учётные записи и проверяет вход по HTTPS на локальном стенде.
+"""
     files["README.md"] = f"""# Проверки mtevil {tag}
 
 [Отчёт]({report}) · [Измерения](docs/agent/measurements-p2.md) · [Модель угроз](docs/threat-model.md)
@@ -80,7 +105,7 @@ def build(root: Path, tag: str, output: Path, commit: str, repo: str = "RsNest/m
 Укажите путь к распакованным исходникам параметром `--repo-root` для check_panel_renewal.py
 и `--repo` для check_panel_gateway.py. Для check_https_compat.py передайте путь к
 собранному двоичному файлу mtevil. Зависимости и команды приведены в отчёте.
-
+{accounts}
 [Исходники этой версии](https://github.com/{repo}/tree/{commit}) можно
 [скачать одним архивом](https://github.com/{repo}/archive/{commit}.zip).
 Тесты находятся в каталогах `tests`, `crates`, `deploy` и `scripts`.

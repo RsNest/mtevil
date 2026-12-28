@@ -2542,6 +2542,51 @@ def _publish_files(root: Path, staged: list[Path], *, remove: tuple[str, ...] = 
             raise
 
 
+@contextlib.contextmanager
+def _guard_panel_replacement(root: Path, staging: Path | None):
+    """Keep the gateway lock until legacy tools are installed or the switch fails."""
+    import fcntl
+    import stat
+    import zipfile
+
+    def present(path):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return False
+        return True
+
+    directory = root / ".panel-https"
+    if staging is None or not present(directory):
+        yield
+        return
+    info = directory.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        raise RuntimeError("Проверьте владельца и права 0700 каталога .panel-https")
+    # Inspect the verified archive without importing the target program.
+    # A v0.8.0 snapshot can contain either the original panel or its 2FA add-on.
+    if _panel_digest(staging / "setup.py"):
+        try:
+            with zipfile.ZipFile(staging / "panel.pyz") as bundle:
+                supported = "panel_auth.py" in bundle.namelist()
+        except zipfile.BadZipFile:
+            raise ChecksumError("Повреждён архив панели") from None
+        if supported:
+            yield
+            return
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(directory / "lock", flags, 0o600), "wb") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Остановите процесс панели перед возвратом к старой версии") from None
+        if present(directory / "access.json") and any(
+                present(directory / name) for name in ("accounts.json", "auth.required")):
+            raise RuntimeError("Старая панель не поддерживает 2FA. Сначала выполните mtevilctl panel disable")
+        yield
+
+
 def _publish_tools(root: Path, staging: Path) -> None:
     digest = _panel_digest(staging / "setup.py")
     if digest:
@@ -3738,7 +3783,7 @@ def perform_rollback(
                     return switch or stack.enter_context(_protect_update(deploy_dir, fd, image_id))
 
                 return _perform_rollback(deploy_dir, Path(directory), auto_from_failed_update,
-                                         verify_e2e, probe_image_hint, protect)
+                                         verify_e2e, probe_image_hint, protect, stack)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         print(err_text(f"Не удалось выполнить откат: {exc}."), file=sys.stderr)
         return 1
@@ -3760,7 +3805,7 @@ def _stage_rollback_tools(root: Path, staging: Path, meta: dict) -> bool:
     return True
 
 
-def _perform_rollback(deploy_dir, staging, auto_from_failed_update, verify_e2e, probe_image_hint, protect):
+def _perform_rollback(deploy_dir, staging, auto_from_failed_update, verify_e2e, probe_image_hint, protect, stack):
     rb_meta_file = deploy_dir / "rollback.json"
     if not rb_meta_file.is_file():
         print(err_text(f"Снимок для отката не найден в {deploy_dir} (нет rollback.json)."), file=sys.stderr)
@@ -3781,6 +3826,8 @@ def _perform_rollback(deploy_dir, staging, auto_from_failed_update, verify_e2e, 
         return 1
 
     restore_tools = not auto_from_failed_update and _stage_rollback_tools(deploy_dir, staging, meta)
+    if restore_tools:
+        stack.enter_context(_guard_panel_replacement(deploy_dir, staging))
     saved = load_existing_defaults(deploy_dir)
     saved_cfg = saved.get("config") if isinstance(saved.get("config"), dict) else {}
     role = str(saved_cfg.get("role") or "direct")
@@ -4195,16 +4242,19 @@ def _update_locked(
                         allow_prerelease=allow_prerelease,
                         proxy_protocol_allow_from=proxy_protocol_allow_from,
                     )
-                if digest:
-                    reexec_argv[1] = str(candidate)
-                    return subprocess.call(
-                        reexec_argv, pass_fds=(lock_fd,),
-                        env=dict(os.environ, MTEVIL_UPDATE_LOCK_FD=str(lock_fd)),
-                    )
-                # Handoff to a release from before the panel protocol.
-                with _protect_update(deploy_dir, lock_fd, cur_image_id):
-                    _publish_tools(deploy_dir, staging)
-                    _finish_switch(deploy_dir)
+                # The CLI can be newer than the running image. Even an image
+                # upgrade can hand off to a helper predating panel accounts.
+                with _guard_panel_replacement(deploy_dir, staging):
+                    if digest:
+                        reexec_argv[1] = str(candidate)
+                        return subprocess.call(
+                            reexec_argv, pass_fds=(lock_fd,),
+                            env=dict(os.environ, MTEVIL_UPDATE_LOCK_FD=str(lock_fd)),
+                        )
+                    # Handoff to a release from before the panel protocol.
+                    with _protect_update(deploy_dir, lock_fd, cur_image_id):
+                        _publish_tools(deploy_dir, staging)
+                        _finish_switch(deploy_dir)
         except (OSError, ChecksumError, ValueError) as exc:
             print(err_text(f"Не удалось завершить обновление: {exc}."), file=sys.stderr)
             return 1
@@ -4358,7 +4408,7 @@ def _update_locked(
         live = compose_cmd(deploy_dir, project)
         return update_after_drain(live, compose_service(live), drain, lambda: activate(expected), switch=switch)
 
-    with _protect_update(deploy_dir, lock_fd, cur_image_id) as switch:
+    with _guard_panel_replacement(deploy_dir, staged_tools), _protect_update(deploy_dir, lock_fd, cur_image_id) as switch:
         try:
             prepare_update_config(cfg_file, target_version)
             if reexec_argv is not None:
