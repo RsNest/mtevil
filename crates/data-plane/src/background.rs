@@ -130,6 +130,8 @@ pub(crate) fn write_runtime_stats_atomic_with_io(
 }
 
 pub(crate) struct StatsSource {
+    // During handoff a successor must not race a detached blocking write.
+    pub(crate) coordinated: bool,
     counters: Arc<telemetry::Counters>,
     state: std::sync::Weak<State>,
     primary: bool,
@@ -139,6 +141,7 @@ impl From<Arc<telemetry::Counters>> for StatsSource {
     fn from(counters: Arc<telemetry::Counters>) -> Self {
         Self {
             counters,
+            coordinated: false,
             state: std::sync::Weak::new(),
             primary: false,
         }
@@ -149,6 +152,7 @@ impl StatsSource {
     pub(crate) fn client(state: &Arc<State>, primary: bool) -> Self {
         Self {
             counters: state.counters.clone(),
+            coordinated: false,
             state: Arc::downgrade(state),
             primary,
         }
@@ -402,6 +406,7 @@ pub(crate) fn spawn_stats_writer_with_io(
     io: Arc<dyn RuntimeStatsIo>,
 ) -> tokio::task::JoinHandle<()> {
     let source = counters.into();
+    let coordinated = source.coordinated;
     let counters = source.counters.clone();
     counters.ensure_started();
     tokio::spawn(async move {
@@ -450,7 +455,9 @@ pub(crate) fn spawn_stats_writer_with_io(
             });
             let mut handle = handle;
             let bounded = stop_pending;
-            let joined = if bounded {
+            let joined = if coordinated {
+                Some(handle.await)
+            } else if bounded {
                 match timeout(RUNTIME_STATS_SHUTDOWN_WAIT, &mut handle).await {
                     Ok(res) => Some(res),
                     Err(_) => {

@@ -400,48 +400,86 @@ pub(crate) async fn graceful_fin_close(stream: &mut TcpStream, drain_window: Dur
 }
 
 pub(crate) async fn serve(
+    listener: impl Acceptor,
+    state: Arc<State>,
+    max_connections: usize,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    serve_until(
+        listener,
+        state,
+        max_connections,
+        shutdown,
+        std::future::pending(),
+    )
+    .await
+}
+
+/// A worker retirement only closes admission. SIGTERM is still a bounded
+/// service shutdown, including when a previous generation is finishing.
+pub(crate) async fn serve_until(
     mut listener: impl Acceptor,
     state: Arc<State>,
     max_connections: usize,
     shutdown: impl std::future::Future<Output = ()>,
+    retire: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
     let permits = Arc::new(Semaphore::new(max_connections));
     let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
     let mut accept_state = AcceptLoopState::default();
     tokio::pin!(shutdown);
-    loop {
-        // Reap completed tasks before admitting another. A semaphore only bounds
-        // live sessions; without reaping, completed JoinSet entries can accumulate.
-        while tasks.try_join_next().is_some() {}
-        // Acquire before accept: bounded tasks/FDs; overload remains in the kernel backlog.
-        let permit = tokio::select! {
-            permit = permits.clone().acquire_owned() => permit?,
-            _ = &mut shutdown => break,
+    let mut retiring = false;
+    {
+        let stop_accept = async {
+            tokio::select! {
+                _ = &mut shutdown => {},
+                _ = retire => retiring = true,
+            }
         };
-        let accepted = tokio::select! {
-            accepted = listener.accept_conn() => accepted,
-            _ = &mut shutdown => break,
-        };
-        let (socket, peer_addr) = match accept_state
-            .handle_result(accepted, &state.counters, &mut shutdown)
-            .await?
-        {
-            AcceptDecision::Accepted((socket, peer_addr)) => (socket, peer_addr),
-            AcceptDecision::Retry => continue,
-            AcceptDecision::Shutdown => break,
-        };
-        let state = state.clone();
-        let conn_drain = drain_rx.clone();
-        tasks.spawn(async move {
-            let _permit = permit;
-            // Deliberately do not log client addresses, secrets or payload bytes.
-            let _ =
-                connection_with_peer_and_drain(socket, Some(peer_addr), state, conn_drain).await;
-        });
+        tokio::pin!(stop_accept);
+        loop {
+            // Reap completed tasks before admitting another. A semaphore only bounds
+            // live sessions; without reaping, completed JoinSet entries can accumulate.
+            while tasks.try_join_next().is_some() {}
+            // Acquire before accept: bounded tasks/FDs; overload remains in the kernel backlog.
+            let permit = tokio::select! {
+                biased;
+                _ = &mut stop_accept => break,
+                permit = permits.clone().acquire_owned() => permit?,
+            };
+            let accepted = tokio::select! {
+                biased;
+                _ = &mut stop_accept => break,
+                accepted = listener.accept_conn() => accepted,
+            };
+            let (socket, peer_addr) = match accept_state
+                .handle_result(accepted, &state.counters, &mut stop_accept)
+                .await?
+            {
+                AcceptDecision::Accepted((socket, peer_addr)) => (socket, peer_addr),
+                AcceptDecision::Retry => continue,
+                AcceptDecision::Shutdown => break,
+            };
+            let state = state.clone();
+            let conn_drain = drain_rx.clone();
+            tasks.spawn(async move {
+                let _permit = permit;
+                // Deliberately do not log client addresses, secrets or payload bytes.
+                let _ = connection_with_peer_and_drain(socket, Some(peer_addr), state, conn_drain)
+                    .await;
+            });
+        }
+    }
+    drop(listener);
+    if retiring {
+        telemetry::event("upgrade_retiring", 0, json!({"sessions": tasks.len()}));
+        tokio::select! {
+            _ = &mut shutdown => {},
+            _ = async { while tasks.join_next().await.is_some() {} } => return Ok(()),
+        }
     }
     // Stop admission immediately and notify active sessions to close with FIN.
-    drop(listener);
     let _ = drain_tx.send(true);
     telemetry::event(
         "drain_started",
@@ -470,6 +508,17 @@ pub(crate) async fn serve(
         json!({"active":state.counters.active.load(std::sync::atomic::Ordering::Relaxed)}),
     );
     Ok(())
+}
+
+async fn check_replay(state: &State, key: [u8; 32]) -> Decision {
+    #[cfg(target_os = "linux")]
+    return crate::hot_upgrade::replay::check(&state.replay, key).await;
+    #[cfg(not(target_os = "linux"))]
+    state
+        .replay
+        .lock()
+        .await
+        .check_and_insert(key, Instant::now())
 }
 
 pub(crate) async fn saved_read<R: AsyncRead + Unpin>(
@@ -763,11 +812,7 @@ pub(crate) async fn connection_inner(
             // The first eight bytes do not affect the cipher. Key replays on the
             // wire key/IV so that changing those bytes does not reset the cache.
             let key = Sha256::digest(&frame[8..56]).into();
-            let decision = state
-                .replay
-                .lock()
-                .await
-                .check_and_insert(key, Instant::now());
+            let decision = check_replay(state, key).await;
             if decision != Decision::Fresh {
                 if decision == Decision::Full {
                     state
@@ -854,10 +899,7 @@ pub(crate) async fn connection_inner(
         );
         return bounded_cover(client, raw, state, session_id, drain_rx).await;
     };
-    let decision = {
-        let mut cache = state.replay.lock().await;
-        cache.check_and_insert(hello.replay_key, Instant::now())
-    };
+    let decision = check_replay(state, hello.replay_key).await;
     if decision != Decision::Fresh {
         drop(access);
         if decision == Decision::Full {
