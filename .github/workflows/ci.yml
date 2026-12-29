@@ -74,14 +74,29 @@ jobs:
           node-version: '22'
       - name: Install locked test dependencies and Chromium
         run: |
+          for script in scripts/panel_browser*.cjs; do node --check "$script"; done
           npm ci --prefix scripts/panel_browser_deps --ignore-scripts --no-audit --no-fund
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/playwright"
           scripts/panel_browser_deps/node_modules/.bin/playwright install --with-deps chromium --only-shell
+          chromium=$(find "$PLAYWRIGHT_BROWSERS_PATH" -type f -name chrome-headless-shell -print -quit)
+          test -x "$chromium"
+          echo "CHROMIUM_PATH=$chromium" >> "$GITHUB_ENV"
       - name: Check layout, loaded data and accessibility
         run: node scripts/panel_browser.cjs "$RUNNER_TEMP/screens"
       - name: Exercise panel actions, connection links and QR
         run: node scripts/panel_browser.cjs --actions
       - name: Check login, roles and session handling
         run: node scripts/panel_browser_login.cjs "$RUNNER_TEMP/login"
+      - name: Test real HTTPS login, 2FA and session revocation with Caddy
+        timeout-minutes: 4
+        run: |
+          sudo apt-get install -y --no-install-recommends libnss3-tools
+          archive="$RUNNER_TEMP/caddy.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 --max-time 45 \
+            https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_amd64.tar.gz -o "$archive"
+          echo "5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" caddy
+          python3 -B scripts/check_panel_gateway.py "$RUNNER_TEMP/caddy" --accounts
       - name: Keep synthetic layout diagnostics on failure
         if: failure()
         uses: actions/upload-artifact@v4

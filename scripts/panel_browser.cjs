@@ -137,6 +137,7 @@ async function withPage(browser, fixture, theme, width, test) {
 
 async function capture(page, errors, fixture, scenario, theme, width, out) {
     const file = filename(scenario, theme, width);
+    const result = { file, errors };
     let stage = "load dashboard";
     try {
         const { origin, users, routes } = fixture;
@@ -162,6 +163,7 @@ async function capture(page, errors, fixture, scenario, theme, width, out) {
                 status: document.querySelector("#health").textContent.trim()
             };
         });
+        Object.assign(result, layout);
         if (!layout.font) errors.push("web font missing");
         if (layout.theme !== theme) errors.push("incorrect theme");
         if (layout.status !== statuses.get(scenario)) errors.push("incorrect health status");
@@ -190,16 +192,17 @@ async function capture(page, errors, fixture, scenario, theme, width, out) {
                 manual: results.incomplete.map(item => item.id)
             };
         });
+        Object.assign(result, accessibility);
         for (const rule of accessibility.violations) errors.push("axe: " + rule.id);
         if (scenario === "normal") {
             stage = "chart ranges";
             await checkRanges(page, errors);
         }
-        return { file, errors, ...layout, ...accessibility };
     } catch (e) {
         // A Playwright error can include the page URL or DOM values.
-        return { file, errors: [...errors, stage + (e.name === "TimeoutError" ? " timed out" : " failed")] };
+        errors.push(stage + (e?.name === "TimeoutError" ? " timed out" : " failed"));
     }
+    return result;
 }
 
 async function withFixture(scenario, test) {

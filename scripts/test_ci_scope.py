@@ -129,6 +129,8 @@ class ScopeTests(unittest.TestCase):
     def test_browser_harness_only_and_mixed_changes(self):
         for path in (
             "scripts/panel_browser.cjs",
+            "scripts/panel_browser_accounts.cjs",
+            "scripts/panel_browser_login.cjs",
             "scripts/panel_browser_server.py",
             "scripts/panel_browser_connections.cjs",
             "scripts/panel_browser_deps/package-lock.json",
