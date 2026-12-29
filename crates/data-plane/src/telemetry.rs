@@ -96,6 +96,7 @@ pub struct Counters {
     pub upstream_tx_bytes: AtomicU64,
     pub downstream_retrans_segs: AtomicU64,
     pub upstream_retrans_segs: AtomicU64,
+    pub(crate) retiring: AtomicBool,
     pub started_unix_ms: AtomicU64,
     pub accept_errors: AcceptErrorCounters,
     pub hedge_started: AtomicU64,
@@ -308,6 +309,8 @@ impl Counters {
             "me": me_json,
         });
         self.host.include(&mut snapshot);
+        snapshot["version"] = Value::from(crate::BUILD_VERSION);
+        snapshot["retiring"] = Value::from(self.retiring.load(Ordering::Acquire));
         snapshot["access_reload_failed"] =
             Value::from(self.access_reload_failed.load(Ordering::Relaxed));
         snapshot["policy_reload_failed"] =

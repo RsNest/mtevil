@@ -261,6 +261,26 @@ jobs:
         id: image
         run: echo "id=$(docker image inspect --format '{{.Id}}' mtevil:ci)" >> "$GITHUB_OUTPUT"
 
+      # Use the same builder and dependency layers. Only mtevil:ci is published.
+      - name: Build a second worker version for hot upgrade tests
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          tags: mtevil:ci-hot
+          build-args: |
+            MTEVIL_VERSION=${{ (inputs.release_version || github.ref_name) == 'v1.2.3' && 'v1.2.4' || 'v1.2.3' }}
+            MTEVIL_REVISION=${{ github.sha }}
+          push: false
+          load: true
+
+      - name: Verify live egress upgrade and rollback in Docker Compose
+        timeout-minutes: 3
+        env:
+          EXPECTED_ID: ${{ steps.image.outputs.id }}
+        run: |
+          python3 -B scripts/check_docker_hot.py
+          test "$(docker image inspect --format '{{.Id}}' mtevil:ci)" = "$EXPECTED_ID"
+
       - name: Save image for parallel deploy suites
         if: needs.scope.outputs.deploy_matrix != '[]'
         run: docker save mtevil:ci | gzip -1 > /tmp/mtevil-image.tar.gz

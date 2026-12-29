@@ -363,7 +363,7 @@ async fn inv10_f31_egress_nonce_cache_30000_valid_hmacs_zero_rejections_and_dupl
         30_000 - 16_384
     );
     assert!(
-        sec.check_peer_allowed(peer_ip).is_ok(),
+        sec.check_peer_allowed(peer_ip).await.is_ok(),
         "valid connections while nonce cache full must never penalize IP"
     );
 
@@ -374,7 +374,7 @@ async fn inv10_f31_egress_nonce_cache_30000_valid_hmacs_zero_rejections_and_dupl
         .await
         .check_and_insert(first_key, base_instant);
     assert_eq!(dup, Decision::Duplicate);
-    sec.record_auth_failure(peer_ip);
+    sec.record_auth_failure_counted(peer_ip, &counters).await?;
     assert_eq!(
         sec.failed_by_ip
             .lock()

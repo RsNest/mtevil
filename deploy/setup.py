@@ -16,7 +16,9 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -25,6 +27,9 @@ import urllib.parse
 import urllib.request
 
 DEFAULT_IMAGE = "mtevil:local"
+HOT_BINARY = "/usr/local/bin/mtevil"
+HOT_MOUNT = "/opt/mtevil-worker"
+HOT_ARGS = ["--hot-upgrade", "--config", "/etc/mtevil/config.json"]
 # Filled only in the published setup.py. Older updaters transfer just the
 # helper and CLI, so the helper must authenticate its own panel archive.
 PANEL_SHA256 = ""
@@ -1444,6 +1449,7 @@ def render_compose(
     extra_hosts: list[str] | None = None,
     tproxy_sidecar: dict[str, object] | None = None,
     managed_caddy: dict[str, object] | None = None,
+    hot_upgrade: bool = False,
 ) -> str:
     try:
         rel_context = os.path.relpath(repo_root, deploy_dir).replace("\\", "/")
@@ -1468,7 +1474,17 @@ def render_compose(
         extra_hosts_block = "\n    extra_hosts:\n" + "".join(f'      - "{h}"\n' for h in extra_hosts).rstrip("\n")
     extra_vol_lines = "".join(f"\n      - {v}" for v in (extra_volumes or []))
     tproxy_block = ""
-    cert_check = '\n    environment:\n      MTEVIL_PUBLIC_HTTPS_CHECK: "1"' if tproxy_sidecar else ""
+    environment = []
+    if tproxy_sidecar:
+        environment.append('MTEVIL_PUBLIC_HTTPS_CHECK: "1"')
+    hot_command = ""
+    if hot_upgrade:
+        # Compose run replaces command but keeps entrypoint. Leave one-shot
+        # commands (init, check-egress, etc.) free of supervisor arguments.
+        hot_command = f'\n    entrypoint: ["{HOT_BINARY}"]\n    command: {json.dumps(HOT_ARGS)}'
+        environment.append(f'MTEVIL_WORKER_PATH: "{HOT_MOUNT}/mtevil"')
+        extra_vol_lines += f"\n      - ./workers:{HOT_MOUNT}:ro"
+    env_block = "\n    environment:\n      " + "\n      ".join(environment) if environment else ""
     if tproxy_sidecar:
         tp_cfg_name = str(tproxy_sidecar.get("config_name") or "tproxy.json")
         tp_admin = str(tproxy_sidecar.get("admin_listen") or DEFAULT_TPROXY_ADMIN)
@@ -1559,7 +1575,7 @@ services:
     <<: *image
     init: true
     restart: unless-stopped
-{net_block}{extra_hosts_block}{cert_check}
+{net_block}{extra_hosts_block}{hot_command}{env_block}
     volumes:
       - ./{config_name}:/etc/mtevil/config.json:ro
       - state:/var/lib/mtevil:ro
@@ -3779,6 +3795,7 @@ def perform_rollback(
                 print(ok_text("Сквозная проверка Telegram после отката пройдена."))
             return 0
         with lock as fd, tempfile.TemporaryDirectory(dir=deploy_dir, prefix=".restore-") as directory:
+            _require_bundled_worker(deploy_dir)
             with contextlib.ExitStack() as stack:
                 def protect(image_id):
                     return switch or stack.enter_context(_protect_update(deploy_dir, fd, image_id))
@@ -4070,6 +4087,248 @@ def prepare_update_config(cfg_file: Path, target_version: str) -> None:
         )
 
 
+def _hot_enabled(root: Path) -> bool:
+    compose = root / "compose.yaml"
+    return compose.is_file() and "MTEVIL_WORKER_PATH:" in compose.read_text(encoding="utf-8")
+
+
+def _config_check_args(hot: bool) -> list[str]:
+    # Reject incompatible images before replacing a live Compose deployment.
+    return (HOT_ARGS if hot else HOT_ARGS[1:]) + ["--check-config"]
+
+
+def _require_bundled_worker(root: Path) -> None:
+    workers = root / "workers"
+    if workers.is_symlink() or os.path.lexists(workers / "mtevil"):
+        raise RuntimeError("Образ контейнера перекрыт внешним процессом. "
+                           "Сначала выполните mtevilctl update --hot --bundled")
+
+
+def _worker_directory(root: Path, *, create: bool = False) -> Path:
+    if not sys.platform.startswith("linux"):
+        raise RuntimeError("Горячая замена доступна только в Linux")
+    workers = root / "workers"
+    for path in (root, workers):
+        if create and path == workers and not os.path.lexists(path):
+            path.mkdir(mode=0o755)
+            path.chmod(0o755)
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022
+                or (path == workers and stat.S_IMODE(info.st_mode) != 0o755)):
+            raise RuntimeError("Проверьте владельца и права каталога установки и workers (0755)")
+    return workers
+
+
+def _check_worker_file(path: Path) -> None:
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+            or info.st_size == 0 or info.st_mode & 0o6022):
+        raise RuntimeError("Небезопасный файл процесса в workers")
+
+
+def _hot_container(base: list[str], workers: Path) -> tuple[str, str]:
+    short_id = _running_container(base)
+    if not re.fullmatch(r"[a-f0-9]{12,64}", short_id):
+        raise RuntimeError("Не найден единственный работающий контейнер mtevil")
+    info = _container_info(short_id)
+    cid = info.get("Id", "")
+    state, config, host = info["State"], info["Config"], info["HostConfig"]
+    labels = config.get("Labels") or {}
+    mounts = [m for m in info["Mounts"] if m["Destination"] == HOT_MOUNT
+              or m["Destination"].startswith(HOT_MOUNT + "/")]
+    env = [v for v in config["Env"] if v.startswith("MTEVIL_WORKER_PATH=")]
+    if (not re.fullmatch(r"[a-f0-9]{64}", cid) or not cid.startswith(short_id)
+            or not state.get("Running") or not state.get("StartedAt") or state.get("Paused")
+            or info.get("Path") != HOT_BINARY or info.get("Args") != HOT_ARGS
+            or host.get("Init") is not True or host.get("ReadonlyRootfs") is not True
+            or host.get("PidMode", "") not in ("", "private")
+            or config.get("User") != "10001:10001" or labels.get("com.docker.compose.service") != compose_service(base)
+            or labels.get("com.docker.compose.project") != base[3]
+            or env != [f"MTEVIL_WORKER_PATH={HOT_MOUNT}/mtevil"] or len(mounts) != 1
+            or mounts[0].get("Type") != "bind" or mounts[0].get("Source") != str(workers)
+            or mounts[0].get("Destination") != HOT_MOUNT or mounts[0].get("RW") is not False):
+        raise RuntimeError("Не подтверждён режим setup --hot-upgrade. Сигнал не отправлен")
+    return cid, state["StartedAt"]
+
+
+def _check_hot_signal(cid: str) -> None:
+    # docker-init forwards USR2 to its child. A default USR2 action would
+    # terminate it, including during early startup before signal registration.
+    # Check only the bundled executable in the container's own PID namespace.
+    # /proc/1/task/1/children would require CONFIG_PROC_CHILDREN on the host.
+    probe = """
+        for process in /proc/[0-9]*; do
+            [ "$process/exe" -ef "$1" ] || continue
+            grep -q '^PPid:[[:space:]]*1$' "$process/status" || continue
+            grep '^SigCgt:' "$process/status"
+        done
+    """
+    status = run(["docker", "exec", cid, "/bin/sh", "-ec", probe, "probe", HOT_BINARY], timeout=5).stdout
+    caught = re.fullmatch(r"SigCgt:\s*([0-9a-fA-F]+)", status.strip())
+    if not caught or not int(caught[1], 16) & (1 << (signal.SIGUSR2 - 1)):
+        raise RuntimeError("Супервизор ещё не готов принять USR2")
+
+
+def _extract_hot_worker(version: str, candidate: Path) -> None:
+    explicit = (os.environ.get("MTEVIL_UPDATE_IMAGE") or "").strip()
+    repo = os.environ.get("MTEVIL_REPO") or os.environ.get("MTVEIL_REPO") or "RsNest/mtevil"
+    target = explicit or f"ghcr.io/{repo.lower()}:{version}"
+    if target.startswith("-") or any(c.isspace() for c in target):
+        raise ValueError("Недопустимое имя образа")
+    if not explicit or not inspect_image_metadata(target)[0]:
+        if not pull_update_image(target, False):
+            raise RuntimeError("Не удалось загрузить целевой образ")
+    image, _, label = inspect_image_metadata(target)
+    if label != version:
+        raise RuntimeError("Версия образа не соответствует запрошенному релизу")
+    # Never run the candidate image or its entrypoint. Extract from the exact
+    # inspected image ID, not a mutable tag, with no host volumes attached.
+    source = run(["docker", "create", "--network=none", "--pull=never", _require_image_id(image)],
+                 timeout=30).stdout.strip()
+    if not re.fullmatch(r"[a-f0-9]{64}", source):
+        raise RuntimeError("Не удалось определить временный контейнер")
+    try:
+        run(["docker", "cp", f"{source}:{HOT_BINARY}", str(candidate)], timeout=60)
+    finally:
+        run(["docker", "rm", "-v", source], timeout=30)
+    _check_worker_file(candidate)
+    candidate.chmod(0o755)
+
+
+def _hot_stats(cid: str) -> dict:
+    result = run(["docker", "exec", cid, "/bin/cat", "/var/lib/mtevil-replay/runtime-stats.json"],
+                 check=False, timeout=5)
+    try:
+        data = json.loads(result.stdout) if not result.returncode else None
+    except ValueError:
+        return {}
+    age = runtime_stats_age_ms(data)
+    if (age is None or age > RUNTIME_STATS_STALE_AFTER_MS or not valid_count(data.get("started_unix_ms"))
+            or not data["started_unix_ms"] or not isinstance(data.get("version"), str) or not data["version"]):
+        return {}
+    return data
+
+
+def _wait_hot_worker(cid: str, sent_ms: int, generation: int, version: str, binary: str) -> None:
+    # The supervisor allows 180s for startup plus a final checkpoint.
+    deadline = time.monotonic() + 210
+    while time.monotonic() < deadline:
+        sample = _hot_stats(cid)
+        # A previous upgrade can publish its first snapshot between our
+        # preflight and USR2. Its generation must not confirm this request.
+        if (sample and sample["started_unix_ms"] > generation
+                and sample["started_unix_ms"] >= sent_ms and sample["version"] == version):
+            return
+        logs = run(["docker", "logs", "--since", f"{sent_ms // 1000}.{sent_ms % 1000:03d}",
+                    "--tail", "256", cid], check=False, timeout=5)
+        for line in (logs.stdout + "\n" + logs.stderr).splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if (not isinstance(event, dict) or not valid_count(event.get("ts_unix_ms"))
+                    or event["ts_unix_ms"] < sent_ms):
+                continue
+            if event.get("event") == "upgrade_busy":
+                raise RuntimeError("Замена занята. Дождитесь завершения предыдущих соединений")
+            if event.get("event") == "upgrade_failed":
+                raise RuntimeError("Супервизор отклонил замену процесса")
+            # A full stats volume can leave the old JSON in place even after
+            # commit. Verify that the exact announced worker is still running.
+            if event.get("event") == "upgrade_complete":
+                details = event.get("details")
+                if not isinstance(details, dict) or details.get("version") != version:
+                    continue
+                pid = details.get("pid")
+                if not valid_count(pid) or pid <= 1:
+                    continue
+                proc = run(["docker", "exec", cid, "stat", "-Lc", "%d:%i", f"/proc/{pid}/exe", binary],
+                           check=False, timeout=5)
+                files = proc.stdout.splitlines()
+                if (not proc.returncode and len(files) == 2 and files[0] == files[1]
+                        and re.fullmatch(r"\d+:\d+", files[0])):
+                    return
+        time.sleep(0.5)
+    raise RuntimeError("Истекло время ожидания статистики новой версии")
+
+
+def _hot_update_locked(root: Path, version: str | None) -> str:
+    if os.path.lexists(root / _PENDING):
+        raise RuntimeError("Сначала завершите восстановление прерванного обновления контейнера")
+    if not _hot_enabled(root):
+        raise RuntimeError("Сначала включите горячую замену через mtevilctl setup --hot-upgrade")
+    workers = _worker_directory(root)
+    active = workers / "mtevil"
+    override = os.path.lexists(active)
+    if override:
+        _check_worker_file(active)
+    saved = load_existing_defaults(root)
+    role = (saved.get("config") or {}).get("role") or "direct"
+    base = compose_cmd(root, str(saved.get("MTEVIL_PROJECT") or f"mtevil-{role}"))
+    identity = _hot_container(base, workers)
+    cid, _ = identity
+    with tempfile.TemporaryDirectory(dir=workers, prefix=".hot-") as directory:
+        staging = Path(directory)
+        candidate, backup = staging / "mtevil", staging / "previous"
+        binary = HOT_BINARY
+        if version is not None:
+            _extract_hot_worker(version, candidate)
+            staging.chmod(0o711)  # Traverse the read-only bind as the image UID.
+            binary = f"{HOT_MOUNT}/{staging.name}/mtevil"
+        command = ["docker", "exec", cid, binary]
+        reported = run(command + ["--version"], timeout=10).stdout.split()
+        if len(reported) != 2 or reported[0] != "mtevil" or (version is not None and reported[1] != version):
+            raise RuntimeError("Версия исполняемого файла не соответствует образу")
+        if run(command + _config_check_args(True), check=False, timeout=180).returncode:
+            raise RuntimeError("Новая версия несовместима с текущей конфигурацией")
+        previous = _hot_stats(cid)
+        if not previous or previous.get("role") != role:
+            raise RuntimeError("Нет свежей статистики текущего процесса")
+        if _hot_container(base, workers) != identity:
+            raise RuntimeError("Контейнер изменился во время проверки")
+        _check_hot_signal(cid)
+        if version is None and not override and previous["version"] == reported[1]:
+            return reported[1]
+        if override and version is not None:
+            os.link(active, backup, follow_symlinks=False)
+        committed = False
+        try:
+            if version is not None:
+                candidate.replace(active)
+            elif override:
+                active.replace(backup)
+            sent_ms = time.time_ns() // 1_000_000
+            run(["docker", "kill", "--signal=USR2", cid], timeout=10)
+            installed = HOT_BINARY if version is None else f"{HOT_MOUNT}/mtevil"
+            _wait_hot_worker(cid, sent_ms, previous["started_unix_ms"], reported[1], installed)
+            if _hot_container(base, workers) != identity:
+                raise RuntimeError("Контейнер перезапущен во время замены")
+            committed = True
+            return reported[1]
+        finally:
+            if not committed:
+                if backup.exists():
+                    backup.replace(active)
+                elif not override:
+                    active.unlink(missing_ok=True)
+                current = _hot_stats(cid)
+                print(warn_text(f"Восстановлен прежний выбор файла. Активная версия: "
+                                f"{current.get('version') or 'не подтверждена'}."), file=sys.stderr)
+
+
+def run_hot_update(root: Path, version: str | None) -> int:
+    try:
+        if (root / ".traffic.lock").is_symlink():
+            raise RuntimeError("Недопустимый файл блокировки установки")
+        with _traffic_lock(root):
+            active_version = _hot_update_locked(root, version)
+        print(ok_text(f"Работает процесс {active_version}. Контейнер не перезапускался."))
+        return 0
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        print(err_text(f"Горячая замена не подтверждена: {exc}."), file=sys.stderr)
+        return 1
+
+
 def run_update_command(
     deploy_dir: Path,
     target_version_override: str | None = None,
@@ -4078,7 +4337,10 @@ def run_update_command(
     drain: int | None = None,
     allow_prerelease: bool = False,
     proxy_protocol_allow_from: list[str] | None = None,
+    hot: bool = False,
 ) -> int:
+    if hot:
+        return run_hot_update(deploy_dir, target_version_override)
     # New releases run the verified candidate out of a private directory.
     # The parent retains the lock and cleans up even if the child fails.
     try:
@@ -4105,6 +4367,7 @@ def _update_locked(
     lock_fd: int, staged_tools: Path | None, reexec: bool, drain: int | None,
     allow_prerelease: bool, proxy_protocol_allow_from: list[str] | None,
 ) -> int:
+    _require_bundled_worker(deploy_dir)
     check_prerequisites()
     compose_file = deploy_dir / "compose.yaml"
     env_file = deploy_dir / ".env"
@@ -4376,7 +4639,8 @@ def _update_locked(
             _write_private(cand_env_file, set_env_image(orig_env_text, target_image).encode())
             cand_base = compose_cmd(deploy_dir, project, "compose.yaml", ".env.update_check")
             cfg_check = run(
-                cand_base + ["run", "--rm", "--no-deps", compose_service(cand_base), "--config", "/etc/mtevil/config.json", "--check-config"],
+                cand_base + ["run", "--rm", "--no-deps", compose_service(cand_base)]
+                + _config_check_args(_hot_enabled(deploy_dir)),
                 check=False,
             )
         finally:
@@ -5371,6 +5635,10 @@ def run_status_command(deploy_dir: Path) -> int:
         else:
             print(f"  Порт и сеть:       {bind_val}:{port_val} ({net_mode_label})")
     rstats = read_container_runtime_stats(base, svc) if running else None
+    if rstats and _hot_enabled(deploy_dir):
+        age = runtime_stats_age_ms(rstats)
+        worker_version = rstats.get("version") if age is not None and age <= RUNTIME_STATS_STALE_AFTER_MS else None
+        print(f"  Версия процесса:   {worker_version or 'нет свежих данных'}")
     if role in ("direct", "edge"):
         if rstats and "policy_revision" in rstats:
             saved_cfg = dict(saved_cfg, flow_mbps=rstats.get("flow_mbps"),
@@ -7799,6 +8067,9 @@ def main(argv: list[str] | None = None) -> int:
         help="Use Docker host networking (for Linux hosts with policy-routed mesh/VPN egress)",
     )
     parser.add_argument("--drain", type=int, help="Seconds to wait for active egress relays before update")
+    parser.add_argument("--hot-upgrade", action="store_true", help="Enable Linux supervisor in Docker Compose at setup")
+    parser.add_argument("--hot", action="store_true", help="Update the running worker without recreating the container")
+    parser.add_argument("--bundled", action="store_true", help="With update --hot, restore the worker from the running image")
     parser.add_argument("--version", type=str, default=None, help="Target release version override for update")
     parser.add_argument("--prerelease", action="store_true", help="Allow selecting alpha/beta/rc prereleases in update")
     parser.add_argument("--reexec", action="store_true", help=argparse.SUPPRESS)
@@ -7860,6 +8131,17 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"Лишние аргументы команды {args.command}. См. mtevilctl help {args.command}")
     if args.drain is not None and args.command != "update":
         parser.error("--drain используется только с update")
+    if args.hot_upgrade and args.command not in ("wizard", "setup", "reconfigure"):
+        parser.error("--hot-upgrade доступен при установке или перенастройке")
+    if args.bundled and not args.hot:
+        parser.error("--bundled используется с update --hot")
+    if args.hot:
+        if args.command != "update" or args.bundled == (args.version is not None):
+            parser.error("Укажите update --hot --version vX.Y.Z или update --hot --bundled")
+        if args.version is not None and not SEMVER_TAG_RE.fullmatch(args.version):
+            parser.error("Укажите точную версию релиза в формате vX.Y.Z")
+        if args.drain is not None or args.reexec or args.prerelease or args.proxy_protocol_allow_from:
+            parser.error("--hot несовместим с параметрами обновления контейнера")
     if args.compare:
         if args.command != "doctor" or args.media is not None or args.all_dcs:
             parser.error("--compare используется отдельно от --media и --all-dcs в команде doctor")
@@ -7885,9 +8167,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in ("status", "panel", "doctor", "update", "rollback", "traffic", "traf", "link", "domain", "sni", "user", "adtag", "egress", "tuning", "flow", "multipath", "cluster", "history", "diagnostics", "schedule"):
         directory = args.dir or default_deploy_dir(repo_root)
         deploy_dir = directory.resolve()
-        if args.command == "domain" and directory.absolute() != deploy_dir:
+        if (args.command == "domain" or args.hot) and directory.absolute() != deploy_dir:
             print(err_text("Укажите прямой путь к каталогу установки без символических ссылок."), file=sys.stderr)
             return 1
+        if args.hot:
+            # Ordinary update recovery may recreate the container.
+            return run_update_command(deploy_dir, args.version, hot=True)
         if not recover_interrupted_update(deploy_dir):
             return 1
         if args.command == "panel":
@@ -7962,6 +8247,7 @@ def main(argv: list[str] | None = None) -> int:
         if locked:
             try:
                 stack.enter_context(_traffic_lock(deploy_dir))
+                _require_bundled_worker(deploy_dir)
             except (RuntimeError, OSError) as exc:
                 print(err_text(str(exc)), file=sys.stderr)
                 return 1
@@ -8814,10 +9100,17 @@ def _wizard(args, repo_root, deploy_dir, cli_pp_allow_from, stack, locked):
     print_step(1, total_steps, "Проверка конфигурации и HTTPS-cover")
     if not locked:
         try:
-            deploy_dir.mkdir(parents=True, exist_ok=False)
+            deploy_dir.mkdir(mode=0o755 if args.hot_upgrade else 0o777, parents=True, exist_ok=False)
             stack.enter_context(_traffic_lock(deploy_dir))
         except (RuntimeError, OSError):
             print(err_text("Не удалось занять каталог установки. Проверьте права и повторите настройку."), file=sys.stderr)
+            return 1
+    hot_upgrade = args.hot_upgrade or _hot_enabled(deploy_dir)
+    if hot_upgrade:
+        try:
+            _worker_directory(deploy_dir, create=True)
+        except (RuntimeError, OSError) as exc:
+            print(err_text(str(exc)), file=sys.stderr)
             return 1
     if use_network_host:
         if bind_ip == "::":
@@ -8998,6 +9291,7 @@ def _wizard(args, repo_root, deploy_dir, cli_pp_allow_from, stack, locked):
                 extra_hosts=compose_extra_hosts,
                 tproxy_sidecar=tproxy_sidecar_cand,
                 managed_caddy=managed_caddy_cand,
+                hot_upgrade=hot_upgrade,
             ),
             encoding="utf-8",
         )
@@ -9092,7 +9386,7 @@ def _wizard(args, repo_root, deploy_dir, cli_pp_allow_from, stack, locked):
             cand_config.write_text(json.dumps(cand_cfg_data, indent=2) + "\n", encoding="utf-8")
 
         cfg_check = run(
-            cand_base + ["run", "--rm", "--no-deps", compose_service(cand_base), "--config", "/etc/mtevil/config.json", "--check-config"],
+            cand_base + ["run", "--rm", "--no-deps", compose_service(cand_base)] + _config_check_args(hot_upgrade),
             check=False,
         )
         if cfg_check.returncode != 0:
@@ -9185,6 +9479,7 @@ def _wizard(args, repo_root, deploy_dir, cli_pp_allow_from, stack, locked):
             extra_hosts=compose_extra_hosts,
             tproxy_sidecar=tproxy_sidecar_live,
             managed_caddy=managed_caddy_live,
+            hot_upgrade=hot_upgrade,
         )
         if pinned_rollback_tag:
             _finish_switch(deploy_dir)
@@ -9341,6 +9636,7 @@ def _wizard(args, repo_root, deploy_dir, cli_pp_allow_from, stack, locked):
                         role,
                         "config.json",
                         network_host=True,
+                        hot_upgrade=hot_upgrade,
                         health_host=health_host,
                         health_port=pub_port,
                         include_build=include_build,

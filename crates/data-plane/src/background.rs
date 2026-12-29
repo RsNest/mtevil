@@ -182,7 +182,13 @@ fn write_stats(
     if role == "egress" {
         let (draining, active) = counters.admission.refresh(path, counters.ensure_started());
         val["draining"] = serde_json::Value::from(draining);
-        val["active_relays"] = serde_json::Value::from(active);
+        // The retiring process can still own relays. A controller must never
+        // mistake the new generation's zero for permission to stop the node.
+        val["active_relays"] = if val["retiring"] == true {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::from(active)
+        };
     }
     if let Some((panel, shutdown)) = panel {
         let state = panel.source.state.upgrade();
@@ -198,7 +204,6 @@ fn write_stats(
         }
         crate::egress_health::append_panel_routes(&mut val, state.as_deref(), counters);
         drop(state);
-        val["version"] = serde_json::Value::from(crate::BUILD_VERSION);
         panel
             .history
             .get_or_insert_with(|| crate::history::History::load(path))

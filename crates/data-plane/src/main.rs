@@ -80,13 +80,16 @@ struct Args {
     #[cfg(unix)]
     #[arg(long, hide = true)]
     supervise: bool,
-    /// Keep a stable Linux supervisor. USR2 upgrades direct/edge workers in place.
+    /// Keep a stable Linux supervisor. USR2 upgrades workers in place.
     #[cfg(target_os = "linux")]
     #[arg(long, requires = "config", conflicts_with = "supervise")]
     hot_upgrade: bool,
     #[cfg(target_os = "linux")]
     #[arg(long, hide = true, requires = "config", conflicts_with_all = ["hot_upgrade", "supervise"])]
     hot_worker_v1: bool,
+    #[cfg(target_os = "linux")]
+    #[arg(long, hide = true, requires = "config", conflicts_with_all = ["hot_upgrade", "supervise", "hot_worker_v1"])]
+    hot_worker_v2: bool,
     #[command(subcommand)]
     command: Option<Action>,
     #[arg(long, conflicts_with_all=["listen","secret_file","users_file","replay_file","sni","cover","dc","egress_upstreams","egress_strategy","egress_token_file","egress_ws_path","egress_ws_pool_size","egress_tls_ca_file","role","enable_dd","proxy_protocol","proxy_protocol_allow_from","max_connections","client_hello_timeout_secs","handshake_timeout_secs","idle_timeout_secs","drain_timeout_secs","fake_tls_cert_bytes","fake_tls_cert_jitter","flight_shaping","client_mss","client_mss_bulk","egress_cooldown_base_ms","egress_cooldown_max_ms","egress_probe_interval_secs","egress_probe_degraded_interval_secs","egress_hedge_ms","egress_accept_legacy","egress_use_mtv3","egress_allow_from","egress_max_failed_per_ip","dc_media_override","dc_probe_interval_secs","cover_dns_ttl_secs","diagnostics","metrics_listen"])]
@@ -708,6 +711,100 @@ fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
     })
 }
 
+type Stop = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+#[cfg(target_os = "linux")]
+type Control = tokio::net::UnixStream;
+#[cfg(not(target_os = "linux"))]
+type Control = ();
+
+async fn bind_sockets(config: &Config) -> Result<(TcpListener, Option<TcpListener>)> {
+    // Reserve the fixed metrics port before the kernel chooses a proxy port.
+    let metrics = match config.metrics_listen {
+        Some(addr) => Some(
+            TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("binding metrics listener on {addr}"))?,
+        ),
+        None => None,
+    };
+    let proxy = if config.role == Role::Egress {
+        serve::bind_transport(config.listen, None, config.egress_mptcp)?
+    } else {
+        bind_listener(config.listen, config.client_mss)?
+    };
+    Ok((proxy, metrics))
+}
+
+struct Service {
+    control: Option<Control>,
+    #[cfg(target_os = "linux")]
+    v2: bool,
+    metrics: Option<TcpListener>,
+    counters: Arc<telemetry::Counters>,
+    client: Option<Arc<State>>,
+    rlimit: Option<usize>,
+}
+
+impl Service {
+    async fn run<S, F>(
+        self,
+        start: impl FnOnce(Stop, Stop) -> S,
+        publish: impl FnOnce(tokio::sync::oneshot::Receiver<()>) -> F,
+    ) -> Result<()>
+    where
+        S: std::future::Future<Output = Result<()>>,
+        F: std::future::Future<Output = ()>,
+    {
+        let stop = shutdown_signal()?;
+        #[cfg(target_os = "linux")]
+        let mut control = self.control;
+        #[cfg(target_os = "linux")]
+        if let Some(channel) = &mut control {
+            hot_upgrade::activate(channel, self.v2, self.counters.ensure_started()).await?;
+        }
+        let (metrics_stop, metrics_rx) = tokio::sync::oneshot::channel();
+        let metrics = self.metrics.map(|socket| {
+            spawn_metrics_server(
+                socket,
+                self.counters.clone(),
+                self.client,
+                self.rlimit,
+                metrics_rx,
+            )
+        });
+        #[cfg(not(target_os = "linux"))]
+        let control = self.control;
+        let result = match control {
+            #[cfg(target_os = "linux")]
+            Some(channel) => {
+                hot_upgrade::run_worker(
+                    channel,
+                    self.v2,
+                    self.counters,
+                    start,
+                    stop,
+                    publish,
+                    metrics_stop,
+                )
+                .await
+            }
+            _ => {
+                let (stats_stop, stats_rx) = tokio::sync::oneshot::channel();
+                let stats = publish(stats_rx);
+                let res = start(Box::pin(stop), Box::pin(std::future::pending())).await;
+                let _ = metrics_stop.send(());
+                let _ = stats_stop.send(());
+                stats.await;
+                res
+            }
+        };
+        if let Some(task) = metrics {
+            let _ = task.await;
+        }
+        result
+    }
+}
+
 async fn async_main(mut args: Args) -> Result<()> {
     if let Some(action) = args.command.take() {
         match action {
@@ -961,18 +1058,14 @@ async fn async_main(mut args: Args) -> Result<()> {
     }
     let check_config = args.check_config;
     #[cfg(target_os = "linux")]
-    let (supervisor, worker) = (args.hot_upgrade, args.hot_worker_v1);
+    let (supervisor, worker, v2) = (
+        args.hot_upgrade,
+        args.hot_worker_v1 || args.hot_worker_v2,
+        args.hot_worker_v2,
+    );
+    #[cfg(not(target_os = "linux"))]
+    let worker = false;
     let config = args.runtime_config()?;
-    #[cfg(target_os = "linux")]
-    if supervisor || worker {
-        ensure!(
-            config.role != Role::Egress,
-            "--hot-upgrade supports direct and edge only"
-        );
-        if supervisor && !check_config {
-            return hot_upgrade::supervise(config).await;
-        }
-    }
     let dcs = config.datacenters().unwrap_or_default();
     let dc_media_overrides = config.dc_media_overrides().unwrap_or_default();
     let egress_token = config.egress_token()?;
@@ -999,19 +1092,44 @@ async fn async_main(mut args: Args) -> Result<()> {
                 .and_then(|p| p.parent().map(|dir| dir.join("runtime-stats.json")))
         })
         .unwrap_or_else(default_runtime_stats_path);
-    if config.role == Role::Egress {
-        if check_config {
-            println!("configuration valid");
-            return Ok(());
+    if check_config {
+        if config.role != Role::Egress {
+            config.secrets()?;
         }
-        let rlimit_nofile = detect_rlimit_nofile();
-        let effective_max = compute_effective_max_connections_with_reserve(
-            config.max_connections,
-            rlimit_nofile,
-            configured_fd_reserve(&config),
-        )?;
+        println!("configuration valid");
+        return Ok(());
+    }
+    let rlimit_nofile = detect_rlimit_nofile();
+    let effective_max = compute_effective_max_connections_with_reserve(
+        config.max_connections,
+        rlimit_nofile,
+        configured_fd_reserve(&config),
+    )?;
+    #[cfg(target_os = "linux")]
+    if supervisor {
+        return hot_upgrade::supervise(config, effective_max, stats_path).await;
+    }
+    #[cfg(target_os = "linux")]
+    let inherited = if worker {
+        ensure!(
+            v2 || config.role != Role::Egress,
+            "egress requires a v2 supervisor"
+        );
+        Some(hot_upgrade::inherit(&config).await?)
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let inherited = None::<(TcpListener, Option<TcpListener>, Control)>;
+    let (listener, metrics, control) = match inherited {
+        Some((listener, metrics, control)) => (listener, metrics, Some(control)),
+        None => {
+            let (listener, metrics) = bind_sockets(&config).await?;
+            (listener, metrics, None)
+        }
+    };
+    if config.role == Role::Egress {
         let allow_from = config.parsed_egress_allow_from()?;
-        let listener = serve::bind_transport(config.listen, None, config.egress_mptcp)?;
         let local_addr = listener.local_addr()?;
         if !config::is_loopback_or_private_ip(local_addr.ip()) {
             telemetry::event(
@@ -1052,36 +1170,6 @@ async fn async_main(mut args: Args) -> Result<()> {
         } else {
             None
         };
-        let (stats_stop_tx, stats_stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let host_task = host_health::start_egress(
-            counters.clone(),
-            config.alert_webhook_url.clone(),
-            &stats_path,
-        );
-        let stats_task = spawn_stats_writer(
-            counters.clone(),
-            "egress",
-            stats_path,
-            RUNTIME_STATS_WRITE_PERIOD,
-            egress_me_rt.clone(),
-            stats_stop_rx,
-        );
-        let (metrics_stop_tx, metrics_stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let metrics_task = match config.metrics_listen {
-            Some(addr) => {
-                let m_listener = TcpListener::bind(addr)
-                    .await
-                    .with_context(|| format!("binding metrics listener on {addr}"))?;
-                Some(spawn_metrics_server(
-                    m_listener,
-                    counters.clone(),
-                    None,
-                    rlimit_nofile,
-                    metrics_stop_rx,
-                ))
-            }
-            None => None,
-        };
         let security = EgressSecurityConfig {
             accept_legacy: config.egress_accept_legacy,
             allow_from,
@@ -1104,17 +1192,53 @@ async fn async_main(mut args: Args) -> Result<()> {
                 Duration::from_secs(config.dc_probe_interval_secs),
             ))
         });
-        let res = serve_egress_with_security(
-            listener,
-            dcs_arc,
-            egress_token,
-            effective_max,
-            Duration::from_secs(config.handshake_timeout_secs),
-            Duration::from_secs(config.idle_timeout_secs),
-            Duration::from_secs(config.drain_timeout_secs),
-            counters,
-            security,
-            shutdown_signal()?,
+        let publish = |stop_rx| {
+            let health = host_health::start_egress(
+                counters.clone(),
+                config.alert_webhook_url.clone(),
+                &stats_path,
+            );
+            let mut source = background::StatsSource::from(counters.clone());
+            source.coordinated = worker;
+            let stats = spawn_stats_writer(
+                source,
+                "egress",
+                stats_path,
+                RUNTIME_STATS_WRITE_PERIOD,
+                egress_me_rt.clone(),
+                stop_rx,
+            );
+            async move {
+                let _ = stats.await;
+                health.abort();
+            }
+        };
+        let res = Service {
+            control,
+            metrics,
+            counters: counters.clone(),
+            client: None,
+            rlimit: rlimit_nofile,
+            #[cfg(target_os = "linux")]
+            v2,
+        }
+        .run(
+            |stop, retire| {
+                serve_egress_until(
+                    listener,
+                    dcs_arc,
+                    egress_token,
+                    effective_max,
+                    Duration::from_secs(config.handshake_timeout_secs),
+                    Duration::from_secs(config.idle_timeout_secs),
+                    Duration::from_secs(config.drain_timeout_secs),
+                    counters.clone(),
+                    security,
+                    stop,
+                    retire,
+                )
+            },
+            publish,
         )
         .await;
         if let Some(task) = dc_monitor {
@@ -1124,35 +1248,10 @@ async fn async_main(mut args: Args) -> Result<()> {
         if let Some(me_rt) = &egress_me_rt {
             me_rt.shutdown();
         }
-        host_task.abort();
-        let _ = metrics_stop_tx.send(());
-        if let Some(task) = metrics_task {
-            let _ = task.await;
-        }
-        let _ = stats_stop_tx.send(());
-        let _ = stats_task.await;
         return res;
     }
     let access_checked = background::unix_ms_now();
     let secrets = config.secrets()?;
-    if check_config {
-        println!("configuration valid");
-        return Ok(());
-    }
-    let rlimit_nofile = detect_rlimit_nofile();
-    let effective_max = compute_effective_max_connections_with_reserve(
-        config.max_connections,
-        rlimit_nofile,
-        configured_fd_reserve(&config),
-    )?;
-    #[cfg(target_os = "linux")]
-    let inherited = if worker {
-        Some(hot_upgrade::inherit(&config).await?)
-    } else {
-        None
-    };
-    #[cfg(not(target_os = "linux"))]
-    let worker = false;
     let replay_ttl = Duration::from_secs(300);
     let (replay, replay_load_status) = match config.replay_file.as_ref().filter(|_| !worker) {
         Some(path) => ReplayCache::load_with_status(path.clone(), 65536, replay_ttl),
@@ -1282,28 +1381,6 @@ async fn async_main(mut args: Args) -> Result<()> {
     } else {
         "edge"
     };
-    let bind = || async {
-        let proxy = bind_listener(config.listen, config.client_mss)?;
-        let metrics = match config.metrics_listen {
-            Some(addr) => Some(
-                TcpListener::bind(addr)
-                    .await
-                    .with_context(|| format!("binding metrics listener on {addr}"))?,
-            ),
-            None => None,
-        };
-        Ok::<_, anyhow::Error>((proxy, metrics))
-    };
-    #[cfg(target_os = "linux")]
-    let (listener, metrics, mut control) = match inherited {
-        Some((proxy, metrics, channel)) => (proxy, metrics, Some(channel)),
-        None => {
-            let (proxy, metrics) = bind().await?;
-            (proxy, metrics, None)
-        }
-    };
-    #[cfg(not(target_os = "linux"))]
-    let (listener, metrics) = bind().await?;
     telemetry::event(
         "startup",
         0,
@@ -1420,21 +1497,6 @@ async fn async_main(mut args: Args) -> Result<()> {
     let (users_stop_tx, users_stop_rx) = tokio::sync::oneshot::channel::<()>();
     let users_task = reload_config
         .map(|cfg| spawn_users_reloader(state.clone(), cfg, Duration::from_secs(1), users_stop_rx));
-    let stop = shutdown_signal()?;
-    #[cfg(target_os = "linux")]
-    if let Some(channel) = &mut control {
-        hot_upgrade::activate(channel).await?;
-    }
-    let (metrics_stop_tx, metrics_stop_rx) = tokio::sync::oneshot::channel();
-    let metrics_task = metrics.map(|socket| {
-        spawn_metrics_server(
-            socket,
-            state.counters.clone(),
-            Some(state.clone()),
-            rlimit_nofile,
-            metrics_stop_rx,
-        )
-    });
     let publish = |stop_rx| {
         let health = host_health::start(state.clone(), &stats_path);
         let mut source = background::StatsSource::client(&state, config.secret_file.is_some());
@@ -1452,37 +1514,22 @@ async fn async_main(mut args: Args) -> Result<()> {
             health.abort();
         }
     };
-    #[cfg(not(target_os = "linux"))]
-    let control = None::<()>;
-    let res = match control {
+    let res = Service {
+        control,
+        metrics,
+        counters: state.counters.clone(),
+        client: Some(state.clone()),
+        rlimit: rlimit_nofile,
         #[cfg(target_os = "linux")]
-        Some(channel) => {
-            hot_upgrade::run_worker(
-                channel,
-                listener,
-                state.clone(),
-                effective_max,
-                stop,
-                publish,
-                metrics_stop_tx,
-            )
-            .await
-        }
-        _ => {
-            let (stats_stop_tx, stats_stop_rx) = tokio::sync::oneshot::channel();
-            let stats = publish(stats_stop_rx);
-            let res = serve(listener, state.clone(), effective_max, stop).await;
-            let _ = metrics_stop_tx.send(());
-            let _ = stats_stop_tx.send(());
-            stats.await;
-            res
-        }
-    };
+        v2,
+    }
+    .run(
+        |stop, retire| serve_until(listener, state.clone(), effective_max, stop, retire),
+        publish,
+    )
+    .await;
     if let Some(me_rt) = &state.me {
         me_rt.shutdown();
-    }
-    if let Some(task) = metrics_task {
-        let _ = task.await;
     }
     let _ = ws_pool_stop_tx.send(true);
     for task in ws_pool_tasks {

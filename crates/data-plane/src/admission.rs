@@ -35,13 +35,7 @@ impl Admission {
     // Only called by the blocking stats writer. The lock makes the reported
     // active count and admission cutoff a single observation.
     pub(crate) fn refresh(&self, path: &Path, started: u64) -> (bool, usize) {
-        let dir = path.with_file_name(format!("drain-{started}"));
-        let remaining = std::fs::symlink_metadata(dir)
-            .ok()
-            .filter(|m| m.is_dir())
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.elapsed().ok())
-            .and_then(|age| MAX_LEASE.checked_sub(age));
+        let remaining = lease_remaining(path, started);
         let mut state = self.state();
         state.until = remaining.map(|d| Instant::now() + d);
         (state.until.is_some(), state.active)
@@ -51,6 +45,17 @@ impl Drop for Permit<'_> {
     fn drop(&mut self) {
         self.0.state().active -= 1;
     }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn lease_remaining(path: &Path, started: u64) -> Option<Duration> {
+    let dir = path.with_file_name(format!("drain-{started}"));
+    std::fs::symlink_metadata(dir)
+        .ok()
+        .filter(|m| m.is_dir())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .and_then(|age| MAX_LEASE.checked_sub(age))
 }
 
 #[cfg(test)]

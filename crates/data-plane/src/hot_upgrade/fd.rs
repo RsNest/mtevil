@@ -13,7 +13,7 @@ use std::{
     io::{IoSlice, IoSliceMut},
     mem::MaybeUninit,
     net::SocketAddr,
-    os::fd::{AsFd, OwnedFd},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
 };
 use tokio::{
     io::Interest,
@@ -29,10 +29,18 @@ pub(super) async fn send(
 ) -> Result<()> {
     let mut fds = vec![proxy.as_fd()];
     fds.extend(metrics.map(AsFd::as_fd));
+    send_rights(channel, LISTENERS, &fds).await
+}
+
+pub(super) async fn send_guard(channel: &UnixStream, guard: &UnixStream) -> Result<()> {
+    send_rights(channel, b'G', &[guard.as_fd()]).await
+}
+
+async fn send_rights(channel: &UnixStream, tag: u8, fds: &[BorrowedFd<'_>]) -> Result<()> {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
     let mut control = SendAncillaryBuffer::new(&mut space);
     ensure!(
-        control.push(SendAncillaryMessage::ScmRights(&fds)),
+        control.push(SendAncillaryMessage::ScmRights(fds)),
         "listener control buffer too small"
     );
     let sent = channel
@@ -40,7 +48,7 @@ pub(super) async fn send(
             retry_on_intr(|| {
                 sendmsg(
                     channel,
-                    &[IoSlice::new(&[LISTENERS])],
+                    &[IoSlice::new(&[tag])],
                     &mut control,
                     SendFlags::NOSIGNAL,
                 )
@@ -57,6 +65,37 @@ pub(super) async fn receive(
     proxy_addr: SocketAddr,
     metrics_addr: Option<SocketAddr>,
 ) -> Result<(TcpListener, Option<TcpListener>)> {
+    let mut fds = receive_rights(channel, LISTENERS, 1 + usize::from(metrics_addr.is_some()))
+        .await?
+        .into_iter();
+    let proxy = listener(fds.next().context("missing proxy listener")?, proxy_addr)?;
+    let metrics = match metrics_addr {
+        Some(addr) => {
+            let metrics = listener(fds.next().context("missing metrics listener")?, addr)?;
+            ensure!(
+                metrics.local_addr()? != proxy.local_addr()?,
+                "duplicate listener"
+            );
+            Some(metrics)
+        }
+        None => None,
+    };
+    Ok((proxy, metrics))
+}
+
+pub(super) async fn receive_guard(channel: &UnixStream) -> Result<UnixStream> {
+    let guard = receive_rights(channel, b'G', 1)
+        .await?
+        .pop()
+        .context("missing guard")?;
+    super::private_stream(guard.into())
+}
+
+async fn receive_rights(
+    channel: &UnixStream,
+    expected_tag: u8,
+    count: usize,
+) -> Result<Vec<OwnedFd>> {
     let mut tag = [0];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
@@ -75,7 +114,7 @@ pub(super) async fn receive(
         .await?;
     ensure!(
         msg.bytes == 1
-            && tag == [LISTENERS]
+            && tag == [expected_tag]
             && !msg
                 .flags
                 .intersects(ReturnFlags::CTRUNC | ReturnFlags::TRUNC),
@@ -83,26 +122,14 @@ pub(super) async fn receive(
     );
     // Both the ancillary buffer and its iterators close unconsumed FDs on error.
     let mut messages = control.drain();
-    let Some(RecvAncillaryMessage::ScmRights(mut fds)) = messages.next() else {
+    let Some(RecvAncillaryMessage::ScmRights(fds)) = messages.next() else {
         anyhow::bail!("missing listener descriptors")
     };
     ensure!(
-        messages.next().is_none() && fds.len() == 1 + usize::from(metrics_addr.is_some()),
+        messages.next().is_none() && fds.len() == count,
         "unexpected listener count"
     );
-    let proxy = listener(fds.next().context("missing proxy listener")?, proxy_addr)?;
-    let metrics = match metrics_addr {
-        Some(addr) => {
-            let metrics = listener(fds.next().context("missing metrics listener")?, addr)?;
-            ensure!(
-                metrics.local_addr()? != proxy.local_addr()?,
-                "duplicate listener"
-            );
-            Some(metrics)
-        }
-        None => None,
-    };
-    Ok((proxy, metrics))
+    Ok(fds.collect())
 }
 
 fn listener(fd: OwnedFd, mut expected: SocketAddr) -> Result<TcpListener> {
@@ -134,6 +161,20 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
     };
+
+    #[tokio::test]
+    async fn repairs_guard_without_consuming_a_concurrent_retirement() -> Result<()> {
+        let (mut parent, mut child) = UnixStream::pair()?;
+        let (mut guard, worker) = UnixStream::pair()?;
+        send_guard(&parent, &worker).await?;
+        drop(worker);
+        parent.write_u8(super::super::RETIRE).await?;
+        let mut replacement = receive_guard(&child).await?;
+        replacement.write_u8(42).await?;
+        assert_eq!(guard.read_u8().await?, 42);
+        assert_eq!(child.read_u8().await?, super::super::RETIRE);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn transfers_listeners_with_backlog_and_preserves_next_control_byte() -> Result<()> {

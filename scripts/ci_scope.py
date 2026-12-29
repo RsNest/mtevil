@@ -66,7 +66,7 @@ def select(paths) -> set[str]:
             jobs.add("fuzz")
         elif path.startswith("scripts/panel_browser"):
             jobs.add("browser")
-        elif path in {"Dockerfile", ".dockerignore"} or path.startswith("deploy/"):
+        elif path in {"Dockerfile", ".dockerignore", "scripts/check_docker_hot.py"} or path.startswith("deploy/"):
             jobs.update(FULL_DEPLOY)
             if (path in {"deploy/setup.py", "deploy/build_panel.py"}
                     or path.startswith(("deploy/panel_assets/", "deploy/vendor/"))

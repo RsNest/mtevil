@@ -10,6 +10,10 @@ on:
         description: "Publish a new version from main after full CI (e.g. v0.6.0)"
         type: string
         required: false
+      skip_announcement:
+        description: "Publish to GitHub and GHCR without a Telegram announcement"
+        type: boolean
+        default: false
       announce_tag:
         description: "Announce an existing release in Telegram without rebuilding it"
         type: string
@@ -261,7 +265,7 @@ jobs:
   announce:
     needs: release
     if: >-
-      ${{ !cancelled() && (needs.release.result == 'success' ||
+      ${{ !cancelled() && ((needs.release.result == 'success' && !inputs.skip_announcement) ||
       (github.event_name == 'workflow_dispatch' && inputs.publish_tag == '' && inputs.announce_tag != '' && needs.release.result == 'skipped')) }}
     runs-on: ubuntu-latest
     permissions:

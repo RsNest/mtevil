@@ -5,7 +5,7 @@ use crate::connect::{
 };
 use crate::me;
 use crate::relay::{counted_copy, stream_raw_fd};
-use crate::serve::{configure_tcp_socket, ct_eq_16, AcceptDecision, AcceptLoopState, Acceptor};
+use crate::serve::{accept_until, configure_tcp_socket, ct_eq_16, Acceptor};
 use crate::ws_egress::server_ws_accept;
 use crate::{config, telemetry, wire};
 use anyhow::{bail, ensure, Context, Result};
@@ -160,6 +160,12 @@ impl EgressRuntimeSecurity {
     pub(crate) fn new(cfg: EgressSecurityConfig) -> Self {
         let max_unauth = cfg.max_unauth_handshakes.max(1);
         let nonce_cap = cfg.nonce_cache_capacity.max(1024);
+        #[cfg(target_os = "linux")]
+        let nonce_cap = if crate::hot_upgrade::replay::coordinated() {
+            0
+        } else {
+            nonce_cap
+        };
         let failed_tracker = IpFailureTracker::new(cfg.failed_window, cfg.max_failed_per_ip);
         Self {
             cfg,
@@ -169,34 +175,54 @@ impl EgressRuntimeSecurity {
         }
     }
 
-    pub(crate) fn check_peer_allowed(&self, ip: std::net::IpAddr) -> Result<()> {
+    async fn check_nonce(&self, key: [u8; 32]) -> Result<Decision> {
+        #[cfg(target_os = "linux")]
+        if crate::hot_upgrade::replay::coordinated() {
+            return crate::hot_upgrade::replay::check_nonce(key).await;
+        }
+        Ok(self
+            .nonce_replay
+            .lock()
+            .await
+            .check_and_insert(key, Instant::now()))
+    }
+
+    async fn peer(&self, ip: std::net::IpAddr, record: bool) -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        if crate::hot_upgrade::replay::coordinated() {
+            return crate::hot_upgrade::replay::peer(ip, record).await;
+        }
+        let mut tracker = self.failed_by_ip.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(if record {
+            tracker.record_failure(ip, Instant::now())
+        } else {
+            tracker.is_rate_limited(ip, Instant::now())
+        })
+    }
+
+    pub(crate) async fn check_peer_allowed(&self, ip: std::net::IpAddr) -> Result<()> {
         ensure!(
             self.cfg.allows_ip(ip),
             "egress source IP not in egress_allow_from"
         );
-        let mut tracker = self.failed_by_ip.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(
-            !tracker.is_rate_limited(ip, Instant::now()),
+            !self.peer(ip, false).await?,
             "egress source IP rate-limited due to failed handshakes"
         );
         Ok(())
     }
 
-    pub(crate) fn record_auth_failure(&self, ip: std::net::IpAddr) -> bool {
-        let mut tracker = self.failed_by_ip.lock().unwrap_or_else(|e| e.into_inner());
-        tracker.record_failure(ip, Instant::now())
-    }
-
-    pub(crate) fn record_auth_failure_counted(
+    pub(crate) async fn record_auth_failure_counted(
         &self,
         ip: std::net::IpAddr,
         counters: &telemetry::Counters,
-    ) {
-        if self.record_auth_failure(ip) {
+    ) -> Result<()> {
+        if self.peer(ip, true).await? {
             counters
                 .egress_failed_tracker_evictions
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        Ok(())
     }
 }
 
@@ -228,9 +254,10 @@ pub(crate) async fn serve_egress(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_egress_with_security(
-    mut listener: impl Acceptor,
+    listener: impl Acceptor,
     dcs: Arc<HashMap<i16, SocketAddr>>,
     egress_token: [u8; 16],
     max_connections: usize,
@@ -241,53 +268,73 @@ pub(crate) async fn serve_egress_with_security(
     security: EgressSecurityConfig,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
-    let permits = Arc::new(Semaphore::new(max_connections));
+    serve_egress_until(
+        listener,
+        dcs,
+        egress_token,
+        max_connections,
+        handshake,
+        idle,
+        drain,
+        counters,
+        security,
+        shutdown,
+        std::future::pending(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_egress_until(
+    listener: impl Acceptor,
+    dcs: Arc<HashMap<i16, SocketAddr>>,
+    egress_token: [u8; 16],
+    max_connections: usize,
+    handshake: Duration,
+    idle: Duration,
+    drain: Duration,
+    counters: Arc<telemetry::Counters>,
+    security: EgressSecurityConfig,
+    shutdown: impl std::future::Future<Output = ()>,
+    retire: impl std::future::Future<Output = ()>,
+) -> Result<()> {
     let runtime_sec = Arc::new(EgressRuntimeSecurity::new(security));
     let mut tasks = tokio::task::JoinSet::new();
-    let mut accept_state = AcceptLoopState::default();
-    tokio::pin!(shutdown);
-    loop {
-        while tasks.try_join_next().is_some() {}
-        let permit = tokio::select! {
-            permit = permits.clone().acquire_owned() => permit?,
-            _ = &mut shutdown => break,
-        };
-        let accepted = tokio::select! {
-            accepted = listener.accept_conn() => accepted,
-            _ = &mut shutdown => break,
-        };
-        let (edge, peer_addr) = match accept_state
-            .handle_result(accepted, &counters, &mut shutdown)
-            .await?
-        {
-            AcceptDecision::Accepted(pair) => pair,
-            AcceptDecision::Retry => continue,
-            AcceptDecision::Shutdown => break,
-        };
-        let dcs = dcs.clone();
-        let counters = counters.clone();
-        let runtime_sec = runtime_sec.clone();
-        tasks.spawn(async move {
-            let _permit = permit;
-            let mut session = telemetry::Session::new(&counters);
-            let res = egress_connection(
-                edge,
-                peer_addr.ip(),
-                &dcs,
-                &egress_token,
-                handshake,
-                idle,
-                counters.clone(),
-                &runtime_sec,
-            )
-            .await;
-            match res.transpose() {
-                Some(outcome) => session.finish(&outcome),
-                None => session.finish_unused(),
+    if !accept_until(
+        listener,
+        max_connections,
+        &counters,
+        shutdown,
+        retire,
+        &mut tasks,
+        |edge, peer_addr| {
+            let dcs = dcs.clone();
+            let counters = counters.clone();
+            let runtime_sec = runtime_sec.clone();
+            async move {
+                let mut session = telemetry::Session::new(&counters);
+                let res = egress_connection(
+                    edge,
+                    peer_addr.ip(),
+                    &dcs,
+                    &egress_token,
+                    handshake,
+                    idle,
+                    counters.clone(),
+                    &runtime_sec,
+                )
+                .await;
+                match res.transpose() {
+                    Some(outcome) => session.finish(&outcome),
+                    None => session.finish_unused(),
+                }
             }
-        });
+        },
+    )
+    .await?
+    {
+        return Ok(());
     }
-    drop(listener);
     if timeout(drain, async { while tasks.join_next().await.is_some() {} })
         .await
         .is_err()
@@ -360,7 +407,7 @@ pub(crate) async fn egress_connection(
 ) -> Result<Option<()>> {
     use std::sync::atomic::Ordering::Relaxed;
     if !peer_ip.is_loopback() || security.cfg.ws_path.is_none() {
-        security.check_peer_allowed(peer_ip)?;
+        security.check_peer_allowed(peer_ip).await?;
     }
     let Ok(unauth_permit) = security.unauth_permits.try_acquire() else {
         bail!("egress unauthenticated handshake limit reached");
@@ -376,7 +423,9 @@ pub(crate) async fn egress_connection(
     if &magic == b"GET " {
         let Some(expected_path) = security.cfg.ws_path.as_deref() else {
             if !peer_ip.is_loopback() {
-                security.record_auth_failure_counted(peer_ip, &counters);
+                security
+                    .record_auth_failure_counted(peer_ip, &counters)
+                    .await?;
             }
             bail!("unexpected HTTP request on raw egress listener");
         };
@@ -391,7 +440,9 @@ pub(crate) async fn egress_connection(
             Ok(res) => res,
             Err(err) => {
                 if !peer_ip.is_loopback() {
-                    security.record_auth_failure_counted(peer_ip, &counters);
+                    security
+                        .record_auth_failure_counted(peer_ip, &counters)
+                        .await?;
                 }
                 return Err(err);
             }
@@ -402,7 +453,7 @@ pub(crate) async fn egress_connection(
         counters
             .downstream_tx_bytes
             .fetch_add(tx_resp as u64, Relaxed);
-        security.check_peer_allowed(effective_ip)?;
+        security.check_peer_allowed(effective_ip).await?;
         let edge_fd = stream_raw_fd(ws_edge.inner_ref());
         let Some(inner_magic) = preface_magic(&mut ws_edge, handshake, &counters, true).await?
         else {
@@ -429,7 +480,7 @@ pub(crate) async fn egress_connection(
     }
 
     if peer_ip.is_loopback() {
-        security.check_peer_allowed(peer_ip)?;
+        security.check_peer_allowed(peer_ip).await?;
     }
     let edge_fd = stream_raw_fd(&edge);
     egress_connection_after_magic(
@@ -495,7 +546,9 @@ async fn egress_connection_after_magic<E: AsyncRead + AsyncWrite + Unpin>(
         ) {
             Ok(p) => p,
             Err(err) => {
-                security.record_auth_failure_counted(peer_ip, &counters);
+                security
+                    .record_auth_failure_counted(peer_ip, &counters)
+                    .await?;
                 return Err(err);
             }
         };
@@ -504,15 +557,13 @@ async fn egress_connection_after_magic<E: AsyncRead + AsyncWrite + Unpin>(
         replay_key[8..24].copy_from_slice(&parsed.nonce);
         replay_key[24..26].copy_from_slice(&parsed.dc.to_le_bytes());
         replay_key[31] = 4; // domain-separate MTV4 nonces from MTV3
-        let decision = security
-            .nonce_replay
-            .lock()
-            .await
-            .check_and_insert(replay_key, Instant::now());
+        let decision = security.check_nonce(replay_key).await?;
         match decision {
             Decision::Fresh => {}
             Decision::Duplicate => {
-                security.record_auth_failure_counted(peer_ip, &counters);
+                security
+                    .record_auth_failure_counted(peer_ip, &counters)
+                    .await?;
                 bail!("egress MTV4 nonce replay detected");
             }
             Decision::Full => {
@@ -587,7 +638,9 @@ async fn egress_connection_after_magic<E: AsyncRead + AsyncWrite + Unpin>(
         ) {
             Ok(p) => p,
             Err(err) => {
-                security.record_auth_failure_counted(peer_ip, &counters);
+                security
+                    .record_auth_failure_counted(peer_ip, &counters)
+                    .await?;
                 return Err(err);
             }
         };
@@ -595,15 +648,13 @@ async fn egress_connection_after_magic<E: AsyncRead + AsyncWrite + Unpin>(
         replay_key[..8].copy_from_slice(&parsed.timestamp.to_le_bytes());
         replay_key[8..24].copy_from_slice(&parsed.nonce);
         replay_key[24..26].copy_from_slice(&parsed.dc.to_le_bytes());
-        let decision = security
-            .nonce_replay
-            .lock()
-            .await
-            .check_and_insert(replay_key, Instant::now());
+        let decision = security.check_nonce(replay_key).await?;
         match decision {
             Decision::Fresh => {}
             Decision::Duplicate => {
-                security.record_auth_failure_counted(peer_ip, &counters);
+                security
+                    .record_auth_failure_counted(peer_ip, &counters)
+                    .await?;
                 bail!("egress MTV3 nonce replay detected");
             }
             Decision::Full => {
@@ -624,7 +675,9 @@ async fn egress_connection_after_magic<E: AsyncRead + AsyncWrite + Unpin>(
         (parsed.dc, Some(parsed.dc_header))
     } else if magic == wire::EGRESS_MAGIC_V2 {
         if !security.cfg.accept_legacy {
-            security.record_auth_failure_counted(peer_ip, &counters);
+            security
+                .record_auth_failure_counted(peer_ip, &counters)
+                .await?;
             bail!("egress legacy MTV2 disabled");
         }
         let mut rest = [0u8; 20];
@@ -641,14 +694,18 @@ async fn egress_connection_after_magic<E: AsyncRead + AsyncWrite + Unpin>(
             .fetch_add(rest.len() as u64, Relaxed);
         let token: [u8; 16] = rest[4..20].try_into()?;
         if !ct_eq_16(&token, expected_token) {
-            security.record_auth_failure_counted(peer_ip, &counters);
+            security
+                .record_auth_failure_counted(peer_ip, &counters)
+                .await?;
             bail!("egress token mismatch");
         }
         let dc_id = i16::from_le_bytes([rest[0], rest[1]]);
         counters.egress_legacy_connections.fetch_add(1, Relaxed);
         (dc_id, None)
     } else {
-        security.record_auth_failure_counted(peer_ip, &counters);
+        security
+            .record_auth_failure_counted(peer_ip, &counters)
+            .await?;
         bail!("invalid egress magic");
     };
     drop(unauth_permit);

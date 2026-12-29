@@ -399,6 +399,7 @@ pub(crate) async fn graceful_fin_close(stream: &mut TcpStream, drain_window: Dur
     .await;
 }
 
+#[cfg(test)]
 pub(crate) async fn serve(
     listener: impl Acceptor,
     state: Arc<State>,
@@ -418,66 +419,33 @@ pub(crate) async fn serve(
 /// A worker retirement only closes admission. SIGTERM is still a bounded
 /// service shutdown, including when a previous generation is finishing.
 pub(crate) async fn serve_until(
-    mut listener: impl Acceptor,
+    listener: impl Acceptor,
     state: Arc<State>,
     max_connections: usize,
     shutdown: impl std::future::Future<Output = ()>,
     retire: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
-    let permits = Arc::new(Semaphore::new(max_connections));
     let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
-    let mut accept_state = AcceptLoopState::default();
-    tokio::pin!(shutdown);
-    let mut retiring = false;
-    {
-        let stop_accept = async {
-            tokio::select! {
-                _ = &mut shutdown => {},
-                _ = retire => retiring = true,
-            }
-        };
-        tokio::pin!(stop_accept);
-        loop {
-            // Reap completed tasks before admitting another. A semaphore only bounds
-            // live sessions; without reaping, completed JoinSet entries can accumulate.
-            while tasks.try_join_next().is_some() {}
-            // Acquire before accept: bounded tasks/FDs; overload remains in the kernel backlog.
-            let permit = tokio::select! {
-                biased;
-                _ = &mut stop_accept => break,
-                permit = permits.clone().acquire_owned() => permit?,
-            };
-            let accepted = tokio::select! {
-                biased;
-                _ = &mut stop_accept => break,
-                accepted = listener.accept_conn() => accepted,
-            };
-            let (socket, peer_addr) = match accept_state
-                .handle_result(accepted, &state.counters, &mut stop_accept)
-                .await?
-            {
-                AcceptDecision::Accepted((socket, peer_addr)) => (socket, peer_addr),
-                AcceptDecision::Retry => continue,
-                AcceptDecision::Shutdown => break,
-            };
+    if !accept_until(
+        listener,
+        max_connections,
+        &state.counters,
+        shutdown,
+        retire,
+        &mut tasks,
+        |socket, peer_addr| {
             let state = state.clone();
             let conn_drain = drain_rx.clone();
-            tasks.spawn(async move {
-                let _permit = permit;
-                // Deliberately do not log client addresses, secrets or payload bytes.
+            async move {
                 let _ = connection_with_peer_and_drain(socket, Some(peer_addr), state, conn_drain)
                     .await;
-            });
-        }
-    }
-    drop(listener);
-    if retiring {
-        telemetry::event("upgrade_retiring", 0, json!({"sessions": tasks.len()}));
-        tokio::select! {
-            _ = &mut shutdown => {},
-            _ = async { while tasks.join_next().await.is_some() {} } => return Ok(()),
-        }
+            }
+        },
+    )
+    .await?
+    {
+        return Ok(());
     }
     // Stop admission immediately and notify active sessions to close with FIN.
     let _ = drain_tx.send(true);
@@ -508,6 +476,73 @@ pub(crate) async fn serve_until(
         json!({"active":state.counters.active.load(std::sync::atomic::Ordering::Relaxed)}),
     );
     Ok(())
+}
+
+/// Return true for a bounded shutdown, false once a retiring worker has
+/// finished every accepted session. Both kinds of listener use this path.
+pub(crate) async fn accept_until<F>(
+    mut listener: impl Acceptor,
+    max_connections: usize,
+    counters: &telemetry::Counters,
+    shutdown: impl std::future::Future<Output = ()>,
+    retire: impl std::future::Future<Output = ()>,
+    tasks: &mut tokio::task::JoinSet<()>,
+    mut handle: impl FnMut(TcpStream, SocketAddr) -> F,
+) -> Result<bool>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let permits = Arc::new(Semaphore::new(max_connections));
+    let mut accept_state = AcceptLoopState::default();
+    tokio::pin!(shutdown);
+    let mut retiring = false;
+    {
+        let stop_accept = async {
+            tokio::select! {
+                _ = &mut shutdown => {},
+                _ = retire => retiring = true,
+            }
+        };
+        tokio::pin!(stop_accept);
+        loop {
+            // Reap completed tasks before admitting another. A semaphore only bounds
+            // live sessions; without reaping, completed JoinSet entries can accumulate.
+            while tasks.try_join_next().is_some() {}
+            // Acquire before accept: bounded tasks/FDs; overload remains in the kernel backlog.
+            let permit = tokio::select! {
+                biased;
+                _ = &mut stop_accept => break,
+                permit = permits.clone().acquire_owned() => permit?,
+            };
+            let accepted = tokio::select! {
+                biased;
+                _ = &mut stop_accept => break,
+                accepted = listener.accept_conn() => accepted,
+            };
+            let (socket, peer_addr) = match accept_state
+                .handle_result(accepted, counters, &mut stop_accept)
+                .await?
+            {
+                AcceptDecision::Accepted((socket, peer_addr)) => (socket, peer_addr),
+                AcceptDecision::Retry => continue,
+                AcceptDecision::Shutdown => break,
+            };
+            let session = handle(socket, peer_addr);
+            tasks.spawn(async move {
+                let _permit = permit;
+                session.await;
+            });
+        }
+    }
+    drop(listener);
+    if retiring {
+        telemetry::event("upgrade_retiring", 0, json!({"sessions": tasks.len()}));
+        tokio::select! {
+            _ = &mut shutdown => {},
+            _ = async { while tasks.join_next().await.is_some() {} } => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 async fn check_replay(state: &State, key: [u8; 32]) -> Decision {

@@ -104,6 +104,7 @@ class ScopeTests(unittest.TestCase):
             "deploy/install.sh",
             "deploy/mtevilctl",
             "deploy/compose.yaml",
+            "scripts/check_docker_hot.py",
             "Dockerfile",
             ".dockerignore",
         ):
