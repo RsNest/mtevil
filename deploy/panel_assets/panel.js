@@ -88,8 +88,12 @@
   }
   theme(localStorage.getItem("mtevil-theme")==="light"?"light":"dark");
   function health(title, text, tone="warn") {
-    $("health").replaceChildren(icon(tone==="good"?"check":"alert",tone),title);
-    $("advice").textContent=text;
+    // Replacing an unchanged live region can announce it on every poll.
+    const heading=$("health"), advice=$("advice");
+    if(heading.textContent!==title || !heading.firstElementChild?.classList.contains(tone))
+      heading.replaceChildren(icon(tone==="good"?"check":"alert",tone),title);
+    // A role change can affect the suggested action without changing the status.
+    if(advice.textContent!==text) advice.textContent=text;
   }
   function routeStatus(n,edge){
     if(n.paused)return "paused";
@@ -158,6 +162,8 @@
     $("nodes-title").textContent=edge?"Выходы":"Доступность Telegram";
     $("strategy").hidden=!edge||!can("strategy");
     $("strategy").replaceChildren(short[s.strategy]||"Стратегия",icon("down"));
+    if(s.role==="egress" && ($("people").contains(document.activeElement) || document.activeElement===$("people-link")))
+      $("main").focus();
     $("people-link").hidden=$("people").hidden=s.role==="egress";
     for(const btn of document.querySelectorAll('[data-action="strategy"],[data-action="flow"],[data-action="add"]'))
       btn.disabled=stale||!s.revision;
@@ -196,7 +202,9 @@
     renderUsers(); plot();
     if(dialog.open)onSnapshot?.();
   }
-  function renderUsers() {
+  const pageBack=button("Назад",()=>renderUsers(-1)), pageNext=button("Далее",()=>renderUsers(1));
+  const pageNumber=document.createTextNode("");
+  function renderUsers(step=0) {
     const list=state.users||[], term=$("query").value.toLowerCase();
     const stale=state.stale||!state.running||state.unavailable;
     const value=(u,k)=>k==="rate"?u.rate_mbps:k==="day"?u.bytes_24h?.reduce((a,b)=>a+b):k==="month"?u.bytes_30d?.reduce((a,b)=>a+b):u[k];
@@ -207,9 +215,10 @@
       const order=sort==="name"?a.name.localeCompare(b.name):(x??0)-(y??0);
       return (asc?order:-order) || (b.active||0)-(a.active||0) || a.name.localeCompare(b.name);
     });
-    const target=$("users"), key=document.activeElement?.dataset.user;
+    const target=$("users"), active=document.activeElement, key=active?.dataset.user;
     const count=20;
-    page=Math.max(0,Math.min(page,Math.ceil(rows.length/count)-1));
+    const pages=Math.ceil(rows.length/count);
+    page=Math.max(0,Math.min(page+step,pages-1));
     $("total").textContent=(stale||state.users_supported===false)&&!list.length?"":list.length;
     target.replaceChildren();
     $("labels").hidden=!list.length;
@@ -237,12 +246,22 @@
       if(key===row.dataset.user) row.focus({preventScroll:true});
     }
     if(!rows.length) target.append(el("p","empty",term?"Пользователь не найден. Проверьте имя.":stale?"Список временно недоступен.":state.users_supported===false?"Для списка пользователей обновите прокси.":can("add")?"Добавьте пользователя, чтобы выдать персональную ссылку.":"Пользователей пока нет."));
-    const pager=$("pager"); pager.replaceChildren();
-    if(rows.length>count) {
-      const back=button("Назад",()=>{page--;renderUsers();$("people").scrollIntoView();});
-      const next=button("Далее",()=>{page++;renderUsers();$("people").scrollIntoView();});
-      back.disabled=!page;next.disabled=(page+1)*count>=rows.length;
-      pager.append(back,(page+1)+" из "+Math.ceil(rows.length/count),next);
+    // Keep focused buttons mounted across background updates.
+    const pager=$("pager");
+    if(pages>1) {
+      if(!pager.firstChild) pager.append(pageBack,pageNumber,pageNext);
+      pageBack.disabled=!page;pageNext.disabled=page+1>=pages;
+      const label=(page+1)+" из "+pages;
+      if(pageNumber.data!==label) pageNumber.data=label;
+    } else pager.replaceChildren();
+    if(step) {
+      $("people").scrollIntoView();
+      target.querySelector(".row")?.focus({preventScroll:true});
+    } else if(active===pageBack || active===pageNext) {
+      if(pages<=1) {
+        const fallback=$("query").disabled?$("people-link"):$("query");
+        (target.querySelector(".row") || fallback).focus();
+      } else if(active.disabled) (active===pageBack?pageNext:pageBack).focus();
     }
   }
 
@@ -398,7 +417,7 @@
     document.body.classList.remove("locked");
   }
   function clearView(){
-    stopped=true;state={};points=[];revision=undefined;
+    stopped=true;state={};points=[];revision=undefined;page=0;pageNumber.data="";
     window.mtevilAccountClose?.();
     if(dialog.open)dialog.close();
     clean();

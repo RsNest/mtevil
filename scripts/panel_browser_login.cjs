@@ -25,6 +25,67 @@ const state = {
 let stage = "browser startup";
 function check(name) { stage = name; }
 
+async function checkRefresh(page, refresh) {
+    const users = Array.from({length:45}, (_, i) => ({
+        name: "test-" + String(i).padStart(2, "0"), primary:false, active:1, weight:1
+    }));
+    const next = page.locator("#pager button").last();
+    const back = page.locator("#pager button").first();
+    const query = page.locator("#query");
+    const focused = locator => locator.evaluate(n => n === document.activeElement);
+    const first = page.locator("#users .row").first();
+    await refresh({users});
+    check("keep pager focus during polling");
+    await next.focus();
+    await refresh({users});
+    assert(await focused(next));
+    check("keyboard page changes and filtering");
+    for (const [control, name] of [[next,"test-20"], [next,"test-40"], [back,"test-20"]]) {
+        await control.press("Enter");
+        assert(await focused(first) && await first.getAttribute("data-user") === name + "/false");
+    }
+    await query.fill("test-03");
+    assert(await focused(query) && !await next.count());
+    await query.clear();
+    assert(await focused(query) && await back.isDisabled());
+    check("pager loses a page, then disappears");
+    await next.press("Enter");
+    await next.focus();
+    await refresh({users:users.slice(0, 40)});
+    assert(await next.isDisabled() && await focused(back));
+    await refresh({users:users.slice(0, 10)});
+    assert(!await next.count() && await focused(first));
+    check("no remaining rows or hidden user list");
+    await refresh({users});
+    await next.focus();
+    await refresh({users:[]});
+    assert(await focused(query));
+    await refresh({users});
+    await next.focus();
+    await refresh({role:"egress", users:[]});
+    assert(!await page.locator("#people").isVisible() && await focused(page.locator("#main")));
+    await refresh({users});
+
+    check("unchanged status stays quiet");
+    await page.evaluate(() => {
+        window.healthChanges = 0;
+        const observer = new MutationObserver(() => window.healthChanges++);
+        observer.observe(document.querySelector("#health"), {childList:true, characterData:true, subtree:true});
+        window.stopWatchingHealth = () => observer.disconnect();
+    });
+    await refresh({});
+    assert.equal(await page.evaluate(() => window.healthChanges), 0);
+    check("announce status once and update advice on role change");
+    const failed = {egress_nodes:[{...state.egress_nodes[0], probe_result:"transport_failure"}]};
+    await refresh(failed);
+    assert.equal(await page.locator("#health").innerText(), "Выходы недоступны");
+    assert((await page.locator("#advice").innerText()).includes("администратору"));
+    await refresh(failed, "operator");
+    assert((await page.locator("#advice").innerText()).includes("Проверить"));
+    assert.equal(await page.evaluate(() => { window.stopWatchingHealth(); return window.healthChanges; }), 1);
+    await refresh({});
+}
+
 async function run(browser, width, theme) {
     check("setup");
     const page = await browser.newPage({ viewport: { width, height: width < 500 ? 780 : 900 },
@@ -33,6 +94,7 @@ async function run(browser, width, theme) {
     const errors = [];
     let status = 200, role = "viewer", signedIn = false, logins = 0, polls = 0, actions = 0, enrolls = 0;
     let mode = "password", rejectChange = false, expectedOrigin = origin;
+    let snapshot = state, stamp = 0;
     const changes = [];
     const owner = () => ({ id: 1, role, login: role === "admin" ? "marina" : "test-owner-" + "x".repeat(53),
         enabled: true, ready: true, version: 3 });
@@ -93,7 +155,7 @@ async function run(browser, width, theme) {
                     polls++;
                     if (!signedIn) return respond({}, 401);
                     assert(headers["x-mtevil-csrf"] === "fixture");
-                    return respond(mode === "link" ? { state } : { state, account: owner() });
+                    return respond(mode === "link" ? { state } : { state: snapshot, account: owner() });
                 }
                 if (api === "/api/logout") {
                     assert(signedIn && headers["x-mtevil-csrf"] === "fixture");
@@ -238,6 +300,13 @@ async function run(browser, width, theme) {
         assert(await page.evaluate(() => sessionStorage.length === 1 && sessionStorage.getItem("mtevil-csrf") === "fixture" && localStorage.length === 1));
         check("viewer");
         await layout();
+        await checkRefresh(page, async (changes, asRole = "viewer") => {
+            role = asRole;
+            snapshot = {...state, ...changes, version:"v1.0." + ++stamp};
+            await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+            await at("#version").filter({hasText:snapshot.version}).waitFor();
+        });
+        check("viewer permissions after refresh");
         await shown("#people-link");
         await shown("#account");
         for (const key of ["add","flow","strategy","doctor"]) await hidden('[data-action="' + key + '"]');
