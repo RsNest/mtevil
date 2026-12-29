@@ -127,44 +127,14 @@ async fn inv10_f23_hedge_zero_disabled_at_most_one_hedge_and_loser_closed() -> R
 }
 
 #[tokio::test]
-#[ignore = "manual B4 stress test: 10000 hedged connections FD leak check"]
+#[ignore = "run in isolation: the FD count is process-wide"]
 async fn inv10_f23_hedge_10000_connections_no_fd_leak() -> Result<()> {
-    use std::sync::atomic::Ordering::Relaxed;
+    const CONNECTIONS: usize = 10_000;
+    const BATCH: usize = 32;
+
     let cover = cover_mock().await?;
-
-    let l_slow = TcpListener::bind("127.0.0.1:0").await?;
-    let a_slow = l_slow.local_addr()?;
-    let t_slow = tokio::spawn(async move {
-        loop {
-            let Ok((mut s, _)) = l_slow.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 88];
-                if s.read_exact(&mut buf).await.is_ok() {
-                    tokio::time::sleep(Duration::from_millis(30)).await;
-                    let _ = s.write_all(&[EGRESS_ACK_OK]).await;
-                }
-            });
-        }
-    });
-
-    let l_fast = TcpListener::bind("127.0.0.1:0").await?;
-    let a_fast = l_fast.local_addr()?;
-    let t_fast = tokio::spawn(async move {
-        loop {
-            let Ok((mut s, _)) = l_fast.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 88];
-                if s.read_exact(&mut buf).await.is_ok() {
-                    let _ = s.write_all(&[EGRESS_ACK_OK]).await;
-                }
-            });
-        }
-    });
-
+    let (a_slow, slow_hits, slow_closed, t_slow) = spawn_delay_egress(30).await?;
+    let (a_fast, fast_hits, fast_closed, t_fast) = spawn_delay_egress(0).await?;
     let mut st = state(cover.addr, "127.0.0.1:1".parse()?);
     {
         let sm = Arc::get_mut(&mut st).context("unique state")?;
@@ -177,31 +147,70 @@ async fn inv10_f23_hedge_10000_connections_no_fd_leak() -> Result<()> {
     }
 
     let fd_before = detect_fd_used();
-    let sem = Arc::new(Semaphore::new(32));
-    let mut joins = Vec::with_capacity(10_000);
-    for _ in 0..10_000u64 {
-        let p = sem.clone().acquire_owned().await?;
-        let st_c = st.clone();
-        joins.push(tokio::spawn(async move {
-            let _p = p;
-            if let Ok(s) = connect_upstream(&st_c, 2, &[0x33; 64]).await {
-                drop(s);
-            }
-        }));
-    }
-    for j in joins {
-        let _ = j.await;
-    }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(st.counters.hedge_started.load(Relaxed) <= 10_000);
-    if let (Some(before), Some(after)) = (fd_before, detect_fd_used()) {
-        assert!(
-            after <= before + 32,
-            "FD leak after 10000 hedged connections: before={before} after={after}"
+    let mut completed = 0;
+    let mut tasks = tokio::task::JoinSet::new();
+    for start in (0..CONNECTIONS).step_by(BATCH) {
+        // A backup win puts the primary in cooldown. Simulate recovery between
+        // batches so that hedges keep racing throughout the stress test.
+        EgressHealth::apply_background_probe(
+            &st.egress_health,
+            0,
+            EgressCheck::new(2, BackgroundProbeOutcome::PositiveAck, Duration::ZERO),
+            st.egress_cooldown,
+            st.egress_cooldown_max,
         );
+        for id in start..(start + BATCH).min(CONNECTIONS) {
+            let st = st.clone();
+            tasks.spawn(async move {
+                connect_upstream(&st, 2, &[0x33; 64])
+                    .await
+                    .with_context(|| format!("egress connection {id}"))
+                    .map(drop)
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result??;
+            completed += 1;
+        }
     }
-    t_slow.abort();
-    t_fast.abort();
+    assert_eq!(completed, CONNECTIONS);
+    let hedges = st.counters.hedge_started.load(Relaxed);
+    let backup_wins = st.counters.hedge_won_by_backup.load(Relaxed);
+    assert!(
+        (1..=CONNECTIONS as u64).contains(&hedges),
+        "hedges={hedges}"
+    );
+    assert!(
+        (1..=hedges).contains(&backup_wins),
+        "backup wins={backup_wins}"
+    );
+
+    // Losing primary handlers may still be sleeping after the clients finish.
+    timeout(Duration::from_secs(5), async {
+        while slow_closed.load(Relaxed) != slow_hits.load(Relaxed)
+            || fast_closed.load(Relaxed) != fast_hits.load(Relaxed)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("mock egress sockets did not drain")?;
+    let fd_after = detect_fd_used();
+    if let (Some(before), Some(after)) = (fd_before, fd_after) {
+        eprintln!(
+            "completed={completed} hedges={hedges} backup_wins={backup_wins} fd_before={before} fd_after={after}"
+        );
+        assert!(
+            after <= before,
+            "FD leak after {completed} connections: before={before} after={after}"
+        );
+    } else if cfg!(target_os = "linux") {
+        bail!("missing Linux FD count: before={fd_before:?} after={fd_after:?}");
+    }
+    for task in [t_slow, t_fast] {
+        task.abort();
+        assert!(task.await.is_err_and(|err| err.is_cancelled()));
+    }
     Ok(())
 }
 
