@@ -16,22 +16,37 @@ module.exports = async function connections(page, errors, fixture, width) {
     const input = modal.locator("input[readonly]");
     const commands = [];
     let override = {}, stamp = 0, delay = null;
-    await page.route("**/api/state", async route => {
-        const response = await route.fetch();
+    // Page routes take precedence over the context's external request guard.
+    // Match only the fixture and never follow a redirect from route.fetch().
+    const intercept = (api, handler) => page.route(fixture.origin + "/api/" + api, async route => {
+        try {
+            await handler(route);
+        } catch {
+            errors.push("fixture " + api + " request failed");
+            await route.abort();
+        }
+    });
+    const fetchLocal = async route => {
+        const response = await route.fetch({ maxRedirects: 0, timeout: 8000 });
+        assert(response.ok());
+        return response;
+    };
+    await intercept("state", async route => {
+        const response = await fetchLocal(route);
         const json = await response.json();
         Object.assign(json.state, override, {version: "v1.0." + stamp});
         await route.fulfill({ response, json });
     });
-    await page.route("**/api/action", async route => {
+    await intercept("action", async route => {
         const action = route.request().postDataJSON().action;
         commands.push(action);
         if (action === "add" || action === "rotate") {
-            const response = await route.fetch();
+            const response = await fetchLocal(route);
             override = {revision:null};
             return route.fulfill({response});
         }
         if (action !== "link" || !delay) return route.continue();
-        const response = await route.fetch();
+        const response = await fetchLocal(route);
         delay.started();
         await delay.pending;
         await route.fulfill({ response });
@@ -166,12 +181,13 @@ module.exports = async function connections(page, errors, fixture, width) {
         await close();
 
         stage = "late response after user removal";
-        let started, release;
-        const seen = new Promise(resolve => { started = resolve; });
-        delay = { started, pending: new Promise(resolve => { release = resolve; }) };
+        const seen = Promise.withResolvers();
+        const held = Promise.withResolvers();
+        delay = { started: seen.resolve, pending: held.promise, release: held.resolve };
         await guest.click();
         await button("Ссылка и QR-код").click();
-        await Promise.race([seen, page.waitForTimeout(5000).then(() => assert.fail())]);
+        const timer = setTimeout(() => seen.reject(new Error()), 8000);
+        try { await seen.promise; } finally { clearTimeout(timer); }
         await refresh({users:[]});
         await page.evaluate(() => {
             window.seenSecret = false;
@@ -182,8 +198,8 @@ module.exports = async function connections(page, errors, fixture, width) {
                 }
             }).observe(document.querySelector("#detail"), {childList:true, subtree:true});
         });
-        const answered = page.waitForResponse("**/api/action");
-        release();
+        const answered = page.waitForResponse(fixture.origin + "/api/action");
+        delay.release();
         await (await answered).finished();
         await refresh({});
         assert(!await page.evaluate(() => window.seenSecret));
@@ -192,5 +208,7 @@ module.exports = async function connections(page, errors, fixture, width) {
         assert(!errors.length);
     } catch {
         throw new Error("Connection flow " + width + " failed at " + stage + ". " + errors.join(", "));
+    } finally {
+        delay?.release();
     }
 };

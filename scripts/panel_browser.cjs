@@ -26,7 +26,12 @@ const { positionals, values } = parseArgs({
         baseline: { type: "string" }, case: { type: "string" }, actions: { type: "boolean" }
     }
 });
-const cases = ["normal", "direct", "empty", "error", "stale", "long", "200"];
+const statuses = new Map([
+    ["normal", "Выходы доступны"], ["direct", "Есть связь с Telegram"],
+    ["empty", "Прокси запущен"], ["error", "Прокси остановлен"],
+    ["stale", "Данные устарели"], ["long", "Выходы доступны"], ["200", "Выходы доступны"]
+]);
+const cases = [...statuses.keys()];
 const widths = [360, 768, 1440];
 const themes = ["dark", "light"];
 const filename = (scenario, theme, width) => [scenario, theme, width].join("-") + ".png";
@@ -80,22 +85,22 @@ async function compare(file, data, out, baseline) {
 
 // Exercise the real controls after capturing the untouched overview. Distinct
 // first points catch a range button that changes its label but not its data.
-async function checkRanges(page) {
+async function checkRanges(page, errors) {
     const graph = page.locator("#graph");
     const reading = page.locator("#reading");
     const starts = new Set();
     for (const range of [60, 1440, 30]) {
         const button = page.locator('#ranges [data-range="' + range + '"]');
         await button.press("Enter");
-        if (await button.getAttribute("aria-pressed") !== "true") throw new Error("Inactive range " + range);
+        if (await button.getAttribute("aria-pressed") !== "true") errors.push("Inactive range " + range);
         await graph.press("Home");
         const first = await reading.innerText();
         await graph.press("End");
         const last = await reading.innerText();
-        if (!first || !last || first === last) throw new Error("Unreadable chart range " + range);
+        if (!first || !last || first === last) errors.push("Unreadable chart range " + range);
         starts.add(first);
     }
-    if (starts.size !== 3) throw new Error("Repeated chart range");
+    if (starts.size !== 3) errors.push("Repeated chart range");
 }
 
 async function withPage(browser, fixture, theme, width, test) {
@@ -132,10 +137,12 @@ async function withPage(browser, fixture, theme, width, test) {
 
 async function capture(page, errors, fixture, scenario, theme, width, out) {
     const file = filename(scenario, theme, width);
+    let stage = "load dashboard";
     try {
         const { origin, users, routes } = fixture;
         await page.goto(origin);
         await page.locator("#dash:not([hidden])").waitFor();
+        stage = "measure layout";
         const layout = await page.evaluate(async () => {
             await document.fonts.ready;
             await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -150,22 +157,28 @@ async function capture(page, errors, fixture, scenario, theme, width, out) {
                 font: Array.from(document.fonts).some(f => f.status === "loaded"),
                 overflows: [...new Set(overflows)],
                 painted, users: Number(document.querySelector("#total").textContent),
+                rows: document.querySelectorAll("#users .row").length,
                 routes: document.querySelectorAll("#nodes .node").length,
                 status: document.querySelector("#health").textContent.trim()
             };
         });
         if (!layout.font) errors.push("web font missing");
         if (layout.theme !== theme) errors.push("incorrect theme");
+        if (layout.status !== statuses.get(scenario)) errors.push("incorrect health status");
         if (layout.users !== users || layout.routes !== routes) errors.push("fixture counts differ");
+        if (layout.rows !== Math.min(users, 20)) errors.push("incorrect first page of users");
         if (users && scenario !== "stale" && !layout.painted) errors.push("empty traffic graph");
         if (layout.overflows.length) errors.push("overflow: " + layout.overflows.join(", "));
+        stage = "capture screenshot";
         const data = await page.screenshot({ fullPage: true, animations: "disabled", path: path.join(out, file) });
         if (values.baseline) {
+            stage = "compare baseline";
             const diff = await compare(file, data, out, values.baseline);
             if (diff) errors.push(diff);
         }
 
         // Evaluate the local test library in the inspector, without changing CSP.
+        stage = "accessibility";
         await page.evaluate(require("axe-core").source);
         const accessibility = await page.evaluate(async () => {
             const tags = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
@@ -179,11 +192,13 @@ async function capture(page, errors, fixture, scenario, theme, width, out) {
         });
         for (const rule of accessibility.violations) errors.push("axe: " + rule.id);
         if (scenario === "normal") {
-            try { await checkRanges(page); } catch (e) { errors.push(e.message); }
+            stage = "chart ranges";
+            await checkRanges(page, errors);
         }
         return { file, errors, ...layout, ...accessibility };
     } catch (e) {
-        return { file, errors: [...errors, e.message] };
+        // A Playwright error can include the page URL or DOM values.
+        return { file, errors: [...errors, stage + (e.name === "TimeoutError" ? " timed out" : " failed")] };
     }
 }
 
@@ -192,14 +207,28 @@ async function withFixture(scenario, test) {
         "-B", path.join(__dirname, "panel_browser_server.py"), scenario
     ], { stdio: ["pipe", "pipe", "inherit"] });
     await once(child, "spawn");
-    const lines = createInterface({ input: child.stdout });
+    const deadline = AbortSignal.timeout(10000);
+    const lines = createInterface({ input: child.stdout, signal: deadline });
     try {
         const { value, done } = await lines[Symbol.asyncIterator]().next();
-        if (done) throw new Error("Fixture server failed to start");
-        return await test(JSON.parse(value));
+        if (deadline.aborted) throw new Error("Fixture startup timed out for " + scenario);
+        if (done) throw new Error("Fixture server failed to start for " + scenario);
+        let fixture;
+        try {
+            fixture = JSON.parse(value);
+            if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(fixture.origin)) throw new Error();
+        } catch {
+            // JSON parser diagnostics may include the private session details.
+            throw new Error("Invalid fixture startup data for " + scenario);
+        }
+        return await test(fixture);
     } finally {
         lines.close();
         child.stdin.end();
+        // A stuck fixture must not hold Node open after a failed check.
+        const stop = setTimeout(() => child.kill("SIGKILL"), 2000);
+        stop.unref();
+        child.once("close", () => clearTimeout(stop));
     }
 }
 
@@ -233,7 +262,10 @@ async function main() {
     if (values.baseline && fs.realpathSync(out) === fs.realpathSync(values.baseline)) {
         throw new Error("Keep the reference screenshots separate from the output");
     }
-    const browser = await require("playwright").chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+    const browser = await require("playwright").chromium.launch({
+        executablePath: process.env.CHROMIUM_PATH,
+        args: ["--disable-background-networking", "--host-resolver-rules=EXCLUDE 127.0.0.1, MAP * ~NOTFOUND"]
+    });
     try {
         if (values.actions) {
             const actions = require("./panel_browser_actions.cjs");

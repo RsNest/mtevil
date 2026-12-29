@@ -93,7 +93,7 @@ class FakeInstallation:
 
     def __init__(self):
         self.state = fixture("normal")
-        self.state["public_check"] = {"status": "ok", "checked_unix_ms": int(datetime.now().timestamp() * 1000)}
+        self.state["public_check"] = {"status": "ok", "checked_unix_ms": NOW}
         self.state["users"][0]["name"] = "default"
         self.lock = threading.Lock()
         self.changes = 0

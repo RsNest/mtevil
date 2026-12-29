@@ -11,6 +11,7 @@ const axe = require("axe-core");
 const assets = path.resolve(__dirname, "../deploy/panel_assets");
 const types = { html: "text/html", css: "text/css", js: "text/javascript", woff2: "font/woff2" };
 const origin = "https://panel.example.org:8443";
+const local = "http://127.0.0.1:8787";
 const output = process.argv[2];
 const credentials = { login: "operator", password: "example-".repeat(4), code: "012345" };
 const nextPassword = "another-fixture".repeat(2);
@@ -21,17 +22,17 @@ const state = {
     egress_nodes: [{ node: 1, name: "test-node", breaker: "closed", probe_result: "positive_ack", checked_unix_ms: 1000 }],
     users: [{ name: "test-user", active: 3, weight: 1 }], events: ["test-event"]
 };
-let stage;
+let stage = "browser startup";
 function check(name) { stage = name; }
 
 async function run(browser, width, theme) {
     check("setup");
     const page = await browser.newPage({ viewport: { width, height: width < 500 ? 780 : 900 },
         colorScheme: theme, locale: "ru-RU", reducedMotion: "reduce", serviceWorkers: "block" });
-    page.setDefaultTimeout(4500);
+    page.setDefaultTimeout(8000);
     const errors = [];
     let status = 200, role = "viewer", signedIn = false, logins = 0, polls = 0, actions = 0, enrolls = 0;
-    let mode = "password", rejectChange = false;
+    let mode = "password", rejectChange = false, expectedOrigin = origin;
     const changes = [];
     const owner = () => ({ id: 1, role, login: role === "admin" ? "marina" : "test-owner-" + "x".repeat(53),
         enabled: true, ready: true, version: 3 });
@@ -45,11 +46,11 @@ async function run(browser, width, theme) {
             if (location.protocol.startsWith("http")) localStorage.setItem("mtevil-theme", theme);
         }, theme);
         page.on("pageerror", () => errors.push("page"));
-        await page.route("**/*", async route => {
+        await page.context().route("**/*", async route => {
             const req = route.request(), url = new URL(req.url()), api = url.pathname;
             const respond = (json, status = 200) => route.fulfill({ json, status });
             try {
-                assert([origin, "http://127.0.0.1:8787"].includes(url.origin) && !url.search && !url.hash);
+                assert(url.origin === expectedOrigin && !url.search && !url.hash);
                 if (!api.startsWith("/api/")) {
                     const filename = api === "/" ? "index.html" : api.slice(1);
                     const ext = path.extname(filename).slice(1);
@@ -68,7 +69,8 @@ async function run(browser, width, theme) {
                     assert(headers.origin === url.origin && headers["content-type"] === "application/json");
                 }
                 if (api === "/api/session") {
-                    assert(mode === "link");
+                    assert(mode === "link" && !signedIn && req.method() === "POST");
+                    assert.deepEqual(req.postDataJSON(), { token: "fixture" });
                     signedIn = true;
                     return respond({ csrf: "fixture" });
                 }
@@ -87,6 +89,7 @@ async function run(browser, width, theme) {
                     return respond({ csrf: "fixture" });
                 }
                 if (api === "/api/state") {
+                    assert(req.method() === "GET");
                     polls++;
                     if (!signedIn) return respond({}, 401);
                     assert(headers["x-mtevil-csrf"] === "fixture");
@@ -332,16 +335,20 @@ async function run(browser, width, theme) {
         await confirm();
         await empty();
         assert(changes.join() === "self,create,edit,disable,enable,revoke,reset_2fa,delete,self");
-        check("HTTPS link");
         mode = "link";
-        await page.goto("about:blank");
-        await page.goto(origin + "/#fixture");
-        await shown("#dash");
-        await hidden("#account");
-        check("HTTP link");
-        await page.goto("http://127.0.0.1:8787/#fixture");
-        await shown("#dash");
-        await hidden("#login-form");
+        for (const address of [origin, local]) {
+            check(address === origin ? "HTTPS link" : "HTTP link");
+            await page.goto("about:blank");
+            expectedOrigin = address;
+            signedIn = false;
+            await page.goto(address + "/#fixture");
+            await shown("#dash");
+            // The dashboard also renders on failed polls. Require actual data.
+            await at("#users .row").filter({ hasText: "test-user" }).waitFor();
+            assert(signedIn && page.url() === address + "/");
+            await hidden("#account");
+            await hidden("#login-form");
+        }
         await page.evaluate(() => document.querySelector("#login-form").requestSubmit());
         check("expected login and enrollment counts");
         assert(logins === 7 && enrolls === 1);
