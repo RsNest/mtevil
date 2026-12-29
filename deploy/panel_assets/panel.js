@@ -13,6 +13,8 @@
     return node;
   };
   const shapes = {
+    grid:"M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+    gear:"M4 5h16v14H4zM8 9l3 3-3 3m6 0h3",
     links:"M16 20v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2M13 7a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0M17 4q6 3 0 6M18 14q4 1 4 6",
     gauge:"M3 19a10 10 0 1 1 18 0ZM12 14l5-6M11 14a1 1 0 1 0 2 0 1 1 0 1 0-2 0",
     server:"M3 4h18v6H3zM3 14h18v6H3zM6 7h1m-1 10h1",
@@ -188,11 +190,17 @@
       const editable=edge&&can(n.paused?"resume":"pause");
       const row=editable?button("",()=>nodeMenu(n,role),"node"):el("div","node");
       const mark=el("span","symbol "+(ok?"good":n.paused?"":"warn"));
+      const live=ok && edge && !partial && (s.strategy!=="ordered" || i===preferred);
+      if(live) mark.classList.add("selected-route");
       mark.append(icon("server"));
+      const track=el("span","track");
+      track.append(mark);
       const label=el("span","truncate",title);
       label.title=title;
-      label.append(el("span","secondary",role+(n.checked_unix_ms?" · "+clock(n.checked_unix_ms):"")));
-      row.append(mark,label,el("span","tail",ms==null?"—":num(ms)+" мс"));
+      label.append(el("span",live?"secondary selected-route":"secondary",role+(n.checked_unix_ms?" · "+clock(n.checked_unix_ms):"")));
+      const latency=el("span","tail",ms==null?"—":num(ms));
+      if(ms!=null) latency.append(el("span","unit"," мс"));
+      row.append(track,label,latency);
       if(editable){row.disabled=stale||!s.revision;row.append(icon("right"));row.dataset.node=n.node;}
       nodes.append(row);
     }
@@ -306,8 +314,25 @@
       ctx.textAlign=i===0?"left":i===count-1?"right":"center";
       ctx.fillText(label(t),x(t),h-6);
     }
+    // Paint each contiguous interval separately. Missing samples must stay
+    // blank even when the interval is shorter than one pixel.
+    const fill=ctx.createLinearGradient(0,top,0,y(0));
+    fill.addColorStop(0,color("accent")+"52");
+    fill.addColorStop(1,color("accent")+"04");
+    ctx.fillStyle=fill;
+    let left=0;
+    for(const [i,p] of points.entries()){
+      const px=x(p.time);
+      if(!i || points[i-1].time+step!==p.time){
+        ctx.beginPath(); left=px; ctx.moveTo(left,y(0));
+      }
+      ctx.lineTo(px,y(p.down));
+      if(points[i+1]?.time!==p.time+step){
+        ctx.lineTo(px,y(0)); ctx.closePath(); ctx.fill();
+      }
+    }
     for(const key of ["up","down"]){
-      ctx.strokeStyle=color(key==="down"?"green":"line");
+      ctx.strokeStyle=color(key==="down"?"accent":"line");
       ctx.lineWidth=key==="down"?2:1.75;
       ctx.lineJoin="round";ctx.lineCap="round";
       ctx.setLineDash(key==="down"?[]:[6,5]);
@@ -325,10 +350,12 @@
     if(focusPoint!=null){
       ctx.setLineDash([]);ctx.lineWidth=1;ctx.beginPath();
       ctx.moveTo(x(current.time),top);ctx.lineTo(x(current.time),height+top);ctx.stroke();
-      for(const key of ["up","down"]){
-        ctx.fillStyle=color(key==="down"?"green":"line");
-        ctx.beginPath();ctx.arc(x(current.time),y(current[key]),4,0,Math.PI*2);ctx.fill();
-      }
+    }
+    ctx.setLineDash([]);ctx.lineWidth=2;ctx.strokeStyle=color("panel");
+    for(const key of ["up","down"]){
+      ctx.fillStyle=color(key==="down"?"accent":"line");
+      ctx.beginPath();ctx.arc(x(current.time),y(current[key]),4,0,Math.PI*2);
+      ctx.fill();ctx.stroke();
     }
     $("reading").textContent=label(current.time)+(daily?" UTC":"")+" · К клиентам "+speed(current.down)+" · От клиентов "+speed(current.up);
   }

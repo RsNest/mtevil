@@ -103,6 +103,45 @@ async function checkRanges(page, errors) {
     if (starts.size !== 3) errors.push("Repeated chart range");
 }
 
+// Product target for phone controls, separate from axe's WCAG checks. Measure
+// after the screenshot because the sort buttons can be below the fold.
+async function checkMobileTargets(page, errors, users) {
+    const failures = await page.evaluate(hasUsers => {
+        const issues = [];
+        for (const selector of ["html", "#ranges", "#labels"]) {
+            const group = document.querySelector(selector);
+            if (group.scrollWidth > group.clientWidth) issues.push("horizontal scroll " + selector);
+        }
+        const selectors = [".edit", ...[60, 1440, 30].map(n => '#ranges [data-range="' + n + '"]')];
+        if (hasUsers) selectors.push(...["rate", "day", "month"].map(key => '#labels [data-sort="' + key + '"]'));
+        for (const selector of selectors) {
+            const button = document.querySelector(selector);
+            if (!button?.getClientRects().length) {
+                issues.push("missing mobile target " + selector);
+                continue;
+            }
+            button.scrollIntoView({ block: "center", behavior: "instant" });
+            const box = button.getBoundingClientRect();
+            if (box.width < 44 || box.height < 44) {
+                issues.push("small target " + selector + " " + box.width + "x" + box.height);
+            }
+            const overlap = Array.from(button.parentElement.querySelectorAll("button")).some(other => {
+                const r = other.getBoundingClientRect();
+                return other !== button && r.left < box.right && r.right > box.left &&
+                    r.y < box.bottom && r.bottom > box.y;
+            });
+            const x = box.left + box.width / 2, y = box.y + box.height / 2;
+            const points = [[x, y], [box.left + 1, y], [box.right - 1, y],
+                [x, box.y + 1], [x, box.bottom - 1]];
+            if (overlap || points.some(([px, py]) => !button.contains(document.elementFromPoint(px, py)))) {
+                issues.push("obstructed target " + selector);
+            }
+        }
+        return issues;
+    }, users > 0);
+    errors.push(...failures);
+}
+
 async function withPage(browser, fixture, theme, width, test) {
     const ctx = await browser.newContext({
         viewport: { width, height: 900 }, locale: "ru-RU", timezoneId: "UTC", colorScheme: theme,
@@ -194,6 +233,10 @@ async function capture(page, errors, fixture, scenario, theme, width, out) {
         });
         Object.assign(result, accessibility);
         for (const rule of accessibility.violations) errors.push("axe: " + rule.id);
+        if (width === 360) {
+            stage = "mobile targets";
+            await checkMobileTargets(page, errors, users);
+        }
         if (scenario === "normal") {
             stage = "chart ranges";
             await checkRanges(page, errors);
