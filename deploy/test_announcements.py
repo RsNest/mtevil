@@ -8,6 +8,50 @@ spec.loader.exec_module(bot)
 
 
 class AnnouncementTests(unittest.TestCase):
+    def test_empty_announcement_never_sets_a_marker_or_contacts_telegram(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+        env = dict(TELEGRAM_BOT_TOKEN="fixture", TELEGRAM_CHAT_ID="@mtevil_chat",
+                   TELEGRAM_MESSAGE_THREAD_ID="22", GITHUB_REPOSITORY="RsNest/mtevil")
+        for body in ("", "# Пустой релиз\n<!-- internal -->",
+                     "## Проверка\n- Шаг 1\n## Откат\nСтарая версия",
+                     "## New Contributors\n- @someone made their first contribution",
+                     "![Обложка](https://example.org/cover.jpg)",
+                     "## Коротко\n- **Full Changelog**: https://example.org",
+                     "## Коротко\n- ---\n- ###", "## Как проверить\n- Попробуйте",
+                     "## Изменения\n- ... Пункт.", "- `mtevilctl update`",
+                     "- https://example.org", "- [ ](https://example.org)"):
+            release = {"id": 99, "draft": False, "body": body, "html_url": "https://example.org"}
+            with self.subTest(body=body), patch.dict(bot.os.environ, env), \
+                    patch.object(bot, "github_api", return_value=release) as api, \
+                    patch.object(bot, "send_payload", return_value=("unknown", "mock")) as post, \
+                    patch.object(bot, "send_telegram", return_value=("unknown", "mock")) as send, \
+                    patch.object(bot, "pin_telegram_message") as pin:
+                with redirect_stdout(StringIO()) as output:
+                    self.assertEqual(bot.announce_all("v99.9.9"), 1)
+                self.assertIn("Коротко", output.getvalue())
+                self.assertEqual(api.call_count, 2)
+                for call in api.call_args_list:
+                    self.assertEqual(call.args, ("repos/RsNest/mtevil/releases/tags/v99.9.9",))
+                post.assert_not_called()
+                send.assert_not_called()
+                pin.assert_not_called()
+
+    def test_release_needs_at_least_one_visible_change(self):
+        with self.assertRaises(ValueError):
+            bot.build_message("v99.9.9", {"body": "# Пустой релиз"})
+        with self.assertRaises(ValueError):
+            bot.build_message("v99.9.9", {"body": "## Коротко\n- A" + "&" * 399 + "\n- B" + "&" * 399})
+        for item in ("**HTTPS для панели** теперь работает на IP.", "HTTP/2 теперь работает."):
+            self.assertIn("HTTP", bot.build_message("v99.9.9", {"body": "- " + item}))
+        notes = "## Изменения\nИсправили загрузку. Технические подробности.\n\n## Проверка\nНе публиковать"
+        message = bot.build_message("v99.9.9-rc.1", {"body": notes})
+        self.assertIn("• Исправили загрузку.", message)
+        self.assertNotIn("подробности", message)
+        self.assertNotIn("Не публиковать", message)
+        self.assertIn("update --prerelease", message)
+
     def test_telegram_credit(self):
         text = bot.build_message("v0.5.2", {})
         self.assertEqual(text.count("@konstpic"), 1)

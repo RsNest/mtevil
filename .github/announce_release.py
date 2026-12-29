@@ -50,6 +50,10 @@ def md_inline_to_html(text):
     return escaped
 
 
+class EmptyAnnouncement(ValueError):
+    """No user-visible change would appear in the Telegram message."""
+
+
 def build_message(tag, release):
     notes_file = NOTES_DIR / f"{tag}.md"
     notes = notes_file.read_text(encoding="utf-8") if notes_file.is_file() else (release.get("body") or "")
@@ -60,6 +64,7 @@ def build_message(tag, release):
 
     # Prefer a short, hand-written summary. Older notes use prose or lists.
     notes = re.sub(r"<!--.*?-->", "", notes, flags=re.S)
+    notes = re.sub(r"!\[[^\]\n]*\]\([^)\n]+\)", "", notes)
     notes = re.sub(r"(?ms)^\s*(```|~~~).*?^\s*\1[^\n]*", "", notes)
     sections = re.split(r"(?m)^#{2,3}[ \t]+(.+)$", notes)
     pairs = [("", sections[0]), *zip(sections[1::2], sections[2::2])]
@@ -67,7 +72,9 @@ def build_message(tag, release):
     blocks = []
     for title, body in summary or pairs:
         title = title.strip()
-        if re.match(r"^(обновление|как обновиться|как проверить|установка|установка и обновление|upgrade|installation)$", title, re.I):
+        if re.match(r"^(обновление|как обновиться|как проверить|установка|установка и обновление|"
+                    r"проверка|проверки|откат|известные ограничения|новые участники|"
+                    r"new contributors|upgrade|installation)[: ]*$", title, re.I):
             continue
         lines = []
         for paragraph in re.split(r"\n\s*\n|\n(?=\s*[-*+]\s)", body.strip()):
@@ -75,18 +82,20 @@ def build_message(tag, release):
                    if not line.lstrip().startswith(("#", "|", "Full Changelog", "**Full Changelog"))]
             text = re.sub(r"^(?:[-*+>]\s+|\d+\.\s+)", "", " ".join(raw).strip())
             text = re.split(r"\s+by @\S+\s+in https?://", text, maxsplit=1)[0].strip()
-            if not text or text.startswith(("@", "http", "mtevilctl update")):
-                continue
-            if len(text) > 400:
+            if not summary or len(text) > 400:
                 text = re.split(r"(?<=[.!?])\s+", text, maxsplit=1)[0]
             if len(text) > 400:
                 text = text[:395].rsplit(" ", 1)[0] + "…"
+            visible = re.sub(r"\[([^\]]*)\]\(https?://[^)]+\)", r"\1", text)
+            visible = visible.strip(" *`_").casefold()
+            if (not any(char.isalnum() for char in visible)
+                    or visible.startswith(("@", "http://", "https://", "full changelog"))
+                    or visible in {"mtevilctl update", "mtevilctl update --prerelease"}):
+                continue
             lines.append("• " + md_inline_to_html(text))
         if lines:
             heading = f"<b>{html.escape(title)}</b>\n" if title and not summary else ""
             blocks.append(heading + "\n".join(lines[:4 if summary else 2]))
-    if not blocks:
-        blocks.append("Описание изменений пока отсутствует. Перед обновлением проверьте страницу версии на GitHub.")
 
     update_cmd = "mtevilctl update --prerelease" if preview else "mtevilctl update"
     footer = (
@@ -100,9 +109,12 @@ def build_message(tag, release):
         intro = html.escape(intro_file.read_text(encoding="utf-8").strip())
         if intro and len("\n\n".join([header, intro, footer])) <= TELEGRAM_MAX_LEN:
             parts.append(intro)
+    before_changes = len(parts)
     for block in blocks:
         if len("\n\n".join([*parts, block, footer])) <= TELEGRAM_MAX_LEN:
             parts.append(block)
+    if len(parts) == before_changes:
+        raise EmptyAnnouncement("Нет изменений для анонса. Добавьте короткий пункт в раздел «Коротко».")
     return "\n\n".join([*parts, footer])
 
 
@@ -250,7 +262,11 @@ def main(tag, *, general=False):
         print(f"Skipping {tag}: announcement already attempted in Telegram topic {destination}.")
         return 0
 
-    text = build_message(tag, release)
+    try:
+        text = build_message(tag, release)
+    except EmptyAnnouncement as exc:
+        print(f"::error::{exc}")
+        return 1
     cover = NOTES_DIR / f"{tag}.jpg"
     photo = cover.read_bytes() if cover.is_file() else None
     if photo is not None and (not photo.startswith(b"\xff\xd8") or len(photo) > 10_000_000

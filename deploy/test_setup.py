@@ -3436,7 +3436,7 @@ class SetupValidationTests(unittest.TestCase):
                 mod,
                 "github_api",
                 side_effect=[
-                    {"id": 99, "draft": False, "body": "", "html_url": f"https://github.com/RsNest/mtevil/releases/tag/{tag}"},
+                    {"id": 99, "draft": False, "body": "- Исправили загрузку", "html_url": f"https://github.com/RsNest/mtevil/releases/tag/{tag}"},
                     {},
                 ],
             ), mock.patch.object(
@@ -3467,7 +3467,7 @@ class SetupValidationTests(unittest.TestCase):
             mod,
             "github_api",
             side_effect=[
-                {"id": 99, "draft": False, "body": "", "html_url": "https://github.com/RsNest/mtevil/releases/tag/v0.3.4"},
+                {"id": 99, "draft": False, "body": "- Исправили загрузку", "html_url": "https://github.com/RsNest/mtevil/releases/tag/v0.3.4"},
                 {},
             ],
         ), mock.patch.object(
