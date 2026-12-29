@@ -3655,11 +3655,12 @@ def save_rollback_snapshot(
     return rollback_tag
 
 
-def run_telegram_probe(base: list[str], svc: str, dc: int, timeout_s: int) -> subprocess.CompletedProcess[str]:
+def run_telegram_probe(base: list[str], svc: str, dc: int, timeout_s: int, *,
+                       compose_timeout_s: float | None = None) -> subprocess.CompletedProcess[str]:
     return run(base + [
         "exec", "-T", svc, "mtevil", "probe-telegram", "--config", "/etc/mtevil/config.json",
         "--dc", str(dc), "--timeout-secs", str(timeout_s),
-    ], check=False)
+    ], check=False, timeout=compose_timeout_s)
 
 
 def verify_telegram_e2e(
@@ -4509,6 +4510,9 @@ def get_available_rollback_version(deploy_dir: Path, project: str) -> str:
 
 
 RUNTIME_STATS_STALE_AFTER_MS = 5000
+# The inner probe deadline starts only after Docker has launched the binary.
+DOCTOR_COMPOSE_TIMEOUT_S = 4
+DOCTOR_DC_TIMEOUT_S = 8
 
 DOCTOR_COUNTERS = {
     "active_sessions": "Сейчас подключено сессий",
@@ -4563,6 +4567,7 @@ COMPARE_LIMITATIONS = {
     "zero_media_traffic": "в одном из замеров нет передачи медиа",
     "zero_traffic": "в одном из замеров нет трафика",
     "quiet_tail": "один из замеров закончился без передачи медиа",
+    "stats_timeout": "не удалось проверить передачу в конце интервала",
     "me_media_unavailable": "включён Middle Proxy без детальных счётчиков медиа",
     "completed_fields_missing": "в одном из отчётов нет полей завершённых кадров (старый JSON)",
 }
@@ -4596,13 +4601,24 @@ def _me_summary(role: str, cfg: dict, stats: dict) -> dict:
 
 def recommendations(report: dict) -> list[str]:
     advice = []
+    timed_out = [f"DC {dc}" for dc, result in report.get("dcs", {}).items()
+                 if result.get("error") == "compose_timeout"]
+    if report.get("stats_error") == "compose_timeout":
+        timed_out.append("статистика")
+    if timed_out:
+        advice.append(_advice(
+            "Docker Compose не завершил проверку вовремя.",
+            f"превышено время ожидания команды ({', '.join(timed_out)})",
+            "проверьте доступ к Docker командой docker info и повторите проверку",
+        ))
     if report.get("stats_stale_ms") is not None:
         advice.append(_advice(
             "Файл статистики процесса устарел — показанные счётчики не являются текущими.",
             f"ts_unix_ms старше {report['stats_stale_ms']} мс (порог {RUNTIME_STATS_STALE_AFTER_MS} мс); запись runtime-stats.json могла остановиться",
             "проверьте диск, права на каталог статистики и журнал процесса, затем повторите doctor",
         ))
-    failed = [dc for dc, result in report.get("dcs", {}).items() if not result["ok"]]
+    failed = [dc for dc, result in report.get("dcs", {}).items()
+              if not result["ok"] and result.get("error") != "compose_timeout"]
     if failed:
         advice.append(_advice(
             f"Нет ответа от DC {', '.join(failed)}. Проверьте их адреса и повторите mtevilctl doctor --all-dcs с выходного узла.",
@@ -4629,7 +4645,7 @@ def recommendations(report: dict) -> list[str]:
             "повторите подключение с Wi-Fi и мобильной сети и сравните счётчики",
         ))
     media = report.get("media")
-    if not media:
+    if not media or media.get("error") == "compose_timeout":
         return advice
     if "error" in media:
         return advice + [_advice(
@@ -4802,6 +4818,8 @@ def load_measurement(path: Path) -> dict:
         if rtt is not None and not valid_count(rtt):
             raise ValueError
         dcs[key] = {"ok": item["ok"], "rtt_ms": rtt if item["ok"] else None}
+        if not item["ok"] and item.get("error") == "compose_timeout":
+            dcs[key]["error"] = "compose_timeout"
     window = {"elapsed_ms": elapsed, "delta": clean}
     if "quiet_tail_ms" in media:
         tail = media["quiet_tail_ms"]
@@ -4811,6 +4829,8 @@ def load_measurement(path: Path) -> dict:
     if type(media.get("aggregate")) is bool:
         window["aggregate"] = media["aggregate"]
     report = {"role": data["role"], "media": window, "dcs": dcs}
+    if data.get("stats_error") == "compose_timeout":
+        report["stats_error"] = "compose_timeout"
     me = data.get("me")
     if isinstance(me, dict) and type(me.get("enabled")) is bool:
         mode = me.get("mode")
@@ -4875,6 +4895,8 @@ def _comparison_limitations(first: dict, second: dict) -> tuple[list[str], list[
             blocking.append("zero_traffic")
         if item["media"].get("quiet_tail_ms"):
             blocking.append("quiet_tail")
+        if item.get("stats_error") == "compose_timeout":
+            blocking.append("stats_timeout")
         me = item.get("me") if isinstance(item.get("me"), dict) else {}
         if me.get("enabled"):
             blocking.append("me_media_unavailable")
@@ -4944,17 +4966,24 @@ def compare_measurements(first: dict, second: dict) -> dict:
                 f"скорости рассчитаны за фактическое время: {first_speed} Б/с за {elapsed[0]} мс → {second_speed} Б/с за {elapsed[1]} мс",
                 "повторите серию с файлами близкого размера при одинаковой нагрузке и той же сети",
             ))
+    for item, order in ((first, "первом"), (second, "втором")):
+        if item.get("stats_error") == "compose_timeout":
+            advice.append(_advice(
+                f"В {order} замере Docker Compose не вернул промежуточную статистику вовремя.",
+                "по начальным и конечным счётчикам можно вычислить среднюю скорость, но нельзя определить, шла ли передача в последние секунды",
+                "проверьте доступ к Docker командой docker info и повторите замер",
+            ))
     first_tail, second_tail = first["media"].get("quiet_tail_ms"), second["media"].get("quiet_tail_ms")
     if first_tail and not second_tail:
         advice.append(_advice(
             "Первый замер закончился без передачи медиа. Выберите файл, который будет скачиваться весь интервал.",
-            f"quiet_tail_ms первого замера={first_tail}, второго=0; длительности {elapsed[0]} → {elapsed[1]} мс",
+            f"quiet_tail_ms первого замера={first_tail} при длительности {elapsed[0]} мс",
             "повторите оба замера с файлом, который скачивается весь интервал",
         ))
     elif second_tail and not first_tail:
         advice.append(_advice(
             "Второй замер закончился без передачи медиа. Выберите файл, который будет скачиваться весь интервал.",
-            f"quiet_tail_ms второго замера={second_tail}, первого=0; длительности {elapsed[0]} → {elapsed[1]} мс",
+            f"quiet_tail_ms второго замера={second_tail} при длительности {elapsed[1]} мс",
             "повторите оба замера с файлом, который скачивается весь интервал",
         ))
     if "completed_fields_missing" in info:
@@ -4977,7 +5006,8 @@ def compare_measurements(first: dict, second: dict) -> dict:
             f"me первого замера: mode={first_me.get('mode', 'unknown')}; доступны только общие показатели",
             "сравните общие downstream_tx_bytes/upstream_rx_bytes и повторите замер на прямом маршруте или другом узле",
         ))
-    advice.extend(recommendations(second))
+    # Statistics timeouts were already attributed to their respective files.
+    advice.extend(recommendations({k: v for k, v in second.items() if k != "stats_error"}))
     return {"role": first["role"], "elapsed_ms": elapsed, "comparable": comparable,
             "limitations": limitations, "metrics": pairs, "dcs": common,
             "recommendations": advice}
@@ -5008,6 +5038,8 @@ def run_comparison(paths: list[Path], as_json: bool) -> int:
                 note = f" ({100 * pair['change'] / pair['before']:+.1f}%)"
             print(f"  {QUALITY_LABELS[key]} — {fmt(pair['before'])} → {fmt(pair['after'])}{note}")
         def describe(item):
+            if item.get("error") == "compose_timeout":
+                return "истекло время ожидания Docker Compose"
             if not item["ok"]:
                 return "ошибка"
             return "OK" if item["rtt_ms"] is None else f"{item['rtt_ms']} мс"
@@ -5079,6 +5111,7 @@ def media_lines(role: str, interval: dict) -> list[str]:
             "process_restarted": "процесс перезапустился",
             "counter_reset": "счётчики сбросились",
             "stale_stats": "статистика не обновилась",
+            "compose_timeout": "истекло время ожидания Docker Compose",
         }.get(interval["error"], "не хватает данных")
         return [f"  Замер недоступен ({reason}). Повторите проверку."]
     delta = interval["delta"]
@@ -5107,13 +5140,16 @@ def media_lines(role: str, interval: dict) -> list[str]:
 
 
 def probe_dc(base: list[str], svc: str, dc: int) -> dict:
-    # Only export the duration. Raw probe output also contains a target address.
+    # Never export raw command output or exceptions. These include addresses and paths.
     failure = {"ok": False, "rtt_ms": None}
     try:
-        proc = run_telegram_probe(base, svc, dc, 8)
+        proc = run_telegram_probe(base, svc, dc, DOCTOR_DC_TIMEOUT_S,
+                                  compose_timeout_s=DOCTOR_DC_TIMEOUT_S + DOCTOR_COMPOSE_TIMEOUT_S)
         if proc.returncode:
             return failure
         data = json.loads(proc.stdout)
+    except subprocess.TimeoutExpired:
+        return {**failure, "error": "compose_timeout"}
     except (OSError, ValueError):
         return failure
     if not isinstance(data, dict) or data.get("status") != "ok" or data.get("dc") != dc:
@@ -5134,15 +5170,28 @@ def doctor_report(deploy_dir: Path, *, all_dcs: bool = False, media: int | None 
         role = "edge"
     base = compose_cmd(deploy_dir, str(saved.get("MTEVIL_PROJECT") or f"mtevil-{role}"))
     svc = compose_service(base)
-    ps = run(base + ["ps", "-q", svc], check=False)
+    try:
+        ps = run(base + ["ps", "-q", svc], check=False, timeout=DOCTOR_COMPOSE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return {"error": "compose_timeout"}
+    except OSError:
+        return {"error": "compose_unavailable"}
     if ps.returncode:
         return {"error": "compose_unavailable"}
     if not ps.stdout.strip():
         return {"error": "container_stopped"}
 
     # Allowlist numbers only. Probe errors and raw container output can contain private details.
-    stats = read_container_runtime_stats(base, svc) or {}
     report = {"role": role, "https": None, "certificate_days": None}
+
+    def snapshot() -> dict | None:
+        try:
+            return read_container_runtime_stats(base, svc, compose_timeout_s=DOCTOR_COMPOSE_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            report["stats_error"] = "compose_timeout"
+            return None
+
+    stats = snapshot() or {}
     stats_age_ms = runtime_stats_age_ms(stats)
     stats_stale = stats_age_ms is not None and stats_age_ms > RUNTIME_STATS_STALE_AFTER_MS
     if stats_stale:
@@ -5158,20 +5207,22 @@ def doctor_report(deploy_dir: Path, *, all_dcs: bool = False, media: int | None 
             if media >= 6:
                 deadline = time.monotonic() + media
                 time.sleep(media - 3)
-                checkpoint = read_container_runtime_stats(base, svc)
+                checkpoint = snapshot()
                 time.sleep(max(0, deadline - time.monotonic()))
             else:
                 time.sleep(media)
-            after = read_container_runtime_stats(base, svc)
+            after = snapshot()
             age = runtime_stats_age_ms(after)
-            if age is not None and age > RUNTIME_STATS_STALE_AFTER_MS:
+            if not after and "stats_error" in report:
+                report["media"] = {"error": report["stats_error"]}
+            elif age is not None and age > RUNTIME_STATS_STALE_AFTER_MS:
                 report["stats_stale_ms"] = age
                 report["media"] = {"error": "stale_stats"}
             else:
                 report["media"] = observed_window(stats, checkpoint, after)
             stats = {} if report["media"].get("error") == "stale_stats" else (after or {})
         else:
-            report["media"] = {"error": "missing_stats"}
+            report["media"] = {"error": report.get("stats_error", "missing_stats")}
     report["me"] = _me_summary(role, cfg, stats)
     report["counters"] = {k: stats[k] for k in DOCTOR_COUNTERS if type(stats.get(k)) is int}
     bind = str(saved.get("MTEVIL_BIND") or "")
@@ -5201,7 +5252,14 @@ def run_doctor_command(deploy_dir: Path, as_json: bool, *, all_dcs: bool = False
     if as_json:
         print(json.dumps(report, ensure_ascii=False, sort_keys=True))
     elif "error" in report:
-        print(err_text(f"Диагностика недоступна ({report['error']}). Проверьте каталог установки и Docker Compose."))
+        message = {
+            "installation_missing": "Установка не найдена. Проверьте путь в MTEVIL_DIR, файлы config.json и compose.yaml.",
+            "invalid_role": "Неизвестная роль прокси. Проверьте поле role в config.json (direct, edge или egress).",
+            "container_stopped": "Контейнер прокси остановлен. Проверьте mtevilctl status и запустите контейнер.",
+            "compose_unavailable": "Docker Compose недоступен. Проверьте docker info и docker compose version.",
+            "compose_timeout": "Docker Compose не ответил вовремя. Проверьте docker info и повторите проверку.",
+        }.get(report["error"], "Диагностика недоступна. Проверьте каталог установки и Docker Compose.")
+        print(err_text(message))
     else:
         print(heading(f"Диагностика mtevil ({report['role']})"))
         if "media" in report:
@@ -5214,6 +5272,8 @@ def run_doctor_command(deploy_dir: Path, as_json: bool, *, all_dcs: bool = False
         print("  Локальный HTTPS — " + {True: "OK", False: "ошибка", None: "не проверено"}[report["https"]])
         for dc, result in report["dcs"].items():
             status = "OK" if result["ok"] else "ошибка"
+            if result.get("error") == "compose_timeout":
+                status = "истекло время ожидания Docker Compose"
             if result["rtt_ms"] is not None:
                 status += f", {result['rtt_ms']} мс"
             print(f"  Telegram DC {dc} через прокси — {status}")
@@ -5231,7 +5291,7 @@ def run_doctor_command(deploy_dir: Path, as_json: bool, *, all_dcs: bool = False
             print(heading("Что проверить"))
             for tip in report["recommendations"]:
                 print(f"  • {tip}")
-    return int("error" in report or report.get("https") is False
+    return int("error" in report or "stats_error" in report or report.get("https") is False
                or report.get("stats_stale_ms") is not None
                or "error" in report.get("media", {})
                or any(not item["ok"] for item in report.get("dcs", {}).values()))
@@ -5394,11 +5454,12 @@ def run_status_command(deploy_dir: Path) -> int:
     return 0
 
 
-def read_container_runtime_stats(base: list[str], svc: str) -> dict[str, object] | None:
+def read_container_runtime_stats(base: list[str], svc: str, *,
+                                 compose_timeout_s: float | None = None) -> dict[str, object] | None:
     for path in ("/var/lib/mtevil-replay/runtime-stats.json", "/var/lib/mtevil/runtime-stats.json"):
         proc = run(
             base + ["exec", "-T", svc, "/bin/cat", path],
-            check=False,
+            check=False, timeout=compose_timeout_s,
         )
         if proc.returncode == 0 and proc.stdout.strip():
             try:

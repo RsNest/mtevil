@@ -30,6 +30,7 @@ RELEASES = "https://api.github.com/repos/RsNest/mtevil/releases?per_page=30"
 STATS = ("/var/lib/mtevil-replay/runtime-stats.json", "/var/lib/mtevil/runtime-stats.json")
 EVENTS = {
     "startup": "Прокси запущен",
+    "metrics_listener_stopped": "Сервер метрик остановлен из-за ошибки приёма соединений",
     "users_reloaded": "Список пользователей обновлён",
     "users_reload_failed": "Не удалось применить настройки доступа или трафика",
     "allowed_sni_reloaded": "Список доменов SNI обновлён",
@@ -410,14 +411,23 @@ def _doctor(report):
     def add(label, ok, detail):
         checks.append({"label": label, "ok": ok, "detail": detail})
 
+    def timeout(label):
+        # Compose returned no measurement. This is not a failed connection.
+        checks.append({"label": label, "ok": False, "skipped": True,
+                       "detail": "Docker Compose не ответил вовремя. Повторите проверку."})
+
     if "error" in report:
         error = report["error"]
-        if error == "container_stopped":
+        if error == "compose_timeout":
+            timeout("Контейнер")
+        elif error == "container_stopped":
             add("Контейнер", False, "Прокси остановлен. Запустите контейнер и повторите проверку.")
         else:
             add("Диагностика", False, "Проверьте установку и доступ к Docker Compose.")
         return checks
-    if setup.valid_count(report.get("stats_stale_ms")):
+    if report.get("stats_error") == "compose_timeout":
+        timeout("Статистика")
+    elif setup.valid_count(report.get("stats_stale_ms")):
         add("Статистика", False, "Данные устарели. Проверьте запись статистики.")
     https = _bool(report.get("https"))
     if https is not None:
@@ -425,12 +435,15 @@ def _doctor(report):
     days = report.get("certificate_days")
     if type(days) is int and -100000 <= days <= 100000:
         add("Сертификат HTTPS", days >= 14, f"Осталось дней — {days}. Обновите сертификат." if days < 14
-            else f"Дней до истечения срока — {days}")
+            else f"Ещё {days} дн.")
     dcs = report.get("dcs")
     if isinstance(dcs, dict):
         for dc in ("1", "2", "3", "4", "5"):
             item = dcs.get(dc)
             if not isinstance(item, dict) or type(item.get("ok")) is not bool:
+                continue
+            if not item["ok"] and item.get("error") == "compose_timeout":
+                timeout(f"Telegram DC {dc}")
                 continue
             rtt = item.get("rtt_ms")
             detail = f"Ответ за {rtt} мс" if setup.valid_count(rtt) else "Получен ответ"
@@ -542,7 +555,8 @@ class Installation:
                          *_arguments(data, role, cfg)], timeout=45)
             report = _object(proc.stdout)
             checks = _doctor(report)
-            if "error" not in report:
+            # Keep partial diagnostics within the HTTPS gateway deadline.
+            if "error" not in report and not any(check.get("skipped") for check in checks):
                 self._lookup_version()
             return {"checks": checks, "available_version": self._version}
         try:

@@ -280,6 +280,52 @@ class PanelDataTests(unittest.TestCase):
             self.assertTrue(any("15" in row["detail"] for row in answer["checks"]))
         self.fetch.assert_called_once()
 
+    def test_doctor_compose_timeout_does_not_imply_stopped_container(self):
+        self.run.return_value = output(json.dumps({"error": "compose_timeout", "stderr": "private"}), 1)
+        answer = self.install.perform({"action": "doctor"})
+        self.fetch.assert_not_called()
+        (check,) = answer["checks"]
+        self.assertIs(check["ok"], False)
+        self.assertIs(check.get("skipped"), True)
+        self.assertIn("Docker Compose", check["detail"])
+        self.assertNotIn("private", json.dumps(answer))
+        (stopped,) = panel._doctor({"error": "container_stopped"})
+        self.assertNotIn("skipped", stopped)
+        self.assertIs(stopped["ok"], False)
+
+    def test_doctor_partial_timeouts_preserve_measured_results(self):
+        report = {
+            "stats_error": "compose_timeout", "https": True, "certificate_days": 60,
+            "dcs": {
+                "1": {"ok": False, "rtt_ms": None, "error": "compose_timeout", "stdout": "private"},
+                "2": {"ok": False, "rtt_ms": None},
+                "3": {"ok": True, "rtt_ms": 32},
+                "4": {"ok": "private", "error": "compose_timeout"},
+                "5": {"ok": False, "error": "private", "skipped": True},
+                "6": {"ok": False, "error": "compose_timeout"},
+            },
+        }
+        self.run.return_value = output(json.dumps(report), 1)
+        checks = self.install.perform({"action": "doctor"})["checks"]
+        self.fetch.assert_not_called()
+        self.assertNotIn("private", json.dumps(checks))
+        rows = {item["label"]: item for item in checks}
+        self.assertEqual(list(rows), ["Статистика", "Локальный HTTPS", "Сертификат HTTPS",
+                                      "Telegram DC 1", "Telegram DC 2", "Telegram DC 3", "Telegram DC 5"])
+        for label in ("Статистика", "Telegram DC 1"):
+            self.assertIs(rows[label]["ok"], False)
+            self.assertIs(rows[label].get("skipped"), True)
+            self.assertIn("Docker Compose", rows[label]["detail"])
+        for label in ("Telegram DC 2", "Telegram DC 5"):
+            self.assertIs(rows[label]["ok"], False)
+            self.assertNotIn("skipped", rows[label])
+            self.assertNotEqual(rows[label]["detail"], rows["Telegram DC 1"]["detail"])
+        for label in ("Локальный HTTPS", "Сертификат HTTPS", "Telegram DC 3"):
+            self.assertIs(rows[label]["ok"], True)
+            self.assertNotIn("skipped", rows[label])
+        self.assertIn("60", rows["Сертификат HTTPS"]["detail"])
+        self.assertIn("32 мс", rows["Telegram DC 3"]["detail"])
+
     def test_failure_messages_never_contain_process_output(self):
         revision = self.dialog()
         captured = io.StringIO()

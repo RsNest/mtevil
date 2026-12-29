@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -42,6 +43,106 @@ class DoctorTests(unittest.TestCase):
             self.assertIn(label, setup.render_traffic_snapshot("direct", stats, None))
 
 
+class DoctorTimeoutTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        (root / "compose.yaml").touch()
+        (root / "config.json").write_text('{"role":"egress"}')
+        self.cmd = ["doctor", "--dir", str(root)]
+
+    def run_check(self, docker, *args):
+        with patch.object(subprocess, "run", side_effect=docker), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(setup.main([*self.cmd, *args]), 1)
+        self.assertNotIn("private", out.getvalue() + err.getvalue())
+        return out.getvalue()
+
+    @staticmethod
+    def timeout(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output=b"private", stderr=b"private")
+
+    def test_compose_ps_timeout_has_machine_code_and_recovery_step(self):
+        def docker(argv, **kwargs):
+            self.assertIn("ps", argv)
+            self.assertTrue(0 < kwargs["timeout"] <= 10)
+            self.timeout(argv, **kwargs)
+
+        self.assertEqual(json.loads(self.run_check(docker, "--json")), {"error": "compose_timeout"})
+        self.assertIn("docker info", self.run_check(docker))
+
+    def test_stopped_container_is_distinct_from_unavailable_compose(self):
+        stopped = Mock(return_value=subprocess.CompletedProcess([], 0, ""))
+        self.assertIn("mtevilctl status", self.run_check(stopped))
+        self.assertIn("docker compose version", self.run_check(FileNotFoundError("private")))
+
+    def test_dc_compose_timeout_preserves_other_results_and_offline_diagnosis(self):
+        def docker(argv, **kwargs):
+            if "ps" in argv:
+                return subprocess.CompletedProcess(argv, 0, "private")
+            if "/bin/cat" in argv:
+                return subprocess.CompletedProcess(argv, 0, '{"failed_sessions":2}')
+            dc = int(argv[argv.index("--dc") + 1])
+            self.assertTrue(int(argv[-1]) < kwargs["timeout"] <= 15)
+            if dc == 2:
+                self.timeout(argv, **kwargs)
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"status": "ok", "dc": dc, "rtt_ms": dc}))
+
+        report = json.loads(self.run_check(docker, "--all-dcs", "--json"))
+        self.assertFalse(report["telegram_dc2"])
+        self.assertEqual(report["counters"], {"failed_sessions": 2})
+        self.assertEqual(report["dcs"]["2"], {"ok": False, "rtt_ms": None, "error": "compose_timeout"})
+        self.assertEqual([dc for dc, item in report["dcs"].items() if item["ok"]], ["1", "3", "4", "5"])
+        self.assertNotIn("Нет ответа от DC 2", " ".join(report["recommendations"]))
+        self.assertIn("docker info", self.run_check(docker))
+        report["media"] = {"elapsed_ms": 3000, "delta": {"upstream_rx_bytes": 1, "downstream_tx_bytes": 1}}
+        report["dcs"]["3"]["error"] = "private"
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "measurement.json"
+            path.write_text(json.dumps(report))
+            loaded = setup.load_measurement(path)
+        self.assertEqual(loaded["dcs"]["2"], report["dcs"]["2"])
+        self.assertNotIn("private", json.dumps(loaded))
+
+    def test_stats_timeout_keeps_dc_and_never_uses_initial_sample_as_current(self):
+        def docker(argv, **kwargs):
+            nonlocal reads
+            if "ps" in argv:
+                return subprocess.CompletedProcess(argv, 0, "private")
+            if "/bin/cat" in argv:
+                self.assertTrue(0 < kwargs["timeout"] <= 10)
+                reads += 1
+                if reads == fail_at:
+                    self.timeout(argv, **kwargs)
+                return subprocess.CompletedProcess(argv, 0, '{"failed_sessions":3}')
+            return subprocess.CompletedProcess(argv, 0, '{"status":"ok","dc":2}')
+
+        for args, fail_at in [((), 1), (("--media", "3"), 1), (("--media", "3"), 2)]:
+            with self.subTest(args=args, fail_at=fail_at), patch.object(setup.time, "sleep") as sleep:
+                reads = 0
+                report = json.loads(self.run_check(docker, *args, "--json"))
+                self.assertEqual(sleep.call_count, fail_at - 1)
+                self.assertEqual(report["stats_error"], "compose_timeout")
+                self.assertEqual(report["counters"], {})
+                self.assertTrue(report["telegram_dc2"])
+                if args:
+                    self.assertEqual(report["media"], {"error": "compose_timeout"})
+
+    def test_midpoint_timeout_keeps_measured_delta_and_omits_quiet_tail(self):
+        now = int(setup.time.time() * 1000)
+        sample = dict(started_unix_ms=now - 1000, ts_unix_ms=now, upstream_rx_bytes=1, downstream_tx_bytes=1)
+        samples = [sample, subprocess.TimeoutExpired(["private"], 4),
+                   dict(sample, ts_unix_ms=now + 6000, downstream_tx_bytes=2001)]
+        with patch.object(setup, "read_container_runtime_stats", side_effect=samples), \
+                patch.object(setup.time, "sleep"):
+            result = subprocess.CompletedProcess([], 0, '{"status":"ok","dc":2}')
+            report = json.loads(self.run_check(Mock(return_value=result), "--media", "6", "--json"))
+        self.assertEqual(report["stats_error"], "compose_timeout")
+        self.assertEqual(report["media"]["delta"]["downstream_tx_bytes"], 2000)
+        self.assertNotIn("quiet_tail_ms", report["media"])
+
+
 class MediaDoctorTests(unittest.TestCase):
     def setUp(self):
         now_ms = int(setup.time.time() * 1000)
@@ -79,11 +180,11 @@ class MediaDoctorTests(unittest.TestCase):
         events = []
         snapshots = iter([self.first, self.last])
 
-        def sample(*_):
+        def sample(*_, **kwargs):
             events.append("sample")
             return next(snapshots)
 
-        def probe(base, svc, dc, timeout):
+        def probe(base, svc, dc, timeout, **kwargs):
             events.append(dc)
             data = dict(dc=dc, status="ok", rtt_ms=dc * 10, address="private")
             return Mock(returncode=int(dc == 4), stdout=json.dumps(data))
@@ -312,6 +413,32 @@ class ProgressDiagnosticsTests(unittest.TestCase):
         self.assertIn("не определяется", joined)
         self.assertNotIn("Скорость медиа снизилась", joined)
         self.assertNotIn("Скорость медиа выросла", joined)
+
+    def test_compare_keeps_unmeasured_tail_unknown_in_either_order(self):
+        incomplete = dict(self.report(), stats_error="compose_timeout")
+        with tempfile.TemporaryDirectory() as d:
+            missing, complete = Path(d) / "missing.json", Path(d) / "complete.json"
+            missing.write_text(json.dumps(incomplete))
+            for tail in (None, 3000):
+                other = self.report(seconds=45)
+                if tail:
+                    other["media"]["quiet_tail_ms"] = tail
+                complete.write_text(json.dumps(other))
+                for a, b, label in ((missing, complete, "первом"), (complete, missing, "втором")):
+                    with self.subTest(tail=tail, missing=label), contextlib.redirect_stdout(io.StringIO()) as out:
+                        self.assertEqual(setup.main(["doctor", "--compare", str(a), str(b), "--json"]), 0)
+                        result = json.loads(out.getvalue())
+                        self.assertFalse(result["comparable"])
+                        self.assertIn("stats_timeout", result["limitations"])
+                        self.assertIn("media_bytes_per_sec", result["metrics"])
+                        advice = " ".join(result["recommendations"])
+                        self.assertIn("Docker Compose", advice)
+                        self.assertIn(f"в {label} замере", advice.lower())
+                        self.assertNotIn("первого=0", advice)
+                        self.assertNotIn("второго=0", advice)
+                        if tail:
+                            self.assertIn("quiet_tail", result["limitations"])
+                            self.assertIn("замера=3000 ", advice)
 
     def test_compare_me_mode_and_old_json_limitations(self):
         me_a = self.report(media_delivered_bytes=0, media_completed_bytes=0,
