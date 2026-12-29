@@ -202,6 +202,30 @@ class _MockTelegramDcServer:
         self._thread.join(timeout=2.0)
 
 
+def _installer_env(root: Path, port: int) -> dict[str, str]:
+    """Keep the real install.sh away from both user and system CLI links."""
+    home = root / "home"
+    home.mkdir()
+    fake_bin = root / "bin"
+    fake_bin.mkdir()
+    fake_docker = fake_bin / "docker"
+    fake_docker.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = "pull" ]; then echo "${@: -1}" > "$0.pulled"; fi\n',
+        encoding="utf-8", newline="\n",
+    )
+    fake_docker.chmod(0o755)
+    # install.sh can also write /usr/local/bin on a privileged CI runner.
+    fake_link = fake_bin / "ln"
+    fake_link.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> "$0.calls"\n', encoding="utf-8", newline="\n")
+    fake_link.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("MTEVIL_", "MTVEIL_"))}
+    env.update(HOME=str(home), PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+               MTEVIL_RELEASES_API_URL=f"http://127.0.0.1:{port}/releases",
+               MTEVIL_RELEASE_BASE_URL=f"http://127.0.0.1:{port}/download")
+    return env
+
+
 class SetupValidationTests(unittest.TestCase):
     def test_ipv4_and_ipv6_literals(self) -> None:
         self.assertEqual(setup.validate_host("192.0.2.10"), "192.0.2.10")
@@ -940,28 +964,11 @@ class SetupValidationTests(unittest.TestCase):
                 d = Path(td)
                 pinned_path = d / "install.alpha6.sh"
                 pinned_path.write_text(pinned_alpha6, encoding="utf-8", newline="\n")
-                fake_bin = d / "bin"
-                fake_bin.mkdir()
-                pulled_file = d / "pulled.txt"
-                fake_docker = fake_bin / "docker"
-                fake_docker.write_text(
-                    "#!/usr/bin/env bash\n"
-                    'if [ "$1" = "pull" ]; then echo "${@: -1}" > "' + str(pulled_file).replace("\\", "/") + '"; exit 0; fi\n'
-                    "exit 0\n",
-                    encoding="utf-8",
-                    newline="\n",
-                )
-                try:
-                    setup.os.chmod(fake_docker, 0o755)
-                except OSError:
-                    pass
+                pulled_file = d / "bin" / "docker.pulled"
                 bash_bin = "/bin/bash" if Path("/bin/bash").is_file() else None
                 if bash_bin is not None:
-                    env = dict(setup.os.environ)
-                    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+                    env = _installer_env(d, port)
                     env["MTEVIL_DIR"] = str(d / "install_dir")
-                    env["MTEVIL_RELEASES_API_URL"] = f"http://127.0.0.1:{port}/releases"
-                    env["MTEVIL_RELEASE_BASE_URL"] = f"http://127.0.0.1:{port}/download"
                     proc = subprocess.run([bash_bin, str(pinned_path)], env=env, capture_output=True, text=True)
                     self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                     self.assertIn("/download/v0.1.0-alpha.6/setup.py", requested_paths)
@@ -1439,25 +1446,8 @@ class SetupValidationTests(unittest.TestCase):
                 d = Path(td)
                 inst = d / "install.sh"
                 inst.write_text(install_text, encoding="utf-8", newline="\n")
-                fake_bin = d / "bin"
-                fake_bin.mkdir()
-                pulled_file = d / "pulled.txt"
-                fake_docker = fake_bin / "docker"
-                fake_docker.write_text(
-                    "#!/usr/bin/env bash\n"
-                    'if [ "$1" = "pull" ]; then echo "${@: -1}" > "' + str(pulled_file).replace("\\", "/") + '"; exit 0; fi\n'
-                    "exit 0\n",
-                    encoding="utf-8",
-                    newline="\n",
-                )
-                setup.os.chmod(fake_docker, 0o755)
-
-                base_env = dict(setup.os.environ)
-                base_env["PATH"] = f"{fake_bin}:{base_env.get('PATH', '')}"
-                base_env["MTEVIL_RELEASES_API_URL"] = f"http://127.0.0.1:{port}/releases"
-                base_env["MTEVIL_RELEASE_BASE_URL"] = f"http://127.0.0.1:{port}/download"
-                for k in ("MTEVIL_VERSION", "MTVEIL_VERSION", "MTEVIL_CHANNEL", "MTVEIL_CHANNEL"):
-                    base_env.pop(k, None)
+                pulled_file = d / "bin" / "docker.pulled"
+                base_env = _installer_env(d, port)
 
                 # Case 1: Newer prerelease alongside older stable -> default picks stable, channel=prerelease picks RC.
                 state["releases"] = [make_rel("v0.1.0"), make_rel("v0.2.0-rc.1")]
@@ -1465,6 +1455,10 @@ class SetupValidationTests(unittest.TestCase):
                 p1 = subprocess.run([bash_bin, str(inst)], env=env1, capture_output=True, text=True)
                 self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
                 self.assertIn("SELECTED_TAG=v0.1.0", p1.stdout)
+                attempted = (d / "bin" / "ln.calls").read_text(encoding="utf-8").splitlines()
+                target = d / "home" / ".local" / "bin" / "mtevilctl"
+                self.assertIn(str(target), attempted)
+                self.assertFalse(target.is_symlink())
                 self.assertEqual(pulled_file.read_text(encoding="utf-8").strip(), "ghcr.io/rsnest/mtevil:v0.1.0")
 
                 env1b = dict(base_env, MTEVIL_DIR=str(d / "case1b"), MTEVIL_CHANNEL="prerelease")
@@ -1870,19 +1864,9 @@ class SetupValidationTests(unittest.TestCase):
                 d = Path(td)
                 inst = d / "install.sh"
                 inst.write_text(install_text, encoding="utf-8", newline="\n")
-                fake_bin = d / "bin"
-                fake_bin.mkdir()
-                fake_docker = fake_bin / "docker"
-                fake_docker.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8", newline="\n")
-                setup.os.chmod(fake_docker, 0o755)
-
-                base_env = dict(setup.os.environ)
-                base_env["PATH"] = f"{fake_bin}:{base_env.get('PATH', '')}"
+                base_env = _installer_env(d, port)
                 base_env["MTEVIL_DIR"] = str(d / "inst_dir")
-                base_env["MTEVIL_RELEASES_API_URL"] = f"http://127.0.0.1:{port}/releases"
-                base_env["MTEVIL_RELEASE_BASE_URL"] = f"http://127.0.0.1:{port}/download"
-                for k in ("MTEVIL_VERSION", "MTVEIL_VERSION", "MTEVIL_CHANNEL", "MTVEIL_CHANNEL", "MTEVIL_BANNER_SHOWN", "NO_COLOR"):
-                    base_env.pop(k, None)
+                base_env.pop("NO_COLOR", None)
 
                 def run_in_pty(extra_env: dict[str, str], extra_args: list[str]) -> str:
                     master_fd, slave_fd = pty.openpty()
