@@ -279,4 +279,10 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID || '@mtevil_chat' }}
           TELEGRAM_MESSAGE_THREAD_ID: ${{ vars.TELEGRAM_MESSAGE_THREAD_ID }}
           RELEASE_TAG: ${{ inputs.announce_tag || needs.release.outputs.tag }}
-        run: python3 .github/announce_release.py "$RELEASE_TAG"
+        run: |
+          test "$RELEASE_TAG" = v0.9.0
+          test "$TELEGRAM_CHAT_ID" = @mtevil_chat
+          test "$TELEGRAM_MESSAGE_THREAD_ID" = 22
+          test -s "docs/releases/$RELEASE_TAG.jpg"
+          test -s "docs/releases/$RELEASE_TAG.telegram.md"
+          python3 .github/announce_release.py "$RELEASE_TAG" --topic-only

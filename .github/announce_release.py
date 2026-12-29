@@ -1,3 +1,4 @@
+import argparse
 import html
 import json
 import os
@@ -51,6 +52,9 @@ def md_inline_to_html(text):
 
 
 def build_message(tag, release):
+    caption = NOTES_DIR / f"{tag}.telegram.md"
+    if caption.is_file():
+        return md_inline_to_html(caption.read_text(encoding="utf-8").strip())
     notes_file = NOTES_DIR / f"{tag}.md"
     notes = notes_file.read_text(encoding="utf-8") if notes_file.is_file() else (release.get("body") or "")
     preview = "-" in tag
@@ -291,4 +295,8 @@ def main(tag, *, general=False):
 
 
 if __name__ == "__main__":
-    sys.exit(announce_all(sys.argv[1]))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("tag")
+    parser.add_argument("--topic-only", action="store_true", help="Skip the General mirror")
+    args = parser.parse_args()
+    sys.exit(main(args.tag) if args.topic_only else announce_all(args.tag))
