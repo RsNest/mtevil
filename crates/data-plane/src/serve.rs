@@ -13,7 +13,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::Semaphore,
     time::{timeout, Instant},
@@ -44,8 +44,30 @@ pub(crate) fn detect_fd_used() -> Option<usize> {
 
 pub(crate) const METRICS_MAX_INFLIGHT_HANDLERS: usize = 8;
 
+/// TCP can split the path or headers across reads. Limit the entire header
+/// block, including the request line, to 8 KiB under a single read deadline.
+pub(crate) async fn metrics_request(stream: impl AsyncRead + Unpin) -> std::io::Result<bool> {
+    let mut reader = BufReader::new(stream.take(8192));
+    let mut line = Vec::new();
+    reader.read_until(b'\n', &mut line).await?;
+    let mut parts = std::str::from_utf8(&line).unwrap_or("").split_whitespace();
+    let metrics = parts.next() == Some("GET")
+        && parts
+            .next()
+            .is_some_and(|path| path == "/metrics" || path.starts_with("/metrics?"));
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).await? == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        if matches!(line.as_slice(), b"\r\n" | b"\n") {
+            return Ok(metrics);
+        }
+    }
+}
+
 pub(crate) fn spawn_metrics_server(
-    listener: TcpListener,
+    mut listener: impl Acceptor + Send + 'static,
     counters: Arc<telemetry::Counters>,
     breaker_source: Option<Arc<State>>,
     fd_limit: Option<usize>,
@@ -54,14 +76,21 @@ pub(crate) fn spawn_metrics_server(
     tokio::spawn(async move {
         let permits = Arc::new(Semaphore::new(METRICS_MAX_INFLIGHT_HANDLERS));
         let mut handlers: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+        let mut accept_state = AcceptLoopState::default();
         loop {
             while handlers.try_join_next().is_some() {}
             tokio::select! {
                 biased;
                 _ = &mut stop_rx => break,
-                res = listener.accept() => {
-                    let Ok((mut stream, _)) = res else {
-                        continue;
+                res = listener.accept_conn() => {
+                    let mut stream = match accept_state.handle_result(res, &counters, &mut stop_rx).await {
+                        Ok(AcceptDecision::Accepted((stream, _))) => stream,
+                        Ok(AcceptDecision::Retry) => continue,
+                        Ok(AcceptDecision::Shutdown) => break,
+                        Err(_) => {
+                            telemetry::event("metrics_listener_stopped", 0, json!({"reason":"fatal_accept"}));
+                            break;
+                        }
                     };
                     let Ok(permit) = permits.clone().try_acquire_owned() else {
                         // Separate bounded handler pool: never consume worker session permits.
@@ -72,26 +101,12 @@ pub(crate) fn spawn_metrics_server(
                     let breaker_source = breaker_source.clone();
                     handlers.spawn(async move {
                         let _permit = permit;
-                        let mut req_buf = [0u8; 1024];
-                        let Ok(Ok(n)) =
-                            timeout(Duration::from_secs(2), stream.read(&mut req_buf)).await
+                        let Ok(Ok(metrics)) =
+                            timeout(Duration::from_secs(2), metrics_request(&mut stream)).await
                         else {
                             return;
                         };
-                        if n == 0 {
-                            return;
-                        }
-                        let first_line = std::str::from_utf8(&req_buf[..n])
-                            .unwrap_or("")
-                            .lines()
-                            .next()
-                            .unwrap_or("");
-                        let mut parts = first_line.split_whitespace();
-                        let method = parts.next().unwrap_or("");
-                        let path = parts.next().unwrap_or("");
-                        let resp = if method == "GET"
-                            && (path == "/metrics" || path.starts_with("/metrics?"))
-                        {
+                        let resp = if metrics {
                             let breaker_states = breaker_source
                                 .as_ref()
                                 .map(|st| {
@@ -190,7 +205,9 @@ pub(crate) fn compute_effective_max_connections(
 }
 
 pub(crate) trait Acceptor {
-    async fn accept_conn(&mut self) -> std::io::Result<(TcpStream, SocketAddr)>;
+    fn accept_conn(
+        &mut self,
+    ) -> impl std::future::Future<Output = std::io::Result<(TcpStream, SocketAddr)>> + Send;
 }
 
 impl Acceptor for TcpListener {
@@ -312,7 +329,7 @@ impl AcceptLoopState {
         }
     }
 
-    pub(crate) async fn handle_result<F: std::future::Future<Output = ()> + Unpin>(
+    pub(crate) async fn handle_result<F: std::future::Future + Unpin>(
         &mut self,
         accepted: std::io::Result<(TcpStream, SocketAddr)>,
         counters: &telemetry::Counters,

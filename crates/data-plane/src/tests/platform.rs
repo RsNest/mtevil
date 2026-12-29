@@ -1,6 +1,70 @@
 use super::*;
 
 #[tokio::test]
+async fn metrics_waits_for_fragmented_requests_before_selecting_a_route() -> Result<()> {
+    for (path, expected) in [("/metrics?format=text", true), ("/metrics-other", false)] {
+        let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        for split in 1..request.len() {
+            // Chain forces a read boundary even when both slices are immediately ready.
+            let (prefix, rest) = request.as_bytes().split_at(split);
+            assert_eq!(
+                metrics_request(prefix.chain(rest)).await?,
+                expected,
+                "split at {split}"
+            );
+            assert!(
+                matches!(metrics_request(prefix).await, Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof),
+                "accepted a request truncated at {split}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn metrics_routes_query_and_longer_path_over_tcp() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let srv = spawn_metrics_server(listener, Arc::default(), None, None, stop_rx);
+    for (prefix, suffix, status) in [
+        ("GET /met", "rics?format=text", "200 OK"),
+        ("GET /metrics", "-other", "404 Not Found"),
+    ] {
+        let mut probe = TcpStream::connect(addr).await?;
+        probe.write_all(prefix.as_bytes()).await?;
+        let rest = format!("{suffix} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        probe.write_all(rest.as_bytes()).await?;
+        let mut response = String::new();
+        timeout(Duration::from_secs(2), probe.read_to_string(&mut response)).await??;
+        assert!(response.starts_with(&format!("HTTP/1.1 {status}\r\n")));
+    }
+    let _ = stop_tx.send(());
+    timeout(Duration::from_secs(1), srv).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn metrics_limits_all_headers_even_after_a_valid_request_line() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let srv = spawn_metrics_server(listener, Arc::default(), None, None, stop_rx);
+    let mut probe = TcpStream::connect(addr).await?;
+    let mut request = b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nX-Long: ".to_vec();
+    request.resize(8192, b'x');
+    probe.write_all(&request).await?;
+    // At the byte limit an unterminated header must release its handler
+    // before the two-second deadline, without sending any metric values.
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(1), probe.read_to_end(&mut response)).await??;
+    assert!(response.is_empty());
+    let _ = stop_tx.send(());
+    timeout(Duration::from_secs(1), srv).await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn metrics_handlers_are_bounded_and_reaped_without_session_permits() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;

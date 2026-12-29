@@ -208,6 +208,99 @@ impl Acceptor for FaultInjectingAcceptor {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn metrics_accept_backoff_is_interruptible_on_shutdown() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let acceptor = FaultInjectingAcceptor {
+        inner: TcpListener::bind("127.0.0.1:0").await?,
+        injected: [24, 24, 24].map(std::io::Error::from_raw_os_error).into(),
+    };
+    let counters = Arc::new(telemetry::Counters::default());
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let srv = spawn_metrics_server(acceptor, counters.clone(), None, None, stop_rx);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(counters.accept_errors.emfile.load(Relaxed), 1);
+    tokio::time::sleep(Duration::from_millis(18)).await;
+    assert_eq!(counters.accept_errors.emfile.load(Relaxed), 2);
+    let start = Instant::now();
+    let _ = stop_tx.send(());
+    timeout(Duration::from_millis(5), srv).await??;
+    assert_eq!(Instant::now(), start, "shutdown waited for backoff");
+    assert_eq!(counters.accept_errors.emfile.load(Relaxed), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn metrics_listener_stops_on_fatal_accept() -> Result<()> {
+    let acceptor = FaultInjectingAcceptor {
+        inner: TcpListener::bind("127.0.0.1:0").await?,
+        injected: [std::io::Error::from_raw_os_error(9)].into(), // EBADF
+    };
+    let counters = Arc::new(telemetry::Counters::default());
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let srv = spawn_metrics_server(acceptor, counters.clone(), None, None, stop_rx);
+    timeout(Duration::from_secs(1), srv).await??;
+    assert!(stop_tx.is_closed());
+    assert_eq!(
+        counters
+            .accept_errors
+            .fatal
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn metrics_fatal_event_identifies_the_listener_without_request_data() -> Result<()> {
+    // Capture the real structured stderr stream without redirecting concurrent tests.
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "tests::routing::metrics_listener_stops_on_fatal_accept",
+            "--nocapture",
+        ])
+        .output()?;
+    ensure!(output.status.success(), "fatal accept test failed");
+    let events: Vec<_> = String::from_utf8(output.stderr)?
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["event"] == "metrics_listener_stopped")
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["session_id"], 0);
+    assert_eq!(
+        events[0]["details"],
+        serde_json::json!({"reason":"fatal_accept"})
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn metrics_accept_recovers_after_resource_errors() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let acceptor = FaultInjectingAcceptor {
+        inner: listener,
+        injected: [24, 23].map(std::io::Error::from_raw_os_error).into(),
+    };
+    let counters = Arc::new(telemetry::Counters::default());
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let srv = spawn_metrics_server(acceptor, counters, None, None, stop_rx);
+    let mut probe = TcpStream::connect(addr).await?;
+    probe
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await?;
+    let mut response = String::new();
+    timeout(Duration::from_secs(2), probe.read_to_string(&mut response)).await??;
+    assert!(response.starts_with("HTTP/1.1 200 OK"));
+    assert!(response.contains("mtevil_accept_errors_total{kind=\"emfile\"} 1"));
+    assert!(response.contains("mtevil_accept_errors_total{kind=\"enfile\"} 1"));
+    let _ = stop_tx.send(());
+    timeout(Duration::from_secs(1), srv).await??;
+    Ok(())
+}
+
 #[tokio::test]
 async fn accept_loop_survives_emfile_and_econnaborted_bursts_and_shuts_down_cleanly() -> Result<()>
 {
