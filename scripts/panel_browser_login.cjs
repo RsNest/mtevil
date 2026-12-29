@@ -235,6 +235,7 @@ async function run(browser, width, theme) {
         assert(await page.evaluate(() => sessionStorage.length === 1 && sessionStorage.getItem("mtevil-csrf") === "fixture" && localStorage.length === 1));
         check("viewer");
         await layout();
+        await shown("#people-link");
         await shown("#account");
         for (const key of ["add","flow","strategy","doctor"]) await hidden('[data-action="' + key + '"]');
         assert(!await at("button.node").count());
@@ -275,6 +276,9 @@ async function run(browser, width, theme) {
         await hidden('[data-action="add"]');
         await shown('[data-action="flow"]');
         await shown("button.node");
+        await shown('[data-action="doctor"]');
+        await shown("#people-link");
+        await layout();
         await at("#users .row").click();
         await shown("#detail input[type=number]");
         assert(await at("#detail button").count() === 1);

@@ -17,12 +17,12 @@
 <div class="brand"><svg aria-hidden="true" width="31" height="27" viewBox="0 0 34 29" fill="none" stroke="currentColor" stroke-width="5.3" stroke-linecap="round"><path d="M3 25V10a7 7 0 0 1 14 0v15M17 10a7 7 0 0 1 14 0v6M31 25v.2"/></svg>mtevil</div>
 <nav aria-label="Панель">
 <a href="#main" aria-current="page">Обзор сети</a>
-<a href="#people">Пользователи</a>
+<a id="people-link" href="#people">Пользователи</a>
 <button data-action="system" id="system">Система</button>
+<button class="bordered" data-action="doctor" title="Проверить работу прокси"><span data-icon="pulse"></span>Проверить</button>
 </nav>
 <div class="tools">
 <button id="account" hidden aria-haspopup="dialog"><span><span id="account-login"></span><span id="account-role"></span></span><span data-icon="down"></span></button>
-<button class="bordered" data-action="doctor" title="Проверить работу прокси"><span data-icon="pulse"></span>Проверить</button>
 <button class="icon" data-action="theme" id="theme" aria-label="Светлая тема"></button>
 <button class="icon" data-action="logout" title="Выйти" aria-label="Выйти"><span data-icon="exit"></span></button>
 </div>
@@ -79,7 +79,7 @@
 <div id="nodes" role="region" aria-label="Результаты проверки серверов"></div>
 </section>
 </div>
-<section class="box" id="people" aria-labelledby="people-title">
+<section class="box" id="people" tabindex="-1" aria-labelledby="people-title">
 <div class="line"><h2 id="people-title">Пользователи <span id="total"></span></h2>
 <div class="controls">
 <label class="search"><span data-icon="search"></span><input id="query" type="search" autocomplete="off" placeholder="Поиск по имени" aria-label="Поиск по имени"></label>
@@ -92,7 +92,7 @@
 </div>
 <footer><span id="version"></span><button data-action="system"><span data-icon="server"></span>Система и события</button></footer>
 </main>
-<dialog id="modal" aria-labelledby="title"><div class="line"><h2 id="title"></h2>
+<dialog id="modal" aria-labelledby="title"><div class="line"><h2 id="title" tabindex="-1"></h2>
 <button class="icon" data-action="close" aria-label="Закрыть"><span data-icon="x"></span></button></div>
 <div id="detail"></div><p id="error" role="alert"></p></dialog>
 <dialog id="accounts-modal" aria-labelledby="accounts-title">

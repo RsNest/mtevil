@@ -237,10 +237,13 @@ async function main() {
     try {
         if (values.actions) {
             const actions = require("./panel_browser_actions.cjs");
+            const connections = require("./panel_browser_connections.cjs");
             for (const width of [360, 1440]) {
                 await withFixture("actions", fixture => withPage(browser, fixture, "dark", width,
                     (page, errors) => actions(page, errors, fixture, width)));
-                console.log("Actions " + width + " OK");
+                await withFixture("actions", fixture => withPage(browser, fixture, "dark", width,
+                    (page, errors) => connections(page, errors, fixture, width)));
+                console.log("Actions and access " + width + " OK");
             }
             return;
         }

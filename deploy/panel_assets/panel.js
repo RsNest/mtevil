@@ -80,6 +80,7 @@
     document.querySelectorAll('[data-action="doctor"],[data-action="add"]').forEach(b=>b.hidden=!can(b.dataset.action));
   }
   const dialog=$("modal"), detail=$("detail");
+  let onSnapshot=null, opener=null;
   function theme(value) {
     document.documentElement.dataset.theme = value;
     $("theme").replaceChildren(icon(value==="dark"?"sun":"moon"));
@@ -90,16 +91,29 @@
     $("health").replaceChildren(icon(tone==="good"?"check":"alert",tone),title);
     $("advice").textContent=text;
   }
-  function status(s) {
+  function routeStatus(n,edge){
+    if(n.paused)return "paused";
+    if(n.stale || !n.checked_unix_ms)return "unknown";
+    if(!edge)return n.reachable===true?"good":n.reachable===false?"failed":"unknown";
+    if(n.breaker==="half_open")return "testing";
+    if(n.breaker==="open" || n.probe_result==="transport_failure")return "failed";
+    // A negative ACK confirms the node responded. Only its probed DC failed.
+    if(n.probe_result==="negative_ack")return "partial";
+    return n.breaker==="closed" && n.probe_result==="positive_ack"?"good":"unknown";
+  }
+  function status(s,routes) {
+    const diagnose=can("doctor")?"Нажмите «Проверить» для диагностики.":"Обратитесь к администратору.";
     if (s.unavailable) return health("Нет связи с сервером",https
       ? "Проверьте доступ панели к Docker. Повторим запрос автоматически."
       : "Проверьте туннель SSH и доступ к Docker. Повторим запрос автоматически.","bad");
-    if (s.running===false) return health("Прокси остановлен","Запустите контейнер на сервере и нажмите «Проверить».","bad");
+    if (s.running===false) return health("Прокси остановлен",can("doctor")?
+      "Запустите контейнер на сервере и нажмите «Проверить».":"Попросите администратора запустить контейнер на сервере.","bad");
     if (s.stale) return health("Данные устарели","Проверьте свободное место и журнал прокси. Последние данные сохранены на экране.");
-    const targets=(s.role==="edge"?s.egress_nodes:s.telegram_dc)||[];
-    const enabled=targets.filter(n=>!n.paused);
-    const failed=enabled.filter(n=>n.breaker==="open" || n.probe_result==="transport_failure" || n.reachable===false);
-    if (failed.length && failed.length===enabled.length) return health("Нет связи с Telegram","Проверьте доступность серверов и настройки маршрутов.","bad");
+    const enabled=routes.filter(r=>r!=="paused");
+    if(routes.length && !enabled.length)return health("Все выходы на паузе",
+      can("resume")?"Возобновите работу хотя бы одного выхода.":diagnose,"bad");
+    if(enabled.length && enabled.every(r=>r==="failed"))
+      return health(s.role==="edge"?"Выходы недоступны":"Нет связи с Telegram",diagnose,"bad");
     if (s.users_supported===false && s.role!=="egress")
       return health("Нужна новая версия прокси","Данные о пользователях недоступны. На сервере выполните mtevilctl update.");
     if (s.access_reload_failed || s.policy_reload_failed || s.policy_synced===false)
@@ -109,12 +123,12 @@
     if (s.disk_low) return health("Заканчивается место на диске","Освободите место на диске, где хранятся данные прокси.");
     if (s.certificate_unavailable) return health("Сертификат не проверен","Проверьте доступность сайта и срок действия сертификата HTTPS.");
     if (s.certificate_expiring) return health("Истекает сертификат HTTPS","До истечения меньше 14 дней. Проверьте автоматическое продление или обновите сертификат.");
-    const {me}=s; if (me?.degraded) return health("Проблема со связью Telegram","Откройте диагностику и проверьте промежуточный сервер.");
-    if (failed.length || enabled.some(n=>n.probe_result==="negative_ack"))
-      return health("Часть маршрутов недоступна","Проверьте соединение и выберите доступный маршрут.");
-    if (!enabled.length || enabled.some(n=>n.stale || !n.checked_unix_ms || n.breaker==="half_open"))
-      return health("Прокси запущен","Нет свежей проверки всех маршрутов. Нажмите «Проверить» для диагностики.");
-    health("Всё работает","","good");
+    const {me}=s;
+    if (me?.degraded) return health("Проблема со связью Telegram",diagnose);
+    if(enabled.some(r=>r==="failed" || r==="partial"))return health("Часть маршрутов недоступна",diagnose);
+    if(!enabled.length || enabled.some(r=>r!=="good"))
+      return health("Прокси запущен","Не все маршруты проверены. "+diagnose);
+    health(s.role==="edge"?"Выходы доступны":"Есть связь с Telegram","","good");
   }
   function measure(id, amount, unit) {
     $(id).replaceChildren(el("strong","",amount),el("span","",unit));
@@ -126,39 +140,45 @@
   }
   function render(s) {
     state=s;
-    status(s);
     const edge=s.role==="edge", stale=s.stale||s.unavailable||!s.running;
+    const rows=edge?s.egress_nodes||[]:s.telegram_dc||[];
+    const routes=rows.map(n=>routeStatus(n,edge));
+    status(s,routes);
     $("dash").hidden=false;
     $("mode").textContent=edge?"Через выходы":s.role==="direct"?"Прямое соединение":s.role==="egress"?"Сервер выхода":"";
-    $("fresh").textContent=s.ts_unix_ms?"Обновлено в "+clock(s.ts_unix_ms):"Нет замеров";
+    $("fresh").textContent=s.ts_unix_ms?(stale?"Замер в ":"Обновлено в ")+clock(s.ts_unix_ms):"Нет замеров";
     $("version").textContent="mtevil"+(s.version?" "+s.version:"");
     const active=stale?null:s.active_sessions;
     measure("active",num(active),active==null?"нет данных":active%10===1 && active%100!==11?"активное":"активных");
     measure("speed",speed(stale?null:s.to_clients_mbps),(s.flow_mbps>0?"из "+num(s.flow_mbps)+" ":"")+"Мбит/с");
-    const rows=edge?s.egress_nodes||[]:s.telegram_dc||[];
-    const good=rows.filter(n=>!n.paused && !n.stale && (edge?n.probe_result==="positive_ack"&&n.breaker==="closed":n.reachable));
+    const reachable=routes.filter(r=>r==="good" || r==="partial").length;
     $("scope").textContent=edge?"Выходы":"Центры Telegram";
-    const known=!stale && rows.some(n=>!n.stale&&n.checked_unix_ms);
-    measure("counts",known?good.length:"—",known?"из "+rows.length+" в работе":"нет замеров");
+    const known=!stale && (reachable>0 || routes.includes("failed"));
+    measure("counts",known?reachable:"—",known?"из "+rows.length+" на связи":"нет замеров");
     $("nodes-title").textContent=edge?"Выходы":"Доступность Telegram";
     $("strategy").hidden=!edge||!can("strategy");
     $("strategy").replaceChildren(short[s.strategy]||"Стратегия",icon("down"));
-    $("people").hidden=s.role==="egress";
+    $("people-link").hidden=$("people").hidden=s.role==="egress";
     for(const btn of document.querySelectorAll('[data-action="strategy"],[data-action="flow"],[data-action="add"]'))
-      btn.disabled=stale||s.revision===null;
+      btn.disabled=stale||!s.revision;
     $("query").disabled=stale && !(s.users||[]).length;
     document.querySelector('[data-action="flow"]').hidden=s.role==="egress"||!can("flow");
     const nodes=$("nodes"), previous=document.activeElement?.dataset.node;
-    const preferred=rows.find(n=>good.includes(n));
+    const preferred=routes.indexOf("good"), partial=routes.includes("partial");
     nodes.replaceChildren();
-    for (const n of rows) {
-      const current=!n.stale&&!stale;
+    for (const [i,n] of rows.entries()) {
       const title=edge?n.name:"Центр "+Math.abs(n.dc)+(n.dc<0?" · медиа":"");
-      const ok=current&&good.includes(n);
-      const role=n.paused?"Пауза":!current && n.checked_unix_ms?"Последний замер":!current||!n.checked_unix_ms?"Нет замера":
-        n.breaker==="half_open"?"Проверяем":!ok?"Нет связи":!edge?"Доступен":
-        s.strategy==="ordered"&&n!==preferred?"Резерв":"Активный";
-      const ms=current?(edge?n.ack_ms??n.probe_ms:n.rtt_ms):null;
+      const ok=!stale && routes[i]==="good";
+      let role;
+      if(n.paused)role="Пауза";
+      else if(stale || routes[i]==="unknown")role=(n.stale||stale)&&n.checked_unix_ms?"Последний замер":"Нет замера";
+      else if(routes[i]==="testing")role="Проверяем";
+      else if(routes[i]==="partial")role=n.probe_dc?
+        "Нет связи с DC "+Math.abs(n.probe_dc)+(n.probe_dc<0?" · медиа":""):"Сбой маршрута";
+      else if(!ok)role="Нет связи";
+      else if(!edge || partial)role="Доступен";
+      else role=s.strategy==="ordered"&&i!==preferred?"Резерв":"Активный";
+      const ms=ok?(edge?n.ack_ms??n.probe_ms:n.rtt_ms):null;
       const editable=edge&&can(n.paused?"resume":"pause");
       const row=editable?button("",()=>nodeMenu(n,role),"node"):el("div","node");
       const mark=el("span","symbol "+(ok?"good":n.paused?"":"warn"));
@@ -167,13 +187,14 @@
       label.title=title;
       label.append(el("span","secondary",role+(n.checked_unix_ms?" · "+clock(n.checked_unix_ms):"")));
       row.append(mark,label,el("span","tail",ms==null?"—":num(ms)+" мс"));
-      if(editable){row.disabled=stale||s.revision===null;row.append(icon("right"));row.dataset.node=n.node;}
+      if(editable){row.disabled=stale||!s.revision;row.append(icon("right"));row.dataset.node=n.node;}
       nodes.append(row);
     }
     if(!rows.length) nodes.append(el("p","empty",edge?"Выходы ещё не настроены.":"Ждём первую проверку Telegram."));
     nodes.tabIndex=nodes.scrollHeight>nodes.clientHeight?0:-1;
     if(previous) nodes.querySelector('[data-node="'+previous+'"]')?.focus({preventScroll:true});
     renderUsers(); plot();
+    if(dialog.open)onSnapshot?.();
   }
   function renderUsers() {
     const list=state.users||[], term=$("query").value.toLowerCase();
@@ -311,21 +332,33 @@
   new ResizeObserver(plot).observe($("plot"));
   document.fonts.ready.then(plot);
   function open(title,...body){
-    operation++;
-    if(!dialog.open)revision=state.revision;
+    clean();
+    if(!dialog.open){
+      revision=state.revision;
+      const {user,node}=document.activeElement?.dataset||{};
+      opener=user?'[data-user="'+CSS.escape(user)+'"]':node?'[data-node="'+CSS.escape(node)+'"]':null;
+    }
     $("title").textContent=title;
-    $("error").textContent="";
-    detail.replaceChildren(...body);
+    detail.append(...body);
+    dialog.scrollTop=0;
     if(!dialog.open)dialog.showModal();
-    const first=detail.querySelector("input:not([readonly]),select,button:not(.danger)");
+    const first=detail.querySelector(".checks")?$("title"):detail.querySelector("input:not([readonly]),select,button:not(.danger)");
     (first||dialog.querySelector("button")).focus();
   }
   function clean(){
-    operation++;
+    operation++;onSnapshot=null;
+    detail.querySelectorAll("input[readonly]").forEach(n=>{n.value="";});
     detail.querySelectorAll("canvas").forEach(n=>{n.width=0;});
     detail.replaceChildren(); $("error").textContent="";
   }
-  dialog.onclose=clean;
+  dialog.onclose=()=>{
+    if(dialog.open)return;
+    clean();
+    // Polling replaces the row the native dialog would have returned focus to.
+    if(!stopped && opener && document.activeElement===document.body)
+      (document.querySelector(opener)||$("people-link")).focus({preventScroll:true});
+    opener=null;
+  };
   function notice(text){
     $("notice").textContent=text;
     clearTimeout(toast);
@@ -441,17 +474,13 @@
     const controls=[...detail.querySelectorAll("input,select,button")].filter(n=>!n.disabled);
     controls.forEach(n=>n.disabled=true);
     try{
-      if(data.action!=="doctor" && (state.stale||state.unavailable||revision===null||revision!==state.revision))
+      if(data.action!=="doctor" && (state.stale||state.unavailable||!state.running||!revision||revision!==state.revision))
         throw Error("Список изменился. Закройте окно и повторите действие с актуальными данными.");
       const answer=await request("action",{...data,revision});
       if(stopped)return;
       if(data.action!=="link"){
         if(loading)await loading;
         await poll();
-        if(["rotate","add"].includes(data.action) && !state.revision && id===operation){
-          await new Promise(resolve=>setTimeout(resolve,5300));
-          await poll();
-        }
         if (id===operation)revision=state.revision;
         if(data.action!=="doctor")setTimeout(poll,5200);
       }
@@ -474,36 +503,128 @@
     const note=hint("До 32 латинских букв, цифр, дефисов и подчёркиваний. Первый знак не может быть дефисом."+
       (state.users?.some(u=>u.primary)?" Имя default занято основным ключом.":""));
     open("Добавить пользователя",form("Добавить пользователя",[field("Имя",n),note],
-      ()=>action({action:"add",name:n.value},"Пользователь добавлен",()=>open(n.value,
-        hint("Пользователь добавлен. Отправьте ему ссылку через личный чат."),
-        button("Получить ссылку и QR",()=>links({name:n.value,primary:false}),"primary")))));
+      ()=>changeAccess({name:n.value,primary:false},"add")));
+  }
+  function confirmed(u){
+    return can("link") && state.running && !state.stale && !state.unavailable && state.revision &&
+      !state.access_reload_failed && state.users?.some(row=>row.name===u.name && row.primary===u.primary);
+  }
+  function changeAccess(u,kind){
+    const before=revision, rotate=kind==="rotate";
+    action({action:kind,...u},null,()=>{
+      // A successful CLI write can precede the next runtime access snapshot.
+      // Poll only for confirmation. Never retry a write or fetch a key here.
+      const progress=hint("");
+      progress.role="status";
+      open(u.name,progress,button("Обновить статус",poll));
+      onSnapshot=()=>{
+        if(confirmed(u) && state.revision!==before){
+          revision=state.revision;
+          open(u.name,hint(rotate?"Прокси принял новый ключ. Старая ссылка больше не подходит для новых подключений.":
+            "Пользователь добавлен. Передайте ссылку только ему."),
+            button(rotate?"Получить новую ссылку":"Получить ссылку и QR",()=>links(u),"primary"));
+          watchAccess(u);
+          return;
+        }
+        if(state.running && !state.stale && !state.unavailable && state.revision && state.revision!==before){
+          open("Доступ изменился",hint("Пользователь не найден в новом списке. Проверьте имя и откройте нужного пользователя заново."),
+            button("К пользователям",()=>dialog.close(),"primary"));
+          return;
+        }
+        const message=state.access_reload_failed?"Прокси не применил изменения. Проверьте файл пользователей на сервере.":
+          state.unavailable||state.stale||!state.running?"Нет свежих данных. Проверим снова, когда связь восстановится.":
+          state.policy_reload_failed||state.policy_synced===false?"Проверьте настройки трафика. Прокси не подтвердил их применение.":
+          "Ждём подтверждения от прокси. Панель обновится автоматически.";
+        const text="Изменения записаны. "+message;
+        if(progress.textContent!==text)progress.textContent=text;
+      };
+      onSnapshot();
+    });
+  }
+  function watchAccess(u,privateData=false){
+    // Invalidate even a pending request. A later healthy snapshot must not
+    // restore a link or QR without another explicit click.
+    onSnapshot=()=>{
+      if(privateData && document.hidden){dialog.close();clean();return;}
+      if(confirmed(u) && state.revision===revision)return;
+      open("Ссылка скрыта",hint("Данные доступа изменились или устарели. Откройте пользователя заново, чтобы получить актуальную ссылку."),
+        button("К пользователям",()=>dialog.close(),"primary"));
+    };
+    onSnapshot();
   }
   function links(u){
+    if(pending)return;
+    const id=operation;
+    watchAccess(u,true);
+    if(id!==operation)return;
     action({action:"link",name:u.name,primary:u.primary},null,result=>{
       const list=result.links;
       const picker=select(Object.fromEntries(list.map((v,i)=>[i,v.label])),"0");
       const code=el("canvas","qr");
       code.setAttribute("role","img");code.setAttribute("aria-label","QR-код подключения");
-      const value=input("text");value.readOnly=true;value.ariaLabel="Персональная ссылка";
-      const copy=button("Скопировать ссылку",async()=>{
-        try{await navigator.clipboard.writeText(value.value);copy.textContent="Скопировано";}
-        catch{value.select();$("error").textContent="Выделили ссылку. Скопируйте её вручную.";}
+      const value=input("text");
+      value.readOnly=true;value.hidden=true;value.ariaLabel="Персональная ссылка";value.spellcheck=false;
+      const info=hint(""), feedback=el("p","copy-feedback");
+      feedback.role="status";
+      const reveal=button("",()=>{
+        value.hidden=!value.hidden;
+        setReveal();
+        if(!value.hidden)value.select();
+      },"icon bordered");
+      function setReveal(){
+        reveal.replaceChildren(icon(value.hidden?"eye":"conceal"));
+        reveal.ariaLabel=reveal.title=value.hidden?"Показать ссылку":"Скрыть ссылку";
+        reveal.setAttribute("aria-expanded",String(!value.hidden));
+      }
+      let choice=0;
+      const copy=button("",async()=>{
+        const attempt=++choice;
+        copy.replaceChildren(icon("copy"),"Скопировать ссылку");
+        copy.disabled=true;
+        feedback.textContent="";
+        try{
+          await navigator.clipboard.writeText(value.value);
+          if(attempt!==choice || !copy.isConnected)return;
+          copy.replaceChildren(icon("check"),"Скопировано");
+          feedback.textContent="Ссылка скопирована";
+          feedback.classList.add("sr-only");
+        }catch{
+          if(attempt!==choice || !copy.isConnected)return;
+          value.hidden=false;setReveal();value.select();
+          feedback.classList.remove("sr-only");
+          feedback.textContent="Скопируйте выделенную ссылку вручную.";
+        }finally{
+          if(attempt===choice)copy.disabled=false;
+        }
       },"primary");
       const choose=()=>{
-        value.value=list[picker.value].url;
-        copy.textContent="Скопировать ссылку";
-        code.hidden=false;
+        choice++;
+        const item=list[picker.value];
+        value.value=item.url;
+        value.hidden=true;setReveal();
+        copy.replaceChildren(icon("copy"),"Скопировать ссылку");
+        copy.disabled=false;
+        feedback.textContent="";
+        info.textContent=item.url.startsWith("tg://webproxy?") && list.some(l=>l.label==="FakeTLS")
+          ? "Если WEB не откроется в Telegram, выберите FakeTLS."
+          : "Откройте ссылку в Telegram и подтвердите подключение.";
+        code.width=0;code.hidden=false;
         $("error").textContent="";
         try{window.mtevilQR(code,value.value);}
         catch{code.hidden=true;$("error").textContent="Не удалось создать QR-код. Используйте ссылку.";}
       };
       picker.onchange=choose;
-      const web=list.some(item=>item.url.startsWith("tg://webproxy?"));
-      const fallback=list.some(item=>item.url.startsWith("https://t.me/proxy?"));
-      open("Ссылка · "+u.name,hint("Ссылка и QR-код дают доступ к прокси. Передавайте их только владельцу."),
-        ...(web?[hint("Сначала откройте WEB в актуальном Telegram."+(fallback?" Если подключиться не удалось, выберите FakeTLS.":""))]:[]),
-        ...(list.length>1?[field("Способ подключения",picker)]:[]),code,value,copy);
+      const sharing=el("div","sharing");
+      const tools=el("div","copy-tools");
+      tools.append(copy,reveal);
+      const note=el("p","private-note");
+      note.append(icon("lock"),"Ссылка и QR дают доступ к прокси. Передавайте их только владельцу.");
+      const scan=el("div","scan");
+      scan.append(el("span","","Или отсканируйте QR-код"),code);
+      sharing.append(...(list.length>1?[field("Способ подключения",picker)]:[]),info,tools,value,feedback,scan,note);
+      open("Доступ · "+u.name,sharing);
       choose();
+      watchAccess(u,true);
     });
   }
   function userMenu(u){
@@ -516,10 +637,10 @@
       const label=rotate?"Перевыпустить ключ":"Удалить пользователя";
       open(label+" · "+u.name,
         hint((rotate?"Старая ссылка перестанет принимать новые подключения. Выдайте пользователю новую ссылку.":"Ссылка перестанет принимать новые подключения. При повторном создании этого имени вес сохранится.")+" Текущие соединения завершатся обычным образом."),
-        stack(button("Отмена",()=>userMenu(u)),button(label,()=>action({...args,action:rotate?"rotate":"remove"},
-          rotate?"Новый ключ записан":"Удаление записано. Дождитесь применения.",rotate?()=>open(u.name,hint("Новый ключ записан. Дождитесь применения настроек. При ошибке перезагрузки старая ссылка может остаться действующей."),button("Получить новую ссылку",()=>links(u),"primary")):null),"danger")));
+        stack(button("Отмена",()=>userMenu(u)),button(label,()=>rotate?changeAccess(args,"rotate"):
+          action({...args,action:"remove"},"Удаление записано. Дождитесь применения."),"danger")));
     };
-    if(state.stale||state.unavailable||state.revision===null) return open(u.name,hint("Для изменения доступа дождитесь свежих данных."));
+    if(state.stale||state.unavailable||!state.running||!state.revision) return open(u.name,hint("Для изменения доступа дождитесь свежих данных."));
     open(u.name+(u.primary?" · основной ключ":""),
       ...(can("link")?[button("Ссылка и QR-код",()=>links(u),"primary")]:[]),
       spread("Соединения",state.stale?"—":num(u.active)),spread("Последняя активность",ago(u.last_seen_unix_ms)),
@@ -603,14 +724,22 @@
     if(!csrf || pending || !can("doctor"))return;
     open("Проверка прокси");
     action({action:"doctor"},null,result=>{
-      const output=[];
-      for(const check of result.checks){
-        output.push(spread(check.label,check.ok?"В норме":"Проверьте",check.ok?"good":"warn"));
-        if(!check.ok && check.detail)output.push(hint(check.detail));
+      const list=el("div","checks");
+      // Put actionable failures first without losing the successful timings.
+      const checks=result.checks;
+      for(const check of [...checks].sort((a,b)=>Number(a.ok)-Number(b.ok))){
+        const tone=check.ok?"good":check.skipped?"warn":"bad";
+        const text=check.ok?(check.detail||"В норме"):check.skipped?"Нет замера":"Ошибка";
+        const row=spread(check.label,text,tone);
+        row.firstChild.prepend(icon(check.ok?"check":"alert",tone));
+        if(!check.ok && check.detail)row.append(hint(check.detail));
+        list.append(row);
       }
-      open("Проверка прокси",...(output.length?output:[hint("Нет результатов. Проверьте контейнер на сервере.")]),
-        hint("Проверено со стороны сервера. Соединение с вашего устройства может отличаться."),
-        button("Система и события",system));
+      const passed=checks.filter(check=>check.ok).length;
+      const title=checks.length?"В норме "+passed+" из "+checks.length:"Проверка прокси";
+      open(title,hint("Проверка с сервера. На телефоне проверьте отправку сообщения в Telegram."),
+        checks.length?list:hint("Нет результатов. Проверьте контейнер на сервере."),
+        stack(button("Система и события",system),button("Повторить",doctor,"primary")));
     });
   }
   async function logout(){
@@ -627,6 +756,13 @@
       theme(next);localStorage.setItem("mtevil-theme",next);plot();
     }};
   document.querySelectorAll("[data-action]").forEach(b=>b.onclick=commands[b.dataset.action]);
+  function markSection(){
+    for(const a of document.querySelectorAll("nav a")){
+      if(a.hash===(location.hash==="#people"?"#people":"#main"))a.setAttribute("aria-current","location");
+      else a.removeAttribute("aria-current");
+    }
+  }
+  window.addEventListener("hashchange",markSection);
   $("query").oninput=()=>{page=0;renderUsers();};
   for (const b of document.querySelectorAll("[data-sort]"))b.onclick=()=>{
     asc=b.dataset.sort===sort?!asc:b.dataset.sort==="name";sort=b.dataset.sort;page=0;renderUsers();
@@ -766,7 +902,10 @@
       : "Проверьте туннель SSH и запустите mtevilctl panel заново.","bad");}
   }
   setInterval(()=>{if(!document.hidden)poll();},5000);
-  document.addEventListener("visibilitychange",()=>{if(!document.hidden)poll();});
+  document.addEventListener("visibilitychange",()=>{
+    if(!document.hidden)poll();
+    else if(dialog.open)onSnapshot?.();
+  });
   window.addEventListener("pagehide",()=>{
     if(passwordMode){
       document.body.classList.add("locked");

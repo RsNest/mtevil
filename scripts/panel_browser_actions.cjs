@@ -5,15 +5,18 @@ const assert = require("node:assert/strict");
 const { PNG } = require("pngjs");
 const jsQR = require("jsqr");
 
-async function readQR(dialog, web=false) {
+async function readQR(dialog, web="") {
     // Decode at the actual displayed size, not the larger canvas backing size.
     // The sample and its pixels stay in memory, even on assertion failures.
     const pixels = PNG.sync.read(await dialog.locator("canvas.qr").screenshot());
     const code = jsQR(new Uint8ClampedArray(pixels.data), pixels.width, pixels.height);
     const link = await dialog.locator("input[readonly]").inputValue();
-    assert(link.startsWith(web?"tg://webproxy?server=proxy.example&secret=":
+    assert(link.startsWith(web?web+"webproxy?server=proxy.example&secret=":
         "https://t.me/proxy?server=proxy.example&port=443&secret=ee"));
     assert(code?.data === link);
+    await dialog.getByRole("button", {name:"Скопировать ссылку",exact:true}).click();
+    await dialog.getByRole("button", {name:"Скопировано",exact:true}).waitFor();
+    assert(await dialog.evaluate(node => window.copied === node.querySelector("input[readonly]").value));
     return link;
 }
 
@@ -77,9 +80,16 @@ module.exports = async function actions(page, errors, fixture, width) {
 
         stage = "decode initial QR";
         await button("Получить ссылку и QR").click();
-        const firstWeb = await readQR(modal,true);
+        await page.evaluate(() => {
+            Object.defineProperty(navigator, "clipboard", {value:{
+                writeText(text) { window.copied = text; return Promise.resolve(); }
+            }});
+        });
+        const firstWeb = await readQR(modal,"tg://");
         await modal.locator("select").selectOption({label:"FakeTLS"});
         const original = await readQR(modal);
+        await modal.locator("select").selectOption({label:"WEB через t.me"});
+        assert(await readQR(modal,"https://t.me/") === firstWeb.replace("tg://","https://t.me/"));
         await close();
         await modal.locator("canvas").waitFor({ state: "detached" });
 
@@ -97,7 +107,7 @@ module.exports = async function actions(page, errors, fixture, width) {
         await button("Перевыпустить ключ").click();
         await button("Получить новую ссылку").click();
         stage = "decode rotated QR";
-        assert(await readQR(modal,true) !== firstWeb);
+        assert(await readQR(modal,"tg://") !== firstWeb);
         await modal.locator("select").selectOption({label:"FakeTLS"});
         assert(await readQR(modal) !== original);
         await close();
@@ -126,7 +136,12 @@ module.exports = async function actions(page, errors, fixture, width) {
         stage = "doctor";
         await page.locator('[data-action="doctor"]').click();
         await modal.getByText("Локальный HTTPS", { exact: true }).waitFor();
-        assert((await modal.innerText()).includes("В норме"));
+        assert((await modal.innerText()).includes("В норме 5 из 7"));
+        await modal.getByText("Ответ за 32 мс", {exact:true}).waitFor();
+        const checks=modal.locator(".checks .spread");
+        assert((await checks.filter({hasText:"DC 3"}).innerText()).includes("Нет замера"));
+        assert((await checks.filter({hasText:"DC 4"}).innerText()).includes("Ошибка"));
+        assert(await modal.evaluate(n => n.scrollTop === 0 && n.scrollWidth <= n.clientWidth + 1));
         await close();
 
         stage = "cancel removal";

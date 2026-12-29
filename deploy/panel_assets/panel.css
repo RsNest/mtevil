@@ -30,15 +30,15 @@ header{background:var(--bar);border-bottom:1px solid var(--hair)}
 .bar{height:76px;gap:48px}
 .brand{font-size:25px;line-height:1;font-weight:680;letter-spacing:-.055em;gap:10px}
 .brand svg{color:var(--green);width:32px;height:28px}
-nav{height:100%;gap:24px}
-nav a,nav button{display:flex;align-items:center;font-size:14px;color:var(--muted);height:100%;position:relative;padding:0;line-height:1.5;font-weight:520}
-nav a:hover,nav button:not(:disabled):hover{background:none;color:var(--text)}
+nav{height:100%;gap:24px;flex:1}
+nav a,#system{display:flex;align-items:center;font-size:14px;color:var(--muted);height:100%;position:relative;padding:0;line-height:1.5;font-weight:520}
+nav a:hover,#system:hover{background:none;color:var(--text)}
 nav [aria-current]{color:var(--text)}
 nav [aria-current]::after{content:"";position:absolute;height:2px;background:var(--green);bottom:0;inset-inline:0}
 .tools{margin-left:auto;gap:8px}
 .bordered,.subtle{border:1px solid var(--stroke)}
-.tools .bordered{margin-right:8px}
-.tools .bordered svg{color:var(--green)}
+nav .bordered{margin-left:auto;min-height:44px}
+nav .bordered svg{color:var(--green)}
 .icon,.edit{width:40px;padding:0;color:var(--muted)}
 .icon svg{width:20px;height:20px}
 .edit{width:32px;min-height:28px;margin-left:4px}
@@ -93,6 +93,7 @@ nav [aria-current]::after{content:"";position:absolute;height:2px;background:var
 .tail{margin-left:auto;white-space:nowrap;flex-shrink:0;font-size:14px}
 .secondary{display:block;font-size:12px;font-weight:430;margin-top:4px;line-height:1.4}
 #people{padding-bottom:12px;scroll-margin-top:16px}
+#people:focus{outline:none}
 #total{font-weight:480;font-size:16px;letter-spacing:0;margin-left:8px}
 .controls{gap:12px}
 .search{width:220px;position:relative;flex:1}
@@ -139,7 +140,6 @@ dialog:has(form) #detail{grid-template-columns:100%}
 .metrics>div{padding-inline:20px}
 }
 @media(max-width:880px){
-nav a:nth-child(2){display:none}
 .layout{display:block}
 .routes{min-height:auto;margin-top:var(--gap)}
 .metrics>div{padding-inline:16px}
@@ -163,10 +163,8 @@ nav a:nth-child(2){display:none}
 .bar{gap:8px;height:64px}
 .brand{font-size:22px;gap:8px}
 .brand svg{width:26px;height:24px}
-nav{display:none}
 .tools{gap:4px}
-.tools .bordered{padding:4px 8px;min-height:36px;font-size:13px;margin:0}
-.tools .icon{width:36px}
+.tools .icon{width:44px;min-height:44px}
 .heading{display:block;padding:24px 0 16px}
 h1{font-size:25px;gap:8px}
 h1 svg{width:24px;height:24px}
@@ -211,7 +209,6 @@ footer{padding-top:12px}
 @media(max-width:410px){
 .page{width:calc(100% - 24px)}
 :root{--pad:12px}
-.tools .bordered span{display:none}
 #ranges button{padding:4px 7px}
 .chart h2{font-size:16px}
 .legend{gap:8px}
@@ -258,17 +255,21 @@ footer{padding-top:12px}
 #account-login{max-width:15ch;text-overflow:ellipsis;overflow:hidden}
 #account-role{color:var(--muted);font-size:12px;font-weight:450}
 #account svg{color:var(--muted);width:16px}
-@media(max-width:1050px){
-.bar:has(#account:not([hidden])) nav a:nth-child(2){display:none}
+@media(max-width:1100px){
+.bar:has(#account:not([hidden])){gap:16px}
+#account-login{max-width:11ch}
 }
-@media(max-width:900px){
-.bar:has(#account:not([hidden])) nav{display:none}
+@media(max-width:960px){
+body:not(.locked) .bar{flex-wrap:wrap;height:auto;gap:0;min-height:0}
+body:not(.locked) .tools{min-height:60px}
+nav{flex:1 0 100%;order:1;height:56px;gap:24px;border-top:1px solid var(--hair)}
 }
-@media(max-width:610px){
-#account:not([hidden])+.bordered{padding:0;width:36px;font-size:0;gap:0}
-#account:not([hidden])+.bordered span{display:inline-flex}
-#account-login{max-width:10ch}
-#account{padding:0;gap:4px}
+@media(max-width:600px){
+nav a:first-child{display:none}
+nav{gap:16px}
+nav a,#system,nav .bordered{font-size:13px}
+nav .bordered{padding:6px 10px}
+#account{padding:0;gap:4px;min-height:44px}
 }
 @media(max-width:450px){
 .locked{gap:16px;padding:20px 12px}
@@ -278,9 +279,53 @@ footer{padding-top:12px}
 #account-login{max-width:9ch}
 #account{font-size:13px}
 #account svg{display:none}
-#account:not([hidden])+.bordered{display:none}
+.tools{gap:0}
 }
 @media(max-width:350px){
 #access .box{padding:20px 16px}
 #account-role{font-size:11px}
+nav{gap:12px}
+nav .bordered{padding-inline:8px}
+nav .bordered span{display:none}
+.brand{font-size:20px;gap:6px}
+}
+/* Keep the primary action within reach above the code, even on a short phone. */
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+#modal:has(.sharing),#modal:has(.checks){width:min(476px,100% - 24px)}
+#modal:has(.checks) #title:focus{outline:none}
+#modal .line .icon{flex:none}
+.sharing{display:grid;grid-template-columns:100%;gap:12px}
+.sharing label{font-weight:550}
+.sharing .hint{margin-top:-4px}
+.sharing select,.sharing button{min-height:44px}
+.sharing select{font-weight:460}
+.copy-tools{display:grid;grid-template-columns:minmax(0,1fr) 44px;gap:8px}
+.copy-tools .icon{width:44px}
+.copy-tools button{padding-inline:6px;white-space:normal}
+.copy-feedback{font-size:13px;color:var(--warn)}
+.copy-feedback:empty,.scan:has([hidden]){display:none}
+.scan{display:grid;justify-items:center;gap:12px;margin:6px 0}
+.scan span{display:flex;align-items:center;width:100%;gap:12px;font-size:13px;color:var(--muted)}
+.scan span:before,.scan span:after{content:"";flex:1;background:var(--stroke);height:1px}
+.scan .qr{border-radius:8px;outline:1px solid var(--hair)}
+.private-note{display:flex;gap:10px;font-size:13px;color:var(--muted);background:var(--soft);border-radius:var(--small);padding:12px}
+.private-note svg{margin-top:2px}
+.checks{display:grid;grid-template-columns:100%}
+.checks .spread{font-size:14px;min-height:44px;gap:8px}
+.checks .spread>span:first-child{display:flex;align-items:center;color:var(--text);gap:8px}
+.checks .spread>span:last-child{font-size:13px}
+.checks .hint{grid-column:1/-1;margin-left:26px}
+.checks .spread:has(.hint){display:grid;grid-template-columns:1fr auto;gap:4px 8px;padding-block:12px}
+.checks .spread:has(.hint)>span:nth-child(2){font-size:13px;font-weight:550}
+.checks .spread:last-child{border:0}
+#detail:has(.checks) .stack button{min-height:44px;white-space:normal;padding-inline:8px}
+#detail:has(.checks) .stack{flex-wrap:nowrap}
+@media(max-width:500px){
+#modal{padding:16px}
+#modal h2{font-size:19px}
+#modal button{min-height:44px;white-space:normal}
+#modal .line .icon{width:44px;margin-right:-6px}
+#detail:has(.sharing),#detail:has(.checks){margin-top:8px;gap:12px}
+.checks .spread{font-size:13px}
+#detail:has(.checks) .stack{font-size:13px}
 }

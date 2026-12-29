@@ -127,7 +127,8 @@ class FakeInstallation:
                     url = f"https://t.me/proxy?server=proxy.example&port=443&secret=ee{self.keys.get(name, 1):032x}"
                     traditional = f"{name}: {url}" + b"example.org".hex()
                     web = f"[{name}] tg://webproxy?server=proxy.example&secret={self.keys.get(name, 1):032x}"
-                    return panel_data._links(traditional + "\n" + web, name, False)
+                    tme = web.replace("tg://", "https://t.me/")
+                    return panel_data._links("\n".join([traditional, web, tme]), name, False)
                 case ["flow", limit] if limit.isdigit():
                     self.state.update(flow_mbps=int(limit), flow_ceiling=int(limit), flow_auto=False)
                 case ["egress", "strategy", mode]:
@@ -136,7 +137,16 @@ class FakeInstallation:
                     nodes[int(index) - 1]["paused"] = args[1] == "pause"
                     self.state["paused"] = [n["node"] for n in nodes if n["paused"]]
                 case ["doctor", "--json", "--all-dcs"]:
-                    return {"checks": panel_data._doctor({"https": True, "certificate_days": 60})}
+                    return {"checks": panel_data._doctor({
+                        "https": True, "certificate_days": 60,
+                        "dcs": {
+                            "1": {"ok": True, "rtt_ms": 32},
+                            "2": {"ok": True, "rtt_ms": 43},
+                            "3": {"ok": False, "rtt_ms": None, "error": "compose_timeout"},
+                            "4": {"ok": False, "rtt_ms": None},
+                            "5": {"ok": True, "rtt_ms": 58},
+                        },
+                    })}
                 case _:
                     raise panel.PanelError("Unexpected fixture command")
             self.changes += 1
