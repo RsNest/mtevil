@@ -1,5 +1,9 @@
 import importlib.util
+import json
 from pathlib import Path
+import subprocess
+import sys
+import textwrap
 import unittest
 from unittest.mock import patch
 
@@ -7,6 +11,7 @@ from ci_scope import ALL, DEPLOY_FLAGS, deploy_matrix, scope, select
 
 ROOT = Path(__file__).resolve().parent.parent
 FULL_DEPLOY = {"docker", *DEPLOY_FLAGS}
+PANEL_DEPLOY = FULL_DEPLOY | {"browser"}
 DATA_PLANE = {"rust", "docker", "deploy_smoke"}
 CORE = {"rust", "docker", "deploy_smoke", "fuzz"}
 SENSITIVE_DEPLOY = {"rust", *FULL_DEPLOY}
@@ -19,6 +24,35 @@ def _load_deploy_runner():
     assert spec and spec.loader
     spec.loader.exec_module(module)
     return module
+
+
+class RequiredChecksTests(unittest.TestCase):
+    def test_browser_is_required_exactly_when_selected(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        gate = workflow.split("\n  required:\n", 1)[1]
+        self.assertIn("browser", gate.split("needs: [", 1)[1].split("]", 1)[0].split(", "))
+        self.assertIn("browser: ${{ steps.paths.outputs.browser }}", workflow)
+        script = textwrap.dedent(gate.split("python3 - <<'PY'\n", 1)[1]).split("\nPY\n", 1)[0]
+        for flag, result, ok in (
+            ("true", "success", True), ("true", "skipped", False),
+            ("true", "failure", False), ("true", "cancelled", False),
+            ("false", "skipped", True), ("false", "success", False),
+            (None, "skipped", False),
+        ):
+            with self.subTest(flag=flag, result=result):
+                outputs = {key: "false" for key in ALL if key != "browser"}
+                if flag is not None:
+                    outputs["browser"] = flag
+                outputs["deploy_matrix"] = "[]"
+                jobs = {key: {"result": "skipped"} for key in
+                        ("unit", "check", "security", "fuzz", "docker", "deploy")}
+                jobs["scope"] = {"result": "success", "outputs": outputs}
+                jobs["browser"] = {"result": result}
+                run = subprocess.run([sys.executable, "-c", script], env={"NEEDS": json.dumps(jobs)},
+                                     text=True, capture_output=True, timeout=10)
+                self.assertEqual(run.returncode == 0, ok, run.stderr)
+                if not ok:
+                    self.assertIn("browser", run.stderr)
 
 
 class ScopeTests(unittest.TestCase):
@@ -66,7 +100,6 @@ class ScopeTests(unittest.TestCase):
 
     def test_deploy_and_docker_changes_require_full_deploy_suite(self):
         for path in (
-            "deploy/setup.py",
             "deploy/run_tests.py",
             "deploy/install.sh",
             "deploy/mtevilctl",
@@ -78,7 +111,36 @@ class ScopeTests(unittest.TestCase):
                 self.assertEqual(select([path]), FULL_DEPLOY)
                 self.assertTrue({"deploy_integration", "deploy_upgrade"} <= select([path]))
 
+    def test_panel_changes_also_require_browser_checks(self):
+        for path in (
+            "deploy/setup.py",
+            "deploy/build_panel.py",
+            "deploy/panel.py",
+            "deploy/panel_auth.py",
+            "deploy/panel_data.py",
+            "deploy/panel_gateway.py",
+            "deploy/panel_assets/index.html",
+            "deploy/panel_assets/nested/theme.css",
+            "deploy/vendor/otp.whl",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(select([path]), PANEL_DEPLOY)
+
+    def test_browser_harness_only_and_mixed_changes(self):
+        for path in (
+            "scripts/panel_browser.cjs",
+            "scripts/panel_browser_server.py",
+            "scripts/panel_browser_connections.cjs",
+            "scripts/panel_browser_deps/package-lock.json",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(select([path]), {"browser"})
+                mixed = select([path, "crates/data-plane/src/relay.rs"])
+                self.assertEqual(mixed, DATA_PLANE | {"browser"})
+                self.assertEqual(deploy_matrix(mixed), [])
+
     def test_full_ci_paths(self):
+        self.assertIn("browser", ALL)
         for path in (
             "Cargo.toml",
             "Cargo.lock",
@@ -105,7 +167,7 @@ class ScopeTests(unittest.TestCase):
         )
         self.assertEqual(
             select(["deploy/setup.py", "deny.toml"]),
-            FULL_DEPLOY | {"security"},
+            PANEL_DEPLOY | {"security"},
         )
         self.assertEqual(
             select(["crates/guard/src/lib.rs", "fuzz/fuzz_targets/test.rs"]),
@@ -119,7 +181,7 @@ class ScopeTests(unittest.TestCase):
             select(["docs/releases/v0.5.0.md", "crates/data-plane/src/main.rs", "README.md"]),
             SENSITIVE_DEPLOY,
         )
-        self.assertEqual(select(["docs/releases/v0.5.0.md", "deploy/setup.py"]), FULL_DEPLOY)
+        self.assertEqual(select(["docs/releases/v0.5.0.md", "deploy/setup.py"]), PANEL_DEPLOY)
         self.assertEqual(
             select(["crates/data-plane/src/main.rs", "unknown"]),
             set(ALL),
@@ -146,7 +208,7 @@ class ScopeTests(unittest.TestCase):
             return Result()
 
         with patch("ci_scope.subprocess.run", side_effect=fake_run), patch.dict(
-            "os.environ", GITHUB_EVENT_NAME="pull_request", BASE_SHA="a" * 40
+            "os.environ", GITHUB_EVENT_NAME="pull_request", GITHUB_REF_TYPE="branch", BASE_SHA="a" * 40
         ):
             self.assertEqual(scope(), ALL)
         argv = calls[0]
@@ -173,7 +235,7 @@ class ScopeTests(unittest.TestCase):
     def test_mixed_docs_and_code_does_not_suppress_code_jobs(self):
         self.assertEqual(
             select(["docs/media-check.md", "crates/data-plane/src/config.rs", "deploy/setup.py"]),
-            SENSITIVE_DEPLOY | FULL_DEPLOY,
+            SENSITIVE_DEPLOY | PANEL_DEPLOY,
         )
         self.assertEqual(
             select(["README.md", "crates/proto/src/wire.rs"]),
@@ -196,7 +258,7 @@ class ScopeTests(unittest.TestCase):
             ("push", "0" * 40),
             ("pull_request", ""),
         ):
-            with patch.dict("os.environ", GITHUB_EVENT_NAME=event, BASE_SHA=base):
+            with patch.dict("os.environ", GITHUB_EVENT_NAME=event, GITHUB_REF_TYPE="branch", BASE_SHA=base):
                 self.assertEqual(scope(), set(ALL))
 
 

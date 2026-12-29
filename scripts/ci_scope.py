@@ -1,7 +1,7 @@
 """Select CI jobs from a complete, NUL-delimited Git diff. Unknown inputs run all jobs.
 
 Selected names are job/suite flags consumed by .github/workflows/ci.yml:
-  rust, docker, security, fuzz,
+  rust, docker, security, fuzz, browser,
   deploy_unit, deploy_smoke, deploy_integration, deploy_upgrade
 """
 from __future__ import annotations
@@ -14,7 +14,7 @@ import subprocess
 DEPLOY_SUITES = ("unit", "smoke", "integration", "upgrade")
 DEPLOY_FLAGS = frozenset(f"deploy_{suite}" for suite in DEPLOY_SUITES)
 FULL_DEPLOY = frozenset({"docker", *DEPLOY_FLAGS})
-ALL = frozenset({"rust", "docker", "security", "fuzz", *DEPLOY_FLAGS})
+ALL = frozenset({"rust", "docker", "security", "fuzz", "browser", *DEPLOY_FLAGS})
 
 DATA_PLANE = frozenset({"rust", "docker", "deploy_smoke"})
 # Startup/config/reload/access changes affect deployed behavior and upgrade
@@ -64,8 +64,14 @@ def select(paths) -> set[str]:
             jobs.add("security")
         elif path.startswith("fuzz/"):
             jobs.add("fuzz")
+        elif path.startswith("scripts/panel_browser"):
+            jobs.add("browser")
         elif path in {"Dockerfile", ".dockerignore"} or path.startswith("deploy/"):
             jobs.update(FULL_DEPLOY)
+            if (path in {"deploy/setup.py", "deploy/build_panel.py"}
+                    or path.startswith(("deploy/panel_assets/", "deploy/vendor/"))
+                    or (path.startswith("deploy/panel") and path.endswith(".py"))):
+                jobs.add("browser")
         elif path == "crates/data-plane/src/ws_egress.rs":
             # Keep the shared WS header and frame fuzzers coupled to their consumer.
             jobs.update(CORE_CRATES)

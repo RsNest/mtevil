@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - 'ci/**'
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -35,6 +36,7 @@ jobs:
       docker: ${{ steps.paths.outputs.docker }}
       security: ${{ steps.paths.outputs.security }}
       fuzz: ${{ steps.paths.outputs.fuzz }}
+      browser: ${{ steps.paths.outputs.browser }}
       deploy_unit: ${{ steps.paths.outputs.deploy_unit }}
       deploy_smoke: ${{ steps.paths.outputs.deploy_smoke }}
       deploy_integration: ${{ steps.paths.outputs.deploy_integration }}
@@ -51,6 +53,45 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: python3 scripts/ci_scope.py | tee -a "$GITHUB_OUTPUT"
         shell: bash
+
+  browser:
+    needs: scope
+    if: needs.scope.outputs.browser == 'true'
+    name: Panel in Chromium
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      NODE_PATH: ${{ github.workspace }}/scripts/panel_browser_deps/node_modules
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Install locked test dependencies and Chromium
+        run: |
+          npm ci --prefix scripts/panel_browser_deps --ignore-scripts --no-audit --no-fund
+          scripts/panel_browser_deps/node_modules/.bin/playwright install --with-deps chromium --only-shell
+      - name: Check layout, loaded data and accessibility
+        run: node scripts/panel_browser.cjs "$RUNNER_TEMP/screens"
+      - name: Exercise panel actions, connection links and QR
+        run: node scripts/panel_browser.cjs --actions
+      - name: Check login, roles and session handling
+        run: node scripts/panel_browser_login.cjs "$RUNNER_TEMP/login"
+      - name: Keep synthetic layout diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: panel-layout
+          path: |
+            ${{ runner.temp }}/screens/report.json
+            ${{ runner.temp }}/screens/*.png
+          if-no-files-found: ignore
+          retention-days: 3
 
   unit:
     needs: scope
@@ -99,6 +140,12 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace --locked
+
+      - name: Check file descriptors after 10,000 local connections
+        timeout-minutes: 3
+        run: |
+          cargo test --locked -p mtevil-data-plane --bin mtevil -- --ignored --exact \
+            tests::hedge_egress::inv10_f23_hedge_10000_connections_no_fd_leak --nocapture
 
       - name: Exercise process recovery, resource limits and local HTTPS alerts
         timeout-minutes: 5
@@ -271,7 +318,7 @@ jobs:
 
   required:
     name: CI result
-    needs: [scope, unit, check, security, fuzz, docker, deploy]
+    needs: [scope, unit, check, security, fuzz, docker, deploy, browser]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -286,7 +333,7 @@ jobs:
           if scope["result"] != "success":
               raise SystemExit("CI scope failed")
           outs = scope["outputs"]
-          bool_keys = ("rust", "docker", "security", "fuzz", "deploy_unit", "deploy_smoke", "deploy_integration", "deploy_upgrade")
+          bool_keys = ("rust", "docker", "security", "fuzz", "browser", "deploy_unit", "deploy_smoke", "deploy_integration", "deploy_upgrade")
           for key in bool_keys:
               if outs.get(key) not in ("true", "false"):
                   raise SystemExit(f"incomplete CI scope output: {key}")
@@ -298,6 +345,7 @@ jobs:
               raise SystemExit("deploy suite selected without docker build")
           deploy_selected = bool(matrix)
           expected = {
+              "browser": outs["browser"] == "true",
               "unit": outs["deploy_unit"] == "true",
               "check": outs["rust"] == "true",
               "security": outs["security"] == "true",

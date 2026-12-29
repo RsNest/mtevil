@@ -11,6 +11,7 @@ crates/harness/stand/state/
 *.pcapng
 
 # Локальные среды
+/scripts/panel_browser_deps/node_modules/
 .env
 .panel-https/
 deploy/wizard/

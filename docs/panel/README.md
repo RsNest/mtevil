@@ -92,4 +92,20 @@
 
 Кадры в этом каталоге сделаны на **синтетических данных**. Тестовый сервер находится в scripts и в установочный архив не попадает. В имени файла указаны состояние, тема и ширина. [Обычная работа](normal-dark-1440.png) · [Прямое соединение](direct-light-768.png) · [Телефон](normal-dark-360.png) · [Нет пользователей](empty-light-360.png) · [Остановка](error-dark-1440.png) · [Устаревшие данные](stale-light-768.png) · [Длинные имена](long-dark-360.png) · [200 пользователей](200-light-1440.png).
 
-Для повторения нужны Node.js 22 или новее, Chromium, Playwright, axe-core, jsqr, sharp, pixelmatch и pngjs. В каталоге исходников выполните `node scripts/panel_browser.cjs /tmp/mtevil-shots --preview --baseline docs/panel` и `node scripts/panel_browser.cjs --actions`. Второй запуск проверяет также смену ключей, поздние ответы, недоступность буфера обмена, чтение QR и разные результаты проверки маршрутов. Для проверки входа и ролей выполните `node scripts/panel_browser_login.cjs /tmp/mtevil-login`. Для сравнения пикселей используйте ту же платформу, сборку Chromium и шрифт. Для стандартного браузера хоста можно задать CHROMIUM_PATH. Для повторного прогона одного состояния предусмотрен аргумент `--case normal`.
+## Проверка в браузере
+
+Для повторения CI нужны Python 3.13, Node.js 22 и npm. Из корня репозитория запустите следующие команды. В Linux без системных библиотек Chromium добавьте к `playwright install` параметр `--with-deps`. Для уже установленного браузера задайте `CHROMIUM_PATH` и пропустите установку Chromium.
+
+```bash
+npm ci --prefix scripts/panel_browser_deps --ignore-scripts --no-audit --no-fund
+export NODE_PATH="$PWD/scripts/panel_browser_deps/node_modules"
+scripts/panel_browser_deps/node_modules/.bin/playwright install chromium --only-shell
+out=$(mktemp -d)
+node scripts/panel_browser.cjs "$out/screens"
+node scripts/panel_browser.cjs --actions
+node scripts/panel_browser_login.cjs "$out/login"
+```
+
+Первый запуск проверяет данные на экране, вёрстку и доступность в 42 комбинациях. При сбое CI хранит снимки тестовых состояний и `report.json` три дня. Для разбора одного состояния добавьте `--case normal`. Второй запуск проверяет смену ключей, поздние ответы, недоступность буфера обмена, чтение QR и результаты проверки маршрутов. Третий проверяет вход, загрузку данных, роли и завершение сеанса. Доступ к рабочему серверу не нужен.
+
+Для локального сравнения пикселей используйте ту же платформу, сборку Chromium и шрифт. Дополнительно установите `sharp` и `pixelmatch` в отдельный каталог, добавьте его `node_modules` в `NODE_PATH` и выполните `node scripts/panel_browser.cjs "$out/screens" --preview --baseline docs/panel`. CI не сравнивает PNG между разными платформами.
